@@ -1,6 +1,6 @@
 # Native WFG schema and migration
 
-**WFG21 (unequal page margins, underline styles, capitals; not yet released)** adds:
+**WFG21 (unequal page margins, underline styles, capitals; 0.6.16)** adds:
 - **Page margins:** the root attributes `marginBottom`, `marginLeft` and `marginRight`
   (points, 0–1400) beside `margin`, which is now the top margin. Each section break
   likewise gains `sectionMarginBottom`, `sectionMarginLeft` and `sectionMarginRight`

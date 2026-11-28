@@ -191,7 +191,15 @@ std::string romanNumeral(std::size_t number) {
 ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::size_t end,
                          std::size_t firstNote, std::size_t firstEndnote, double lineOrigin) {
     const auto text = paragraph.text();
-    const auto shownText = capitalised(paragraph, text);
+    // Only paragraphs with capitals pay for a shown copy of the text.
+    std::u16string capitals;
+    const bool capitalRuns = std::any_of(paragraph.runs.begin(), paragraph.runs.end(),
+                                         [](const Run &run) {
+                                             return run.style.caps || run.style.smallCaps;
+                                         });
+    if (capitalRuns)
+        capitals = capitalised(paragraph, text);
+    const auto &shownText = capitalRuns ? capitals : text;
     if (start > end || end > text.size())
         throw std::out_of_range("Shaping range outside paragraph");
     ShapedLine result;

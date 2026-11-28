@@ -19,8 +19,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
     and PR #57's per-paragraph pagination keys and in-place checkpoints
 
   Native format WFG21; the reader supports WFG1–21. WFG20 shipped in 0.6.15. WFG21
-  (unequal page margins, underline styles and capitals, for 0.6.16) isn't in a release yet; add further format
-  changes to it until it ships.
+  (unequal page margins, underline styles and capitals) is in 0.6.16, prepared but not yet
+  published. Once 0.6.16 is tagged, further format changes need WFG22.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.

@@ -14,7 +14,9 @@ per-feature support table.
 Both channels read WFG1–20. Previous release: 0.6.14 (38b5d00). Release notes:
 `docs/releases/v0.6.15.md`.
 
-## Since 0.6.15 (on main, not yet released)
+## In 0.6.16 (since 0.6.15; prepared, not yet published)
+
+Release notes: `docs/releases/v0.6.16.md`. Version 0.6.16 / `0.6.16-preview`.
 
 - **Unequal page margins:** top, bottom, left and right margins are kept apart, for the
   document and each section. Word files used to show every margin at the top margin's
@@ -34,8 +36,9 @@ Both channels read WFG1–20. Previous release: 0.6.14 (38b5d00). Release notes:
   copy see the original letters; a letter whose capital is two letters (ß) stays as
   typed. They used to be dropped with a warning (or kept unshown in styles). Copy and
   paste carry them as CSS text-transform/font-variant.
-- Native format WFG21 is written only for documents with unequal margins or underline
-  styles.
+- Native format WFG21 is written only for documents with unequal margins, underline
+  styles or capitals; it needs this newer reader.
+- Evidence: `docs/evidence/2026-11-28-margins-underlines-capitals.md`.
 
 ## In 0.6.15 (since 0.6.14)
 
