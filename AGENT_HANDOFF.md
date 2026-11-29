@@ -19,8 +19,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
     and PR #57's per-paragraph pagination keys and in-place checkpoints
 
   Native format WFG21; the reader supports WFG1–21. WFG20 shipped in 0.6.15. WFG21
-  (unequal page margins, underline styles and capitals, for 0.6.16) isn't in a release yet; add further format
-  changes to it until it ships.
+  (unequal page margins, underline styles and capitals) is in 0.6.16, prepared but not yet
+  published. Once 0.6.16 is tagged, further format changes need WFG22.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
@@ -65,7 +65,7 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
    - DOCX fidelity: all 114 documents of the Word corpus now open without warnings, so
      the next step is a larger, more varied corpus and checking saved files in Word
    - accessibility
-3. Word visual fidelity: next is the vertical drift (Aptos pitch 16.97 against Word's
+3. Word visual fidelity (framework and first fixes in PR #78, after 0.6.16, for 0.6.17): next is the vertical drift (Aptos pitch 16.97 against Word's
    16.94 pt, heading spacing, table rows), then line breaking in documents with tracked
    changes and headings. Then verify saved files in Word for round-trip certification.
    See `docs/evidence/2026-11-28-word-fidelity-harness.md`.

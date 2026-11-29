@@ -14,7 +14,23 @@ per-feature support table.
 Both channels read WFG1–20. Previous release: 0.6.14 (38b5d00). Release notes:
 `docs/releases/v0.6.15.md`.
 
-## Since 0.6.15 (on main, not yet released)
+## Since 0.6.16 (for 0.6.17)
+
+- **Word fidelity framework (PR #78, after 0.6.16, for 0.6.17):**
+  Word references from Word's own PDF export, a headless CLI (render-pdf, render-png,
+  inspect-layout, inspect-package), visual and layout comparison and a DOCX feature matrix
+  with eight separate levels (`docs/compat/docx-matrix.json`). Fixed from its measurements:
+  font faces (Arial no longer Arial Narrow, Aptos no longer Aptos Display, cloud fonts
+  found), Word's line heights, spaces hanging at line ends, ligature text in PDFs. On 114
+  documents against Word 16.0.20625: same font 3% → 99.9%, line starts 53% → 99%, words on
+  the same page 96% → 97%; 107 of 114 have Word's page count, before and after. Vertical
+  drift is the main gap; no feature is round-trip certified.
+  See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
+- No native format change: WFG21 is unchanged; a new one would need WFG22.
+
+## In 0.6.16 (since 0.6.15; prepared, not yet published)
+
+Release notes: `docs/releases/v0.6.16.md`. Version 0.6.16 / `0.6.16-preview`.
 
 - **Unequal page margins:** top, bottom, left and right margins are kept apart, for the
   document and each section. Word files used to show every margin at the top margin's
@@ -34,18 +50,9 @@ Both channels read WFG1–20. Previous release: 0.6.14 (38b5d00). Release notes:
   copy see the original letters; a letter whose capital is two letters (ß) stays as
   typed. They used to be dropped with a warning (or kept unshown in styles). Copy and
   paste carry them as CSS text-transform/font-variant.
-- Native format WFG21 is written only for documents with unequal margins or underline
-  styles.
-- **Word fidelity framework (branch `claude/word-fidelity-harness-74d649`, not merged):**
-  Word references from Word's own PDF export, a headless CLI (render-pdf, render-png,
-  inspect-layout, inspect-package), visual and layout comparison and a DOCX feature matrix
-  with eight separate levels (`docs/compat/docx-matrix.json`). Fixed from its measurements:
-  font faces (Arial no longer Arial Narrow, Aptos no longer Aptos Display, cloud fonts
-  found), Word's line heights, spaces hanging at line ends, ligature text in PDFs. On 114
-  documents against Word 16.0.20625: same font 3% → 99.9%, line starts 53% → 99%, words on
-  the same page 96% → 97%; 107 of 114 have Word's page count, before and after. Vertical
-  drift is the main gap; no feature is round-trip certified.
-  See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
+- Native format WFG21 is written only for documents with unequal margins, underline
+  styles or capitals; it needs this newer reader.
+- Evidence: `docs/evidence/2026-11-28-margins-underlines-capitals.md`.
 
 ## In 0.6.15 (since 0.6.14)
 
