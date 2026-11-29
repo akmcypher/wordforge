@@ -20,6 +20,10 @@ struct GlyphRun {
     double baselineOffset = 0; // derived drawing offset, not a document font size change
     std::vector<Glyph> glyphs;
     std::optional<InlineImage> image;
+    // The characters [start, end) as shaped (caps applied); a glyph's cluster less `start`
+    // indexes it. The renderer passes it with the glyphs, so that PDF text (search, copy,
+    // screen readers) reads "fi" rather than the ligature's own code point.
+    std::u16string text;
 };
 struct ShapedLine {
     std::vector<GlyphRun> runs;

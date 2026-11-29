@@ -8,9 +8,13 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include FT_FREETYPE_H
+#include FT_TRUETYPE_TABLES_H
+#include FT_SFNT_NAMES_H
+#include FT_TRUETYPE_IDS_H
 #include <hb-ft.h>
 #include <unicode/ubidi.h>
 #include <unicode/uchar.h>
@@ -22,6 +26,59 @@ std::string lower(std::string value) {
     for (auto &ch : value)
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return value;
+}
+// The face's Windows family name (name ID 1: "Arial Narrow", "Aptos Display"), the name
+// Word and GDI select fonts by, lower-cased ASCII; empty when the face has none. FreeType's
+// family_name is the typographic family (ID 16, "Arial", "Aptos") where one exists, which
+// several widths and optical sizes share.
+std::string windowsFamily(FT_Face face) {
+    std::string best;
+    int rank = 3;
+    for (FT_UInt i = 0, count = FT_Get_Sfnt_Name_Count(face); i < count; ++i) {
+        FT_SfntName name;
+        if (FT_Get_Sfnt_Name(face, i, &name) || name.name_id != TT_NAME_ID_FONT_FAMILY ||
+            name.platform_id != TT_PLATFORM_MICROSOFT || name.encoding_id != TT_MS_ID_UNICODE_CS)
+            continue;
+        const int r = name.language_id == TT_MS_LANGID_ENGLISH_UNITED_STATES ? 0 : (name.language_id & 0x3ff) == 0x09 ? 1 : 2;
+        if (r >= rank)
+            continue;
+        std::string text;
+        for (FT_UInt k = 0; k + 1 < name.string_len; k += 2) {
+            const unsigned code = (unsigned(name.string[k]) << 8) | name.string[k + 1];
+            text += code < 0x80 ? static_cast<char>(code) : '?';
+        }
+        best = lower(text);
+        rank = r;
+    }
+    return best;
+}
+// A scalable face's ascent and descent at `size` points as Microsoft Word lays out lines:
+// the OS/2 typographic ascender and descender plus line gap when the font asks for them
+// (USE_TYPO_METRICS, as Aptos does), otherwise the Windows ascent and descent (GDI's
+// tmAscent/tmDescent, as for Calibri and Arial) and external leading, unrounded. FreeType's size metrics are
+// rounded to whole pixels, at 72 dpi whole points: Aptos at 12 pt became 12 + 4 points
+// against Word's 11.27 + 3.38. Nothing for bitmap faces or fonts without an OS/2 table.
+std::optional<std::pair<double, double>> wordMetrics(FT_Face face, double size) {
+    if (!FT_IS_SCALABLE(face) || !face->units_per_EM)
+        return std::nullopt;
+    const auto *os2 = static_cast<const TT_OS2 *>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
+    if (!os2 || os2->version == 0xffff)
+        return std::nullopt;
+    const double scale = size / face->units_per_EM;
+    if (os2->fsSelection & (1u << 7))
+        return std::pair{os2->sTypoAscender * scale,
+                         (-os2->sTypoDescender + std::max<int>(0, os2->sTypoLineGap)) * scale};
+    const int win = os2->usWinAscent + os2->usWinDescent;
+    if (win == 0)
+        return std::nullopt;
+    // GDI's external leading, which Word adds to single spacing: the hhea line gap less the
+    // room the Windows metrics already give beyond hhea's ascender and descender. Arial and
+    // Times New Roman at 12 pt are 13.8 pt lines; Calibri at 11 pt 13.43 pt. Where Word puts
+    // it in the line is not measured yet; it is kept below the baseline.
+    int leading = 0;
+    if (const auto *hhea = static_cast<const TT_HoriHeader *>(FT_Get_Sfnt_Table(face, FT_SFNT_HHEA)))
+        leading = std::max(0, hhea->Line_Gap - (win - (hhea->Ascender - hhea->Descender)));
+    return std::pair{os2->usWinAscent * scale, (os2->usWinDescent + leading) * scale};
 }
 using Bidi = std::unique_ptr<UBiDi, decltype(&ubidi_close)>;
 using Buffer = std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)>;
@@ -72,6 +129,11 @@ struct Shaper::Impl {
         std::string path, family, name;
         int index = 0;
         bool bold = false, italic = false, broken = false;
+        // OpenType width class (5 normal; 3 condensed, as Arial Narrow) and weight (400
+        // regular, 700 bold), so that a family's normal-width regular or bold face is
+        // preferred to its narrow, black or light members.
+        int width = 5, weight = 400;
+        std::string windowsFamily; // name ID 1, lower-cased; empty if none
     };
     FT_Library library = nullptr;
     std::vector<Face> faces;
@@ -104,8 +166,12 @@ struct Shaper::Impl {
         for (std::size_t i = 0; i < faces.size(); ++i) {
             const auto &candidate = faces[i];
             int score = 100;
-            if (candidate.family == std::get<0>(key))
+            // Word's family name (ID 1) first; a typographic family only after it, so "Aptos"
+            // is Aptos rather than Aptos Display.
+            if (candidate.windowsFamily == std::get<0>(key))
                 score = 0;
+            else if (candidate.family == std::get<0>(key))
+                score = candidate.windowsFamily.empty() ? 0 : 2;
             else
                 for (int p = 0; p < int(std::size(preferredFallbacks)); ++p)
                     if (candidate.family == preferredFallbacks[p])
@@ -114,6 +180,10 @@ struct Shaper::Impl {
                 score += 10;
             if (candidate.italic != style.italic)
                 score += 10;
+            // Typographic families group widths and weights ("Arial" holds Arial Narrow and
+            // Arial Black); nothing in a document asks for those by family alone.
+            score += 3 * std::abs(candidate.width - 5);
+            score += std::min(6, std::abs(candidate.weight - (style.bold ? 700 : 400)) / 100);
             ranked.emplace_back(score, i);
         }
         std::stable_sort(ranked.begin(), ranked.end(),
@@ -156,10 +226,20 @@ Shaper::Shaper(const std::vector<std::string> &paths) : impl_(std::make_unique<I
             if (FT_New_Face(impl_->library, path.c_str(), index, &face))
                 continue;
             count = face->num_faces;
-            if (face->family_name)
-                impl_->faces.push_back({nullptr, path, lower(face->family_name), face->family_name,
-                                        int(index), bool(face->style_flags & FT_STYLE_FLAG_BOLD),
-                                        bool(face->style_flags & FT_STYLE_FLAG_ITALIC)});
+            if (face->family_name) {
+                Impl::Face entry{nullptr, path, lower(face->family_name), face->family_name,
+                                 int(index), bool(face->style_flags & FT_STYLE_FLAG_BOLD),
+                                 bool(face->style_flags & FT_STYLE_FLAG_ITALIC)};
+                entry.windowsFamily = windowsFamily(face);
+                if (const auto *os2 = static_cast<const TT_OS2 *>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
+                    os2 && os2->version != 0xffff) {
+                    if (os2->usWidthClass >= 1 && os2->usWidthClass <= 9)
+                        entry.width = os2->usWidthClass;
+                    if (os2->usWeightClass >= 100 && os2->usWeightClass <= 1000)
+                        entry.weight = os2->usWeightClass;
+                }
+                impl_->faces.push_back(std::move(entry));
+            }
             FT_Done_Face(face);
         }
     }
@@ -195,11 +275,27 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
     if (start > end || end > text.size())
         throw std::out_of_range("Shaping range outside paragraph");
     ShapedLine result;
-    const auto defaultSize = paragraph.runs.empty() ? 12 : paragraph.runs.front().style.size;
-    result.ascent = defaultSize * 0.9;
-    result.descent = defaultSize * 0.3;
-    if (start == end)
+    if (start == end) {
+        // An empty line is as tall as its font's line, like Word's empty paragraph (its mark's
+        // font): the metrics of a space in the style of the run at `start`.
+        CharacterStyle style;
+        std::size_t offset = 0;
+        for (const auto &run : paragraph.runs) {
+            if (run.image())
+                continue;
+            style = run.style;
+            if (offset + run.text().size() >= start)
+                break;
+            offset += run.text().size();
+        }
+        Paragraph space(paragraph.id);
+        static_cast<ParagraphFormat &>(space) = paragraph;
+        space.runs = {Run(u" ", style)};
+        const auto measured = shape(space, 0, 1);
+        result.ascent = measured.ascent;
+        result.descent = measured.descent;
         return result;
+    }
     const auto boundaries = paragraph.boundaries();
     UErrorCode error = U_ZERO_ERROR;
     Bidi paragraphBidi(ubidi_open(), ubidi_close), lineBidi(ubidi_open(), ubidi_close);
@@ -365,10 +461,16 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
             shaped.baselineOffset = offset;
             shaped.start = span.begin;
             shaped.end = span.end;
+            shaped.text = shownText.substr(span.begin, span.end - span.begin);
             shaped.rtl = rtl;
             shaped.x = result.width;
-            shaped.ascent = face->size->metrics.ascender / 64.0 * metricScale;
-            shaped.descent = -face->size->metrics.descender / 64.0 * metricScale;
+            if (const auto metrics = wordMetrics(face, span.style.size)) {
+                shaped.ascent = metrics->first;
+                shaped.descent = metrics->second;
+            } else {
+                shaped.ascent = face->size->metrics.ascender / 64.0 * metricScale;
+                shaped.descent = -face->size->metrics.descender / 64.0 * metricScale;
+            }
             shaped.ascent = std::max(0.0, shaped.ascent - offset);
             shaped.descent = std::max(0.0, shaped.descent + offset);
             if (span.tab)
@@ -455,8 +557,17 @@ std::vector<std::string> systemFontFiles() {
 #ifdef _WIN32
     const auto *windows = std::getenv("WINDIR");
     directories.emplace_back(std::filesystem::path(windows ? windows : "C:/Windows") / "Fonts");
-    if (auto local = std::getenv("LOCALAPPDATA"))
+    if (auto local = std::getenv("LOCALAPPDATA")) {
         directories.emplace_back(std::filesystem::path(local) / "Microsoft/Windows/Fonts");
+        // Microsoft 365 downloads its cloud fonts (Aptos, Word's default since 2023, and
+        // others) for the user to FontCache/<n>/CloudFonts, outside the Windows font
+        // folders; Word lays documents out with them.
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(std::filesystem::path(local) / "Microsoft/FontCache", error), end;
+             !error && it != end; it.increment(error))
+            if (it->is_directory(error))
+                directories.emplace_back(it->path() / "CloudFonts");
+    }
 #else
     directories = {"/usr/share/fonts", "/usr/local/share/fonts"};
     // Inside a Snap, the desktop interface mounts the host's fonts at /usr/share/fonts;
