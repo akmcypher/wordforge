@@ -161,13 +161,15 @@ TEST(IncrementalLayout, MiddleEditRecomposesOnlyNearbyParagraphs) {
     // New stamps only for the edited page and, at most, the page where pagination converged.
     EXPECT_GE(s.reusedPages + 2, s.layout.pageCount);
     // A line more in one paragraph shifts the paragraphs after it until a page boundary
-    // absorbs the difference, then converges. Where paragraphs may split, how far that is
-    // depends on the font's exact line height (with Word's unrounded metrics this document's
-    // breaks never absorb a line); with whole paragraphs on each page, a page break absorbs
-    // it within a page or two.
+    // absorbs the difference, then converges. Whether a natural page end absorbs one line
+    // depends on the font's exact line height (with some fonts this periodic document's
+    // pages never do, even with lines kept together), so pages start at explicit breaks:
+    // every 4 paragraphs (at most 16 lines) fit on a page, and the next break absorbs it.
     s.edit([&](Editor &e) {
-        e.selection = {{0, 0}, {e.document.paragraphs.size() - 1, 0}};
-        e.formatParagraph([](auto &p) { p.keepLines = true; });
+        for (std::size_t n = 0; n < e.document.paragraphs.size(); n += 4) {
+            caret(e, n);
+            e.formatParagraph([](auto &p) { p.pageBreakBefore = true; });
+        }
     });
     const auto grown = s.edit([&](Editor &e) {
         caret(e, middle);
