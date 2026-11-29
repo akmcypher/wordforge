@@ -21,7 +21,7 @@
   },
   "features": [
     {"id": "text.runs", "area": "Text", "ooxml": "w:p, w:r, w:t", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
-     "note": "Word-verified for body paragraphs of 10 corpus documents (font, line starts, page) in run 2026-11-28; tables, notes and headers not yet measured", "evidence": "docs/evidence/2026-11-28-word-fidelity-harness.md"},
+     "note": "measured on 114 corpus documents (2026-11-29): 99.9% of words in the same font, 98.9% of line starts and 96.8% of words on the same page as Word; vertical offsets remain", "evidence": "docs/evidence/2026-11-28-word-fidelity-harness.md"},
     {"id": "text.font-resolution", "area": "Typography", "ooxml": "w:rFonts, theme minorFont/majorFont", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
      "note": "faces chosen by Word's family name (name ID 1) with normal width and weight; Microsoft 365 cloud fonts found on Windows. Verified for Aptos body text only. No Word font-substitution table for missing fonts", "evidence": "docs/evidence/2026-11-28-word-fidelity-harness.md"},
     {"id": "text.line-metrics", "area": "Typography", "ooxml": "w:spacing w:line w:lineRule=auto", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",

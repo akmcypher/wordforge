@@ -65,9 +65,13 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
    - DOCX fidelity: all 114 documents of the Word corpus now open without warnings, so
      the next step is a larger, more varied corpus and checking saved files in Word
    - accessibility
-3. Rerun the Word fidelity harness for widow/orphan and superscript/subscript once Word
+3. Word visual fidelity: next is the vertical drift (Aptos pitch 16.97 against Word's
+   16.94 pt, heading spacing, table rows), then line breaking in documents with tracked
+   changes and headings. Then verify saved files in Word for round-trip certification.
+   See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
+4. Rerun the Word fidelity harness for widow/orphan and superscript/subscript once Word
    COM works.
-4. Housekeeping: about 35 local / 48 remote stale branches and old `build/` folders.
+5. Housekeeping: about 35 local / 48 remote stale branches and old `build/` folders.
    Ask before deleting.
 
 Known debt:
@@ -121,7 +125,21 @@ Known debt:
   `cmake --build build/<dir> --parallel 3` and `ctest --test-dir build/<dir>`.
 - One Qt test: set `QT_QPA_PLATFORM=offscreen`, then run
   `build\<dir>\desktop_tests.exe <name> -o out.txt,txt`.
-- **Word fidelity:**
+- **Word fidelity (visual and layout):** see `tools/fidelity/README.md`.
+  - Word references: `tools/fidelity/word-reference.ps1 -Corpus out\fidelity\corpus -Set <name>`
+    (about 1 h for 114 documents). The current set is `out/fidelity/references/corpus-w20625`.
+  - Measure a build: `tools/fidelity/run_corpus.py --references <set> --corpus <abs>
+    --tool build/<dir>/wordforge_roundtrip.exe --out out/fidelity/runs/<name>` with a venv
+    holding PyMuPDF 2.2 and NumPy (`out/fidelity-venv`). It copies the tool first. 114
+    documents take about 70 minutes at 150/200/300 dpi.
+  - Pass COM plain `[string]`s: a `Join-Path` result hangs `ExportAsFixedFormat`. Count pages
+    with `Content.Information(4)` after `Repaginate()`; `ComputeStatistics(2)` returns 1 for
+    a hidden document.
+  - Aptos is an Office cloud font (`%LOCALAPPDATA%\Microsoft\FontCache\*\CloudFonts`);
+    Wordforge now searches there.
+  - Line heights follow Word's font metrics (see `wordMetrics` in `shaper.cpp`); test
+    fixtures that assume a line height must set one.
+- **Word fidelity (structure after a save):**
   - Command:
     `tools/fidelity/word-fidelity.ps1 -Tool <frozen exe copy> -Corpus <abs> -Out <abs>`.
   - Corpus: `out/fidelity/corpus`.
