@@ -161,7 +161,14 @@ TEST(IncrementalLayout, MiddleEditRecomposesOnlyNearbyParagraphs) {
     // New stamps only for the edited page and, at most, the page where pagination converged.
     EXPECT_GE(s.reusedPages + 2, s.layout.pageCount);
     // A line more in one paragraph shifts the paragraphs after it until a page boundary
-    // absorbs the difference (how far depends on the fonts), then converges.
+    // absorbs the difference, then converges. Where paragraphs may split, how far that is
+    // depends on the font's exact line height (with Word's unrounded metrics this document's
+    // breaks never absorb a line); with whole paragraphs on each page, a page break absorbs
+    // it within a page or two.
+    s.edit([&](Editor &e) {
+        e.selection = {{0, 0}, {e.document.paragraphs.size() - 1, 0}};
+        e.formatParagraph([](auto &p) { p.keepLines = true; });
+    });
     const auto grown = s.edit([&](Editor &e) {
         caret(e, middle);
         e.replace(u"a longer insertion that certainly needs at least one more line to fit ");

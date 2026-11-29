@@ -10,6 +10,7 @@
 #include <include/core/SkPaint.h>
 #include <include/core/SkPathBuilder.h>
 #include <include/core/SkPictureRecorder.h>
+#include <include/core/SkTextBlob.h>
 #include <include/core/SkTypeface.h>
 #include <include/effects/SkDashPathEffect.h>
 #include <map>
@@ -80,6 +81,51 @@ void drawUnderline(SkCanvas &canvas, SkPaint &paint, const CharacterStyle &style
         break;
     }
     }
+}
+// The run's glyphs with the text they show and each glyph's cluster in it (UTF-8 byte
+// offsets), so that PDF output carries the real text (ActualText for ligatures) and not
+// what Skia would guess from the glyphs. Nothing when the run has no text to attach.
+sk_sp<SkTextBlob> textBlob(const GlyphRun &run, const std::vector<SkGlyphID> &glyphs,
+                           const std::vector<SkPoint> &positions, const SkFont &font) {
+    if (run.text.empty() || glyphs.empty())
+        return nullptr;
+    std::string utf8;
+    std::vector<std::uint32_t> offset(run.text.size() + 1, 0);
+    for (std::size_t i = 0; i < run.text.size(); ++i) {
+        offset[i] = static_cast<std::uint32_t>(utf8.size());
+        char32_t c = run.text[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < run.text.size() && run.text[i + 1] >= 0xdc00 &&
+            run.text[i + 1] < 0xe000) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (run.text[i + 1] - 0xdc00);
+            offset[i + 1] = static_cast<std::uint32_t>(utf8.size());
+            ++i;
+        } else if (c >= 0xd800 && c < 0xe000)
+            c = 0xfffd;
+        if (c < 0x80)
+            utf8 += static_cast<char>(c);
+        else if (c < 0x800)
+            utf8 += {static_cast<char>(0xc0 | c >> 6), static_cast<char>(0x80 | (c & 0x3f))};
+        else if (c < 0x10000)
+            utf8 += {static_cast<char>(0xe0 | c >> 12), static_cast<char>(0x80 | (c >> 6 & 0x3f)),
+                     static_cast<char>(0x80 | (c & 0x3f))};
+        else
+            utf8 += {static_cast<char>(0xf0 | c >> 18), static_cast<char>(0x80 | (c >> 12 & 0x3f)),
+                     static_cast<char>(0x80 | (c >> 6 & 0x3f)), static_cast<char>(0x80 | (c & 0x3f))};
+    }
+    offset[run.text.size()] = static_cast<std::uint32_t>(utf8.size());
+    SkTextBlobBuilder builder;
+    const auto &buffer = builder.allocRunTextPos(font, static_cast<int>(glyphs.size()),
+                                                 static_cast<int>(utf8.size()));
+    std::copy(glyphs.begin(), glyphs.end(), buffer.glyphs);
+    std::copy(positions.begin(), positions.end(), buffer.points());
+    std::copy(utf8.begin(), utf8.end(), buffer.utf8text);
+    for (std::size_t i = 0; i < run.glyphs.size(); ++i) {
+        const auto cluster = run.glyphs[i].cluster;
+        buffer.clusters[i] = cluster >= run.start && cluster - run.start < run.text.size()
+                                 ? offset[cluster - run.start]
+                                 : 0;
+    }
+    return builder.make();
 }
 template <class Callback> void paintRuns(const Line &line, Callback callback) {
     for (const auto &run : line.marker.runs)
@@ -346,10 +392,13 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
                     positions.push_back(
                         SkPoint::Make(static_cast<float>(glyph.x), static_cast<float>(glyph.y)));
                 }
-                canvas->drawGlyphs(
-                    {glyphs.data(), glyphs.size()}, {positions.data(), positions.size()},
-                    SkPoint::Make(static_cast<float>(x), static_cast<float>(line.baseline)), font,
-                    paint);
+                const SkPoint origin =
+                    SkPoint::Make(static_cast<float>(x), static_cast<float>(line.baseline));
+                if (auto blob = textBlob(run, glyphs, positions, font))
+                    canvas->drawTextBlob(blob, origin.x(), origin.y(), paint);
+                else
+                    canvas->drawGlyphs({glyphs.data(), glyphs.size()},
+                                       {positions.data(), positions.size()}, origin, font, paint);
                 if (run.style.underline)
                     drawUnderline(*canvas, paint, run.style, static_cast<float>(x),
                                   static_cast<float>(x + run.width),

@@ -1,3 +1,4 @@
+#include "core/rendering/page_export.hpp"
 #include "core/rendering/page_renderer.hpp"
 #include <algorithm>
 #include <cmath>
@@ -322,4 +323,34 @@ TEST(Rendering, UnderlineStylesDrawTheirPatterns) {
     EXPECT_GE(runs(ink(UnderlineStyle::Wavy, false)), 4); // crosses the line now and then
     EXPECT_EQ(runs(ink(UnderlineStyle::Double, true)), 2);
     EXPECT_GT(count(ink(UnderlineStyle::Thick, true)), count(ink(UnderlineStyle::Single, true)));
+}
+TEST(Rendering, ExportsPdfAndPagePngsFromTheSameScene) {
+    Editor editor;
+    editor.replace(u"First page");
+    editor.insertPageBreak();
+    editor.replace(u"Second page");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_EQ(layout.pageCount, 2u);
+    const auto pdf = renderPdf(layout, "test");
+    ASSERT_GT(pdf.size(), 200u);
+    EXPECT_EQ(pdf.substr(0, 5), "%PDF-");
+    std::size_t pages = 0;
+    for (auto at = pdf.find("/Type /Page"); at != std::string::npos; at = pdf.find("/Type /Page", at + 1))
+        if (pdf.compare(at, 12, "/Type /Pages") != 0)
+            ++pages;
+    EXPECT_EQ(pages, 2u);
+    const auto png = renderPagePng(layout, 1, 72);
+    ASSERT_GT(png.size(), 100u);
+    EXPECT_EQ(png.substr(1, 3), "PNG");
+    // Width and height (big-endian at bytes 16-23): the page at 72 dpi, rounded up.
+    auto be32 = [&](std::size_t at) {
+        return (std::uint32_t(std::uint8_t(png[at])) << 24) | (std::uint32_t(std::uint8_t(png[at + 1])) << 16) |
+               (std::uint32_t(std::uint8_t(png[at + 2])) << 8) | std::uint8_t(png[at + 3]);
+    };
+    EXPECT_EQ(be32(16), static_cast<std::uint32_t>(std::ceil(layout.pageStyle(1).width)));
+    EXPECT_EQ(be32(20), static_cast<std::uint32_t>(std::ceil(layout.pageStyle(1).height)));
+    EXPECT_THROW(renderPagePng(layout, 2, 72), std::out_of_range);
+    EXPECT_THROW(renderPagePng(layout, 0, 5), std::invalid_argument);
 }

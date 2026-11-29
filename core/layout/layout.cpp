@@ -13,6 +13,20 @@
 #include <unordered_set>
 namespace wf {
 namespace {
+// The width of a line of text[start, end) without the spaces that end it. Word lets those
+// hang past the right edge: they never push a word onto the next line, and centred and
+// right-aligned lines are placed by their last visible character.
+double visibleWidth(const ShapedLine &line, const std::u16string &text, std::size_t end) {
+    auto trailing = end;
+    while (trailing > 0 && text[trailing - 1] == u' ')
+        --trailing;
+    double hanging = 0;
+    for (const auto &run : line.runs)
+        for (const auto &glyph : run.glyphs)
+            if (glyph.cluster >= trailing && glyph.cluster < end && text[glyph.cluster] == u' ')
+                hanging += glyph.advance;
+    return line.width - hanging;
+}
 // Justified lines: spreads `extra` points over the line's spaces before `end` (trailing
 // spaces excluded), moving every glyph, picture and run right of each widened space.
 void justify(ShapedLine &line, const std::u16string &text, std::size_t end, double extra) {
@@ -479,7 +493,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 throw std::runtime_error(u_errorName(error));
             std::size_t start = 0;
             auto complete = shapeRange(0, text.size());
-            const bool singleLine = complete.width <= lineWidth(0);
+            const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(0);
             do {
                 const double available = lineWidth(start);
                 std::size_t fit = start;
@@ -515,7 +529,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                         }
                     }
                     auto candidate = shapeRange(start, static_cast<std::size_t>(boundary));
-                    if (candidate.width > available)
+                    if (visibleWidth(candidate, text, static_cast<std::size_t>(boundary)) > available)
                         break;
                     if (static_cast<std::size_t>(boundary) > fit) {
                         fit = static_cast<std::size_t>(boundary);
@@ -539,15 +553,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 line.end = fit;
                 line.shaped = std::move(fitted);
                 line.height = (line.shaped.ascent + line.shaped.descent) * paragraph.lineSpacing;
-                const double remaining = std::max(0.0, available - line.shaped.width);
+                const double remaining = std::max(0.0, available - visibleWidth(line.shaped, text, fit));
                 if (paragraph.alignment == Alignment::Justify && fit < text.size()) {
-                    // The space ending the line hangs past the right edge, as in Word.
-                    double hanging = 0;
-                    for (const auto &run : line.shaped.runs)
-                        for (const auto &glyph : run.glyphs)
-                            if (glyph.cluster + 1 == fit && text[glyph.cluster] == u' ')
-                                hanging += glyph.advance;
-                    justify(line.shaped, text, fit, remaining + hanging);
+                    // The space ending the line hangs past the right edge (visibleWidth).
+                    justify(line.shaped, text, fit, remaining);
                 }
                 line.x = lineLeft(start) + (paragraph.alignment == Alignment::Center ? remaining / 2
                           : paragraph.alignment == Alignment::Right ? remaining

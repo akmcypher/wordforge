@@ -14,6 +14,20 @@ per-feature support table.
 Both channels read WFG1–21. Previous release: 0.6.15 (a452901). Release notes:
 `docs/releases/v0.6.16.md`.
 
+## Since 0.6.16 (for 0.6.17)
+
+- **Word fidelity framework (PR #78, after 0.6.16, for 0.6.17):**
+  Word references from Word's own PDF export, a headless CLI (render-pdf, render-png,
+  inspect-layout, inspect-package), visual and layout comparison and a DOCX feature matrix
+  with eight separate levels (`docs/compat/docx-matrix.json`). Fixed from its measurements:
+  font faces (Arial no longer Arial Narrow, Aptos no longer Aptos Display, cloud fonts
+  found), Word's line heights, spaces hanging at line ends, ligature text in PDFs. On 114
+  documents against Word 16.0.20625: same font 3% → 99.9%, line starts 53% → 99%, words on
+  the same page 96% → 97%; 107 of 114 have Word's page count, before and after. Vertical
+  drift is the main gap; no feature is round-trip certified.
+  See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
+- No native format change: WFG21 is unchanged; a new one would need WFG22.
+
 ## In 0.6.16 (since 0.6.15)
 
 Release notes: `docs/releases/v0.6.16.md`. Version 0.6.16 / `0.6.16-preview`.

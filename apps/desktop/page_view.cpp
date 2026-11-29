@@ -1,6 +1,7 @@
 #include "apps/desktop/page_view.hpp"
 #include "apps/desktop/clipboard.hpp"
 #include "apps/desktop/spelling.hpp"
+#include "core/rendering/page_export.hpp"
 #include <QApplication>
 #include <QDateTime>
 #include <QTime>
@@ -29,13 +30,10 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
-#include <include/codec/SkJpegDecoder.h>
 #include <include/core/SkData.h>
 #include <include/core/SkPaint.h>
 #include <include/core/SkStream.h>
 #include <include/core/SkSurface.h>
-#include <include/docs/SkPDFDocument.h>
-#include <include/encode/SkJpegEncoder.h>
 #include <stdexcept>
 namespace wf {
 PageView::PageView(QWidget *parent)
@@ -1166,35 +1164,11 @@ void PageView::print(QPrinter &printer) {
 }
 void PageView::exportPdf(const QString &path) {
     // Export the committed scene; preedit text never enters persisted files.
-    const auto committed = engine_.compose(editor_.document);
-    PageRenderer renderer;
-    renderer.synchronize(committed);
-    SkDynamicMemoryWStream stream;
-    SkPDF::Metadata metadata;
-    metadata.fCreator = SkString("Wordforge");
-    metadata.jpegDecoder = [](sk_sp<SkData> data) {
-        return SkJpegDecoder::Decode(std::move(data), nullptr);
-    };
-    metadata.jpegEncoder = [](SkWStream *destination, const SkPixmap &pixels, int quality) {
-        SkJpegEncoder::Options options;
-        options.fQuality = quality;
-        return SkJpegEncoder::Encode(destination, pixels, options);
-    };
-    auto pdf = SkPDF::MakeDocument(&stream, metadata);
-    if (!pdf)
-        throw std::runtime_error("Skia PDF backend is unavailable");
-    for (std::size_t page = 0; page < committed.pageCount; ++page) {
-        auto *canvas = pdf->beginPage(static_cast<float>(committed.pageStyle(page).width),
-                                      static_cast<float>(committed.pageStyle(page).height));
-        renderer.drawPage(*canvas, page);
-        pdf->endPage();
-    }
-    pdf->close();
-    auto bytes = stream.detachAsData();
+    const auto bytes = renderPdf(engine_.compose(editor_.document));
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
-        file.write(static_cast<const char *>(bytes->data()), static_cast<qint64>(bytes->size())) !=
-            static_cast<qint64>(bytes->size()) ||
+        file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
+            static_cast<qint64>(bytes.size()) ||
         !file.commit())
         throw std::runtime_error("Could not atomically save the PDF");
 }

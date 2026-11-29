@@ -1,5 +1,8 @@
+#include "core/layout/inspect.hpp"
 #include "core/layout/layout.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -16,8 +19,10 @@ Editor widowFixture(Shaper &shaper, std::size_t leading, std::size_t words, doub
     Editor e;
     e.replace(text);
     e.selection = {{0, 0}, Position{e.document.paragraphs.size() - 1, e.document.paragraphs.back().text().size()}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
-    e.document.page = wf::PageStyle::uniform(line.width + 42, (line.ascent + line.descent) * slots + 40, 20);
+    // Spacing 1.1: two and a half lines of a 12 pt font at single spacing (Word's 13.8 pt
+    // for Arial) would leave less than the smallest allowed text area.
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
+    e.document.page = wf::PageStyle::uniform(line.width + 42, (line.ascent + line.descent) * 1.1 * slots + 40, 20);
     e.selection = {{leading, 0}, {leading, 0}};
     return e;
 }
@@ -238,7 +243,7 @@ TEST(Pagination, KeepsHeadingAndShortParagraphTogether) {
     Editor e;
     e.replace(u"filler\nheading\nbody\nmore");
     e.selection = {{0, 0}, {3, 4}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
     const auto natural = engine.compose(e.document);
     const double height = natural.lines[0].height;
     e.document.page = wf::PageStyle::uniform(300, height * 2.5 + 40, 20);
@@ -267,7 +272,7 @@ TEST(Pagination, KeepsUseColumnsAndExplicitBreaksWin) {
     Editor e;
     e.replace(u"filler\nheading\nbody");
     e.selection = {{0, 0}, {2, 4}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
     const double height = engine.compose(e.document).lines[0].height;
     auto page = e.document.page;
     page.width = 320; page.height = height * 2.5 + 40; page.setMargins(20); page.columns = 2;
@@ -1067,7 +1072,14 @@ TEST(Layout, SectionsChangePageSizeAndColumnsFlowLeftToRight) {
         const double top = line.baseline - line.shaped.ascent;
         if (line.x < sheet.marginLeft + columnWidth) {
             leftTop = std::min(leftTop, top);
-            leftMaxX = std::max(leftMaxX, line.x + line.shaped.width);
+            // Spaces ending a line hang past the column's edge, as in Word.
+            double hanging = 0;
+            const auto text = e.document.paragraphs[line.paragraph].text();
+            for (const auto &run : line.shaped.runs)
+                for (const auto &glyph : run.glyphs)
+                    if (glyph.cluster + 1 == line.end && text[glyph.cluster] == u' ')
+                        hanging += glyph.advance;
+            leftMaxX = std::max(leftMaxX, line.x + line.shaped.width - hanging);
         } else
             rightTop = std::min(rightTop, top);
     }
@@ -1229,4 +1241,147 @@ TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
     EXPECT_DOUBLE_EQ(footer.x, 90);
     EXPECT_NEAR(footer.baseline - footer.shaped.ascent + footer.height / 2, page.height - 20,
                 0.01);
+}
+
+// ---- Word fidelity: font choice, line metrics and line fitting, each measured against
+// Microsoft Word 16.0.20625 with tools/fidelity (docs/evidence/2026-11-28-word-fidelity-harness.md).
+namespace {
+std::string fontFile(const std::vector<std::string> &files, const std::string &name) {
+    for (const auto &file : files) {
+        std::string lower = std::filesystem::path(file).filename().string();
+        for (auto &c : lower)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == name)
+            return file;
+    }
+    return {};
+}
+ShapedLine shapeText(Shaper &shaper, const std::u16string &text, const std::string &family, double size) {
+    Paragraph paragraph;
+    CharacterStyle style;
+    style.family = family;
+    style.size = size;
+    paragraph.runs = {wf::Run(text, style)};
+    return shaper.shape(paragraph, 0, text.size());
+}
+} // namespace
+TEST(WordFidelity, FamilyMeansItsNormalWidthFace) {
+    // Arial Narrow shares the typographic family "Arial"; Word's "Arial" is the regular face.
+    const auto files = systemFontFiles();
+    const auto regular = fontFile(files, "arial.ttf"), narrow = fontFile(files, "arialn.ttf");
+    if (regular.empty() || narrow.empty())
+        GTEST_SKIP() << "needs Arial and Arial Narrow";
+    Shaper shaper({narrow, regular}); // the narrow face first, as a sorted listing gives it
+    EXPECT_EQ(shapeText(shaper, u"Arial", "Arial", 12).runs.at(0).fontPath, regular);
+}
+TEST(WordFidelity, WindowsFamilyNameWinsOverTypographicFamily) {
+    // Aptos and Aptos Display share the typographic family "Aptos" (Microsoft 365 cloud fonts).
+    std::string aptos, display;
+    for (const auto &file : systemFontFiles()) {
+        const auto folder = std::filesystem::path(file).parent_path().filename().string();
+        if (folder == "Aptos" && aptos.empty())
+            aptos = file;
+        if (folder == "Aptos Display" && display.empty())
+            display = file;
+    }
+    if (aptos.empty() || display.empty())
+        GTEST_SKIP() << "needs the Aptos cloud fonts";
+    Shaper shaper({display, aptos});
+    EXPECT_EQ(shapeText(shaper, u"Aptos", "Aptos", 12).runs.at(0).fontPath, aptos);
+    EXPECT_EQ(shapeText(shaper, u"Aptos", "Aptos Display", 12).runs.at(0).fontPath, display);
+}
+TEST(WordFidelity, LineHeightsUseWordsUnroundedFontMetrics) {
+    // Word's single-spaced lines: Windows ascent + descent + GDI external leading, or the
+    // typographic metrics for fonts that ask for them, never rounded to whole points.
+    const auto files = systemFontFiles();
+    struct Case { const char *file, *family; double size, ascent, height; };
+    for (const auto &c : {Case{"arial.ttf", "Arial", 12, 10.863, 13.799},
+                          Case{"times.ttf", "Times New Roman", 12, 10.693, 13.799},
+                          Case{"calibri.ttf", "Calibri", 11, 10.474, 13.428}}) {
+        const auto file = fontFile(files, c.file);
+        if (file.empty())
+            continue;
+        SCOPED_TRACE(c.family);
+        Shaper shaper({file});
+        const auto line = shapeText(shaper, u"Hamburgefonstiv", c.family, c.size);
+        EXPECT_NEAR(line.ascent, c.ascent, 0.002);
+        EXPECT_NEAR(line.ascent + line.descent, c.height, 0.002);
+    }
+}
+TEST(WordFidelity, EmptyLinesAreAsTallAsTheirFontsLines) {
+    Shaper shaper(systemFontFiles());
+    Paragraph empty;
+    empty.runs = {wf::Run(u"", CharacterStyle{})};
+    const auto blank = shaper.shape(empty, 0, 0);
+    const auto text = shapeText(shaper, u"x", CharacterStyle{}.family, CharacterStyle{}.size);
+    EXPECT_DOUBLE_EQ(blank.ascent, text.ascent);
+    EXPECT_DOUBLE_EQ(blank.descent, text.descent);
+}
+TEST(WordFidelity, SpacesEndingALineHangPastTheMargin) {
+    // A line that fits without its trailing space is not broken early (Word's line 3 of
+    // 020-indents.docx ended 0.7 pt inside the margin; Wordforge moved its last word down).
+    Shaper shaper(systemFontFiles());
+    const auto visible = shapeText(shaper, u"alpha beta gamma", CharacterStyle{}.family, 12).width;
+    const auto spaced = shapeText(shaper, u"alpha beta gamma ", CharacterStyle{}.family, 12).width;
+    ASSERT_GT(spaced, visible + 1);
+    for (const auto alignment : {Alignment::Left, Alignment::Right, Alignment::Center}) {
+        SCOPED_TRACE(static_cast<int>(alignment));
+        Editor e;
+        e.replace(u"alpha beta gamma delta");
+        e.selection = {{0, 0}, {0, 0}};
+        e.formatParagraph([&](auto &p) { p.alignment = alignment; });
+        // The text area is wider than "alpha beta gamma" but narrower than with its space.
+        const double area = std::max(36.5, visible + (spaced - visible) / 2);
+        e.document.page = PageStyle::uniform(area + 40, 400, 20);
+        // A fresh engine: each case's document reuses the same paragraph id and revision.
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        ASSERT_EQ(layout.lines.size(), 2u);
+        EXPECT_EQ(layout.lines[0].end, 17u); // "alpha beta gamma " on the first line
+        // Right and centred lines are placed by their last visible character.
+        const double right = layout.lines[0].x + visible, edge = 20 + area;
+        if (alignment == Alignment::Right)
+            EXPECT_NEAR(right, edge, 0.01);
+        if (alignment == Alignment::Center)
+            EXPECT_NEAR(layout.lines[0].x - 20, edge - right, 0.01);
+    }
+}
+TEST(WordFidelity, InspectLayoutDescribesPagesLinesAndCells) {
+    Editor e;
+    e.replace(u"Heading \"quoted\"\nBody text");
+    e.insertTable(2, 2);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    const auto json = inspectLayoutJson(e.document, layout);
+    EXPECT_EQ(json.rfind("{\"schema\":\"wordforge-layout/1\",\"units\":\"pt\"", 0), 0u);
+    EXPECT_NE(json.find("\"pageCount\":1"), std::string::npos);
+    EXPECT_NE(json.find("\"text\":\"Heading \\\"quoted\\\"\""), std::string::npos); // escaped
+    char baseline[64];
+    std::snprintf(baseline, sizeof baseline, "\"baseline\":%g", std::round(layout.lines[0].baseline * 1000) / 1000);
+    EXPECT_NE(json.find(baseline), std::string::npos) << baseline;
+    std::size_t cells = 0;
+    for (auto at = json.find("\"row\":"); at != std::string::npos; at = json.find("\"row\":", at + 1))
+        ++cells;
+    EXPECT_EQ(cells, layout.cells.size());
+    EXPECT_EQ(layout.cells.size(), 4u);
+    EXPECT_EQ(json.back(), '}');
+}
+TEST(WordFidelity, GlyphRunsCarryTheTextTheyShow) {
+    // The renderer gives PDF output this text with each glyph's cluster, so a ligature's
+    // text extracts as its letters (Wordforge's PDFs read "ﬁgure" where Word's read "figure").
+    Shaper shaper(systemFontFiles());
+    Paragraph paragraph;
+    CharacterStyle plain, capitals;
+    capitals.caps = true;
+    paragraph.runs = {wf::Run(u"office ", plain), wf::Run(u"files", capitals)};
+    const auto line = shaper.shape(paragraph, 0, paragraph.text().size());
+    std::u16string shown;
+    for (const auto &run : line.runs) {
+        EXPECT_EQ(run.text.size(), run.end - run.start);
+        for (const auto &glyph : run.glyphs)
+            EXPECT_TRUE(glyph.cluster >= run.start && glyph.cluster < run.end);
+        shown += run.text;
+    }
+    EXPECT_EQ(shown, u"office FILES"); // as shown: all caps applied
 }
