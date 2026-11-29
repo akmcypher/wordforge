@@ -6,41 +6,41 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- `main` holds everything through PR #72 (release 0.6.15):
+- `main` holds everything through PR #77 (release 0.6.16):
   - features: sections/columns, tab stops and TOC dot leaders, keep-with-next and
     keep-lines, widow/orphan control, superscript/subscript, and in 0.6.13 Word table
     styles (PR #59), Word's style defaults kept (PR #61), contextual and character
     spacing (PR #62), and list levels with Word numbering definitions (PR #63), and in
     0.6.14 Word bookmarks, even-page headers and footers, and cell borders (PR #66),
     and in 0.6.15 first-page headers and footers, dashed, dotted and double borders,
-    and diagonal cell borders (PRs #69–#71)
+    and diagonal cell borders (PRs #69–#71), and in 0.6.16 unequal page margins,
+    underline styles, and all caps and small caps (PRs #74–#76)
   - the long-document performance work of PRs #50–#54: incremental pagination, page
     stamps, copy-on-write paragraphs, incremental word count, O(1) page positions,
     and PR #57's per-paragraph pagination keys and in-place checkpoints
 
-  Native format WFG21; the reader supports WFG1–21. WFG20 shipped in 0.6.15. WFG21
-  (unequal page margins, underline styles and capitals) is in 0.6.16, prepared but not yet
-  published. Once 0.6.16 is tagged, further format changes need WFG22.
+  Native format WFG21; the reader supports WFG1–21. WFG21 (unequal page margins,
+  underline styles and capitals) shipped in 0.6.16, so further format changes need WFG22.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
-- Last published release: **v0.6.15** (tag at a452901, 2026-11-27).
+- Last published release: **v0.6.16** (tag at e122fba, 2026-11-29).
   - Windows installers and ZIPs are checksum-verified.
-  - Snap stable is `0.6.15-preview`, amd64 rev 99 / arm64 rev 98, promoted by verified
-    run 46021933095.
-  - Both channels read WFG1–20.
+  - Snap stable is `0.6.16-preview`, amd64 rev 107 / arm64 rev 106, promoted by verified
+    run 46256256751.
+  - Both channels read WFG1–21.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
   again; nothing is promoted until both archives verify.
 - PR #43 (0.6.9 publication evidence) is open on `codex/release-0.6.9-handoff`.
   Preserve it, and don't delete other branches or worktrees without asking.
-- Latest verification (2026-11-27):
-  - Main a452901 (0.6.15) passed CI on PR #72, including both Windows installer builds and
+- Latest verification (2026-11-29):
+  - Main e122fba (0.6.16) passed CI on PR #77, including both Windows installer builds and
     both strict-confinement Snap builds, and all six CTest suites locally on Windows ARM64.
-  - Ubuntu ran in CI only for 0.6.15.
-  - Keystroke benchmark remeasured 2026-11-27, three alternating runs each on a ~50% busy
-    machine: 0.6.14 median 2.74–3.16 ms (p95 3.5–4.2) against 0.6.13 3.13–3.74 ms
-    (p95 4.4–12.9). No regression.
+  - Ubuntu ran in CI only for 0.6.16.
+  - Keystroke benchmark 2026-11-28 not measured reliably (machine at 100% CPU); in the
+    calmest round 0.6.15 had a 4.86 ms median against 5.31 ms for 0.6.16. No regression
+    stood out, but 5–10% can't be ruled out. Remeasure on a quiet machine.
   - No new Word automation result exists for WFG16/17 features; the last attempt stalled.
 
 ## Next work (in order)

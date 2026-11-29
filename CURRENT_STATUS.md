@@ -8,13 +8,13 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.15 | a452901 | Released 2026-11-27, checksums verified |
-| Snap stable (amd64 99 / arm64 98) | 0.6.15-preview | a452901 | Promotion run 46021933095 |
+| GitHub release (Windows x64/ARM64) | 0.6.16 | e122fba | Released 2026-11-29, checksums verified |
+| Snap stable (amd64 107 / arm64 106) | 0.6.16-preview | e122fba | Promotion run 46256256751 |
 
-Both channels read WFG1–20. Previous release: 0.6.14 (38b5d00). Release notes:
-`docs/releases/v0.6.15.md`.
+Both channels read WFG1–21. Previous release: 0.6.15 (a452901). Release notes:
+`docs/releases/v0.6.16.md`.
 
-## In 0.6.16 (since 0.6.15; prepared, not yet published)
+## In 0.6.16 (since 0.6.15)
 
 Release notes: `docs/releases/v0.6.16.md`. Version 0.6.16 / `0.6.16-preview`.
 
