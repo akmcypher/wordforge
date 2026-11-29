@@ -497,7 +497,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             do {
                 const double available = lineWidth(start);
                 std::size_t fit = start;
-                ShapedLine fitted = shapeRange(start, start);
+                // Shaping an empty range measures a space for the line height, so it is done
+                // only for a line that ends up empty, not as every line's starting value.
+                ShapedLine fitted;
                 if (singleLine) {
                     fit = text.size();
                     fitted = std::move(complete);
@@ -548,6 +550,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                         boundary = nextGrapheme(paragraph, boundary);
                     }
                 }
+                if (fit == start)
+                    fitted = shapeRange(start, start);
                 Line line;
                 line.start = start;
                 line.end = fit;

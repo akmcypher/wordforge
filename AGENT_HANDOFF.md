@@ -6,7 +6,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- `main` holds everything through PR #78 (release 0.6.16, then the Word fidelity framework):
+- `main` holds everything through PR #80 (release 0.6.16, then the Word fidelity framework
+  and its first fixes, prepared as 0.6.17 but not yet published):
   - features: sections/columns, tab stops and TOC dot leaders, keep-with-next and
     keep-lines, widow/orphan control, superscript/subscript, and in 0.6.13 Word table
     styles (PR #59), Word's style defaults kept (PR #61), contextual and character
@@ -65,7 +66,7 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
    - DOCX fidelity: all 114 documents of the Word corpus now open without warnings, so
      the next step is a larger, more varied corpus and checking saved files in Word
    - accessibility
-3. Word visual fidelity (framework and first fixes in PR #78, after 0.6.16, for 0.6.17): next is the vertical drift (Aptos pitch 16.97 against Word's
+3. Word visual fidelity (framework and first fixes in PRs #78/#80, prepared as 0.6.17): next is the vertical drift (Aptos pitch 16.97 against Word's
    16.94 pt, heading spacing, table rows), then line breaking in documents with tracked
    changes and headings. Then verify saved files in Word for round-trip certification.
    See `docs/evidence/2026-11-28-word-fidelity-harness.md`.

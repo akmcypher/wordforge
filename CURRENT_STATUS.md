@@ -14,9 +14,11 @@ per-feature support table.
 Both channels read WFG1–21. Previous release: 0.6.15 (a452901). Release notes:
 `docs/releases/v0.6.16.md`.
 
-## Since 0.6.16 (for 0.6.17)
+## In 0.6.17 (since 0.6.16; prepared, not yet published)
 
-- **Word fidelity framework (PR #78, after 0.6.16, for 0.6.17):**
+Release notes: `docs/releases/v0.6.17.md`. Version 0.6.17 / `0.6.17-preview`.
+
+- **Word fidelity framework (PRs #78 and #80):**
   Word references from Word's own PDF export, a headless CLI (render-pdf, render-png,
   inspect-layout, inspect-package), visual and layout comparison and a DOCX feature matrix
   with eight separate levels (`docs/compat/docx-matrix.json`). Fixed from its measurements:
@@ -27,6 +29,8 @@ Both channels read WFG1–21. Previous release: 0.6.15 (a452901). Release notes:
   drift is the main gap; no feature is round-trip certified.
   See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
 - No native format change: WFG21 is unchanged; a new one would need WFG22.
+- Evidence: `docs/evidence/2026-11-28-word-fidelity-harness.md`; release benchmark in
+  `docs/evidence/2026-11-29-release-0.6.17.md`.
 
 ## In 0.6.16 (since 0.6.15)
 
