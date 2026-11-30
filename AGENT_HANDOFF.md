@@ -25,10 +25,10 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
-- Last published release: **v0.6.17** (tag at a749b5e, 2026-11-29).
+- Last published release: **v0.6.18** (tag at 49a2c23, 2026-11-30).
   - Windows installers and ZIPs are checksum-verified.
-  - Snap stable is `0.6.17-preview`, amd64 rev 111 / arm64 rev 112, promoted by verified
-    run 46361007441 on 2026-11-30.
+  - Snap stable is `0.6.18-preview`, amd64 rev 114 / arm64 rev 113, promoted by verified
+    run 46415981119 on 2026-11-30. Windows publication run 46411873353 succeeded.
   - Both channels read WFG1–21.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
@@ -46,10 +46,16 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Next work (in order)
 
-0. The 0.6.18 branch overlaps body paragraph spacing (max of after/before), retains
+0. The 0.6.19 branch extends overlap to paragraphs inside each visible cell.
+   It keeps the first before/final after, skips covered empty merge paragraphs,
+   and shares measurement for row sizing and placement. Cell insets, row-height
+   properties and row splitting remain open. See
+   `docs/evidence/2026-11-30-cell-paragraph-spacing.md`.
+
+   Published 0.6.18 overlaps body paragraph spacing (max of after/before), retains
    the first paragraph's before spacing and uses the same rule in keep reservations.
-   Pagination keys include the resulting gap. Tables and section boundaries need
-   separate Word measurements. No WFG change. See
+   Pagination keys include the resulting gap. Cell gaps are measured for 0.6.19;
+   section boundaries still need separate Word measurements. No WFG change. See
    `docs/evidence/2026-11-30-body-paragraph-spacing.md` for measured acceptance.
 
 1. **Rest of M2 performance.** The first slice of 2A, incremental pagination, is done.

@@ -8,13 +8,24 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.17 | a749b5e | Released 2026-11-29 |
-| Snap stable (amd64 111 / arm64 112) | 0.6.17-preview | a749b5e | Verified promotion run 46361007441 (2026-11-30) |
+| GitHub release (Windows x64/ARM64) | 0.6.18 | 49a2c23 | Released 2026-11-30; run 46411873353 |
+| Snap stable (amd64 114 / arm64 113) | 0.6.18-preview | 49a2c23 | Verified promotion run 46415981119 (2026-11-30) |
 
-Both channels read WFG1–21. Previous release: 0.6.16 (e122fba). Release notes:
-`docs/releases/v0.6.17.md`.
+Both channels read WFG1–21. Previous release: 0.6.17 (a749b5e). Release notes:
+`docs/releases/v0.6.18.md`.
 
-## Prepared for 0.6.18 (not published)
+## Prepared for 0.6.19 (not published)
+
+- Paragraph spacing now overlaps inside each visible table cell, extending the
+  body fix from 0.6.18. Row measurement uses the same gap as text placement.
+  Contextual spacing and covered empty merge paragraphs are respected.
+- WFG21 unchanged. Word evidence and limits:
+  `docs/evidence/2026-11-30-cell-paragraph-spacing.md`.
+- Verification: six suites pass on Windows/Ubuntu ARM64; 114 corpus round-trips
+  have zero warnings and unchanged geometry. Two targeted Word fixtures improve
+  mean baseline p95 from 51.602 to 11.603 pt. Cell positioning remains partial.
+
+## In 0.6.18
 
 - Body paragraph spacing overlaps as in Word: the larger of the preceding after
   and following before spacing wins. The first paragraph retains its before

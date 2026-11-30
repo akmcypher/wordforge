@@ -404,3 +404,17 @@ TEST(IncrementalLayout, OverlappedSpacingChangesMatchFreshComposition) {
         s.edit([&](Editor &e) { e.undo(); });
     }
 }
+
+TEST(IncrementalLayout, CellSpacingChangesAndUndoMatchFreshComposition) {
+    Editor e;
+    e.insertTable(20, 2);
+    e.replace(u"Alpha\nBravo\nCharlie");
+    Session s(std::move(e));
+    for (const auto at : {0u, 1u, 2u, 20u}) {
+        s.edit([&](Editor &editor) {
+            caret(editor, at);
+            editor.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 20; });
+        });
+        s.edit([&](Editor &editor) { editor.undo(); });
+    }
+}

@@ -1442,3 +1442,86 @@ TEST(Spacing, KeepReservationUsesTheSameOverlappedSpacingAsPlacement) {
     ASSERT_EQ(fitted.lines.size(), 3u);
     EXPECT_EQ(fitted.pageCount, 1u);
 }
+
+TEST(Spacing, CellParagraphsOverlapWithoutBorrowingFromOtherCells) {
+    Shaper shaper(systemFontFiles());
+    for (double after : {8.0, 20.0}) {
+        Editor e;
+        e.insertTable(1, 2);
+        e.replace(u"Alpha\nBravo\nCharlie");
+        e.nextCell();
+        e.replace(u"Delta");
+        e.selection = {{0, 0}, {3, 5}};
+        e.formatParagraph([&](auto &p) {
+            p.spaceBefore = 12; p.spaceAfter = after; p.lineSpacing = 1;
+        });
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        ASSERT_EQ(layout.cells.size(), 2u);
+        ASSERT_GE(layout.lines.size(), 4u); // insertTable also leaves a body paragraph
+        const auto top = [](const auto &line) { return line.baseline - line.shaped.ascent; };
+        EXPECT_NEAR(top(layout.lines[0]), layout.cells[0].y + 4 + 12, 0.01);
+        EXPECT_NEAR(top(layout.lines[3]), top(layout.lines[0]), 0.01);
+        for (std::size_t i = 1; i < 3; ++i)
+            EXPECT_NEAR(top(layout.lines[i]) - top(layout.lines[i - 1]) -
+                        layout.lines[i - 1].height, std::max(12.0, after), 0.01);
+        EXPECT_NEAR(layout.cells[0].height,
+                    top(layout.lines[2]) - layout.cells[0].y +
+                    layout.lines[2].height + after + 4, 0.01);
+    }
+}
+
+TEST(Spacing, CellOverlapControlsRowFittingAndContextualSpacing) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.insertTable(2, 1);
+    e.replace(u"Alpha\nBravo\nCharlie");
+    e.selection = {{0, 0}, {2, 7}};
+    e.formatParagraph([](auto &p) {
+        p.spaceBefore = 12; p.spaceAfter = 8; p.lineSpacing = 1;
+    });
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto height = 4 + 12 + layout.lines[0].height + layout.lines[1].height +
+                        layout.lines[2].height + 2 * 12 + 8 + 4;
+    // Enough for the correctly measured rows, but not the old summed gaps.
+    e.document.page = PageStyle::uniform(400, 40 + height + layout.cells[1].height + 1, 20);
+    engine.clear();
+    layout = engine.compose(e.document);
+    EXPECT_EQ(layout.cells[0].page, layout.cells[1].page);
+    e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
+    engine.clear();
+    layout = engine.compose(e.document);
+    for (std::size_t i = 1; i < 3; ++i)
+        EXPECT_NEAR(layout.lines[i].baseline - layout.lines[i - 1].baseline,
+                    layout.lines[i - 1].height, 0.01);
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                layout.cells[0].y + 16, 0.01); // first before remains
+    EXPECT_NEAR(layout.cells[0].height,
+                height - 24, 0.01); // two contextual gaps removed
+}
+
+TEST(Spacing, MergedCellKeepsOverlappedGapsAndIgnoresCoveredEmptyCells) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.insertTable(2, 1);
+    e.replace(u"Alpha\nBravo");
+    e.nextCell();
+    e.replace(u"Charlie");
+    e.selection = {{0, 0}, {2, 7}};
+    e.formatParagraph([](auto &p) {
+        p.spaceBefore = 12; p.spaceAfter = 8; p.lineSpacing = 1;
+    });
+    e.mergeCells();
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.cells.size(), 1u);
+    ASSERT_GE(layout.lines.size(), 3u);
+    for (std::size_t i = 1; i < 3; ++i)
+        EXPECT_NEAR(layout.lines[i].baseline - layout.lines[i - 1].baseline -
+                    layout.lines[i - 1].height, 12, 0.01);
+    const auto &last = layout.lines[2];
+    EXPECT_NEAR(layout.cells[0].height,
+                last.baseline - last.shaped.ascent - layout.cells[0].y +
+                last.height + 8 + 4, 0.01);
+}

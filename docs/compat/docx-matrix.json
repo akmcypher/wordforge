@@ -41,7 +41,7 @@
     {"id": "para.indents", "area": "Paragraph", "ooxml": "w:ind", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
      "note": "020/021-indents measured: same line starts as Word"},
     {"id": "para.spacing", "area": "Paragraph", "ooxml": "w:spacing before/after/line", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
-     "note": "Body before/after spacing overlaps (larger wins); the first paragraph keeps before spacing. Word-measured with Arial fixtures and 114-document geometry comparison for 0.6.18. Table cell spacing and remaining vertical offsets are open", "evidence": "docs/evidence/2026-11-30-body-paragraph-spacing.md"},
+   "note": "Body and cell before/after spacing overlaps (larger wins); the first paragraph keeps before spacing. Word-measured with Arial body and cell fixtures. Cell insets, remaining vertical offsets and page-top behavior remain open", "evidence": "docs/evidence/2026-11-30-cell-paragraph-spacing.md"},
     {"id": "para.contextual-spacing", "area": "Paragraph", "ooxml": "w:contextualSpacing", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no"},
     {"id": "para.tabs", "area": "Paragraph", "ooxml": "w:tabs", "parsed": "partial", "in_model": "partial", "rendered": "partial", "editable": "partial", "exported": "partial", "word_verified": "unverified", "roundtrip_certified": "no",
      "note": "left, centre and right stops with dot leaders; decimal and bar tabs and other leaders unsupported"},

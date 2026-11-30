@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <unicode/ubrk.h>
 #include <unordered_set>
@@ -846,6 +847,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 double height = 4;
                 std::size_t first = 0, last = 0;
                 bool seen = false;
+                std::optional<double> previousAfter;
             };
             std::map<std::pair<std::size_t, std::size_t>, Box> boxes;
             std::vector<NoteBlock> groupNotes;
@@ -872,7 +874,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     (row != p.cell->row || column != p.cell->column) && p.text().empty();
                 const double boxWidth = edges[column + box.columns] - edges[column];
                 if (!ghost)
-                    box.height += spaceBefore(end);
+                    // Each visible cell has its own spacing predecessor. The cursor
+                    // already includes its after spacing; overlap adjacent margins.
+                    box.height += box.previousAfter
+                                      ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
+                                      : spaceBefore(end);
                 const auto firstNote = notesSoFar + 1;
                 for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
                     groupNotes.push_back(std::move(block));
@@ -892,8 +898,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     }
                     box.lines.push_back(std::move(line));
                 }
-                if (!ghost)
+                if (!ghost) {
                     box.height += spaceAfter(end);
+                    box.previousAfter = spaceAfter(end);
+                }
             }
             // Row heights: single-row cells first, then spanning cells stretch their last row.
             std::vector<double> heights(groupEnd - cell.row, 24);
