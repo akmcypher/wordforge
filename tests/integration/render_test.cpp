@@ -1,4 +1,6 @@
+#include "core/rendering/page_export.hpp"
 #include "core/rendering/page_renderer.hpp"
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -24,7 +26,7 @@ TEST(Rendering, HeadersAndFootersArePaintedAndInvalidatePages) {
         return count;
     };
     renderer.synchronize(engine.compose(editor.document));
-    const double margin = editor.document.page.margin, height = editor.document.page.height;
+    const double margin = editor.document.page.marginTop, height = editor.document.page.height;
     EXPECT_EQ(inked(0, margin - 2), 0);
     EXPECT_EQ(inked(height - margin + 2, height), 0);
     auto page = editor.document.page;
@@ -167,4 +169,188 @@ TEST(Rendering, TableBordersProducePixelsAndInvalidateAfterStructuralEdit) {
     EXPECT_EQ(renderer.synchronize(layout), 0);
     e.tableColumn(true);
     EXPECT_EQ(renderer.synchronize(engine.compose(e.document)), 1);
+}
+TEST(Rendering, DashedAndDoubleBordersLeaveGaps) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Editor e;
+    e.insertTable(1, 1);
+    // Pixels along the cell's top line (across it when `across`), inked or not.
+    auto ink = [&](TableBorder border, bool across) {
+        e.setTableBorder(border);
+        const auto layout = engine.compose(e.document);
+        PageRenderer renderer;
+        renderer.synchronize(layout);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600, 850));
+        renderer.drawPage(*surface->getCanvas(), 0);
+        SkPixmap pixels;
+        surface->peekPixels(&pixels);
+        const auto &cell = layout.cells.front();
+        std::vector<bool> inked;
+        const int x = static_cast<int>(cell.x + cell.width / 2), y = static_cast<int>(cell.y);
+        for (int i = -40; i < 40; ++i) {
+            const auto color = across ? pixels.getColor(x, y + i / 8) : pixels.getColor(x + i, y);
+            inked.push_back((color & 0xffffff) < 0x808080);
+        }
+        return inked;
+    };
+    auto runs = [](const std::vector<bool> &inked) { // inked runs
+        int count = 0;
+        for (std::size_t i = 0; i < inked.size(); ++i)
+            count += inked[i] && (i == 0 || !inked[i - 1]);
+        return count;
+    };
+    EXPECT_EQ(runs(ink({1, 0xff000000}, false)), 1);
+    EXPECT_GE(runs(ink({1, 0xff000000, BorderStyle::Dashed}, false)), 10);
+    EXPECT_GE(runs(ink({1, 0xff000000, BorderStyle::Dotted}, false)), 30);
+    // Across a 6-point double line: two lines with a gap between.
+    EXPECT_EQ(runs(ink({6, 0xff000000, BorderStyle::Double}, true)), 2);
+    EXPECT_EQ(runs(ink({6, 0xff000000}, true)), 1);
+}
+TEST(Rendering, DiagonalCellBordersCrossTheCell) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Editor e;
+    e.insertTable(1, 1);
+    e.setTableBorder({0, 0xff000000});
+    auto document = e.document;
+    document.tables[0].cellBorders = {{0, 0, CellSide::DiagonalDown, {2, 0xff000000}}};
+    const auto layout = engine.compose(document);
+    PageRenderer renderer;
+    renderer.synchronize(layout);
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600, 850));
+    renderer.drawPage(*surface->getCanvas(), 0);
+    SkPixmap pixels;
+    ASSERT_TRUE(surface->peekPixels(&pixels));
+    const auto &cell = layout.cells.front();
+    auto inked = [&](double fx, double fy) {
+        return (pixels.getColor(static_cast<int>(cell.x + fx * cell.width),
+                                static_cast<int>(cell.y + fy * cell.height)) &
+                0xffffff) < 0x808080;
+    };
+    EXPECT_TRUE(inked(0.5, 0.5));    // through the middle
+    EXPECT_FALSE(inked(0.25, 0.75)); // not the other diagonal
+    EXPECT_FALSE(inked(0.75, 0.25));
+}
+TEST(Rendering, IncrementalEditsRerecordOnlyChangedPagesAndMatchAFreshRenderer) {
+    std::u16string text;
+    for (int n = 0; n < 300; ++n)
+        text += (n ? u"\n" : u"") + std::u16string(u"Paragraph text that fills a line or so of the page.");
+    Editor editor;
+    editor.replace(text);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    PageRenderer renderer;
+    auto layout = engine.compose(editor.document);
+    renderer.synchronize(layout);
+    ASSERT_GT(layout.pageCount, 5u);
+    auto pixels = [](const PageRenderer &source, const Layout &from, std::size_t page) {
+        const auto &style = from.pageStyle(page);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(
+            static_cast<int>(style.width), static_cast<int>(style.height)));
+        source.drawPage(*surface->getCanvas(), page);
+        SkPixmap map;
+        surface->peekPixels(&map);
+        const auto *bytes = static_cast<const char *>(map.addr());
+        return std::string(bytes, map.computeByteSize());
+    };
+    auto check = [&](std::size_t expectedMaximum) {
+        layout = engine.compose(editor.document, std::move(layout));
+        EXPECT_LE(renderer.synchronize(layout), expectedMaximum);
+        LayoutEngine freshEngine(shaper);
+        const auto fresh = freshEngine.compose(editor.document);
+        PageRenderer freshRenderer;
+        freshRenderer.synchronize(fresh);
+        for (std::size_t page = 0; page < layout.pageCount; ++page)
+            EXPECT_EQ(pixels(renderer, layout, page), pixels(freshRenderer, fresh, page))
+                << "page " << page;
+    };
+    editor.selection = {{150, 0}, {150, 0}};
+    editor.replace(u"x");
+    check(1);
+    // A new paragraph near the start moves every later page by a line; pages reflow.
+    editor.selection = {{3, 5}, {3, 5}};
+    editor.insertParagraphBreak();
+    check(layout.pageCount);
+    editor.undo();
+    check(layout.pageCount);
+}
+
+TEST(Rendering, UnderlineStylesDrawTheirPatterns) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Editor e;
+    e.replace(u"MMMMMMMMMMMMMMMMMMMM");
+    e.selection = {{0, 0}, {0, 20}};
+    // Inked runs along the underline (across it when `across`), below the text.
+    auto ink = [&](UnderlineStyle style, bool across) {
+        e.format([style](CharacterStyle &s) {
+            s.size = 24;
+            s.underline = true;
+            s.underlineStyle = style;
+        });
+        const auto layout = engine.compose(e.document);
+        PageRenderer renderer;
+        renderer.synchronize(layout);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600, 850));
+        renderer.drawPage(*surface->getCanvas(), 0);
+        SkPixmap pixels;
+        surface->peekPixels(&pixels);
+        const auto &line = layout.lines.front();
+        const int x = static_cast<int>(line.x + line.shaped.width / 2);
+        const int y = static_cast<int>(line.baseline + 2);
+        std::vector<bool> inked;
+        if (across)
+            for (int i = -2; i < 10; ++i) // from just below the glyphs' baseline down
+                inked.push_back((pixels.getColor(x, y + i) & 0xffffff) < 0xa0a0a0);
+        else
+            for (int i = -100; i < 100; ++i)
+                inked.push_back((pixels.getColor(x + i, y) & 0xffffff) < 0xa0a0a0);
+        return inked;
+    };
+    auto runs = [](const std::vector<bool> &inked) {
+        int count = 0;
+        for (std::size_t i = 0; i < inked.size(); ++i)
+            count += inked[i] && (i == 0 || !inked[i - 1]);
+        return count;
+    };
+    auto count = [](const std::vector<bool> &inked) {
+        return static_cast<int>(std::count(inked.begin(), inked.end(), true));
+    };
+    EXPECT_EQ(runs(ink(UnderlineStyle::Single, false)), 1);
+    EXPECT_GE(runs(ink(UnderlineStyle::Dashed, false)), 6);
+    EXPECT_GE(runs(ink(UnderlineStyle::Dotted, false)), 20);
+    EXPECT_GE(runs(ink(UnderlineStyle::Wavy, false)), 4); // crosses the line now and then
+    EXPECT_EQ(runs(ink(UnderlineStyle::Double, true)), 2);
+    EXPECT_GT(count(ink(UnderlineStyle::Thick, true)), count(ink(UnderlineStyle::Single, true)));
+}
+TEST(Rendering, ExportsPdfAndPagePngsFromTheSameScene) {
+    Editor editor;
+    editor.replace(u"First page");
+    editor.insertPageBreak();
+    editor.replace(u"Second page");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_EQ(layout.pageCount, 2u);
+    const auto pdf = renderPdf(layout, "test");
+    ASSERT_GT(pdf.size(), 200u);
+    EXPECT_EQ(pdf.substr(0, 5), "%PDF-");
+    std::size_t pages = 0;
+    for (auto at = pdf.find("/Type /Page"); at != std::string::npos; at = pdf.find("/Type /Page", at + 1))
+        if (pdf.compare(at, 12, "/Type /Pages") != 0)
+            ++pages;
+    EXPECT_EQ(pages, 2u);
+    const auto png = renderPagePng(layout, 1, 72);
+    ASSERT_GT(png.size(), 100u);
+    EXPECT_EQ(png.substr(1, 3), "PNG");
+    // Width and height (big-endian at bytes 16-23): the page at 72 dpi, rounded up.
+    auto be32 = [&](std::size_t at) {
+        return (std::uint32_t(std::uint8_t(png[at])) << 24) | (std::uint32_t(std::uint8_t(png[at + 1])) << 16) |
+               (std::uint32_t(std::uint8_t(png[at + 2])) << 8) | std::uint8_t(png[at + 3]);
+    };
+    EXPECT_EQ(be32(16), static_cast<std::uint32_t>(std::ceil(layout.pageStyle(1).width)));
+    EXPECT_EQ(be32(20), static_cast<std::uint32_t>(std::ceil(layout.pageStyle(1).height)));
+    EXPECT_THROW(renderPagePng(layout, 2, 72), std::out_of_range);
+    EXPECT_THROW(renderPagePng(layout, 0, 5), std::invalid_argument);
 }

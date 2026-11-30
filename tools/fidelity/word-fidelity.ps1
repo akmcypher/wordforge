@@ -40,6 +40,7 @@ function Clean([string]$text) {
 function Get-WordFacts([string]$path) {
     $d = $word.Documents.Open([string]$path, $false, $true, $false)
     try {
+        $d.Repaginate()
         $text = Clean $d.Content.Text
         $notes = @()
         foreach ($s in $d.Sections) {
@@ -70,7 +71,9 @@ function Get-WordFacts([string]$path) {
             }
         }
         return [ordered]@{
-            words = $d.ComputeStatistics(0); pages = $d.ComputeStatistics(2)
+            # ComputeStatistics(wdStatisticPages) reports 1 for a hidden document; the page count of
+            # the finished pagination is Information(wdNumberOfPagesInDocument).
+            words = $d.ComputeStatistics(0); pages = $d.Content.Information(4)
             tables = $d.Tables.Count; images = $d.InlineShapes.Count
             footnotes = $d.Footnotes.Count; endnotes = $d.Endnotes.Count
             comments = $d.Comments.Count; revisions = $d.Revisions.Count

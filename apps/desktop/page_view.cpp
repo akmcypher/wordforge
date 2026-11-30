@@ -1,6 +1,7 @@
 #include "apps/desktop/page_view.hpp"
 #include "apps/desktop/clipboard.hpp"
 #include "apps/desktop/spelling.hpp"
+#include "core/rendering/page_export.hpp"
 #include <QApplication>
 #include <QDateTime>
 #include <QTime>
@@ -29,13 +30,10 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
-#include <include/codec/SkJpegDecoder.h>
 #include <include/core/SkData.h>
 #include <include/core/SkPaint.h>
 #include <include/core/SkStream.h>
 #include <include/core/SkSurface.h>
-#include <include/docs/SkPDFDocument.h>
-#include <include/encode/SkJpegEncoder.h>
 #include <stdexcept>
 namespace wf {
 PageView::PageView(QWidget *parent)
@@ -65,11 +63,20 @@ double PageView::widestPage() const {
     return widest;
 }
 double PageView::pageOffset(std::size_t page) const {
-    // Usually every page has the first page's height; add the differences only.
-    double offset = static_cast<double>(page) * layout_.page.height;
-    for (std::size_t i = 0; i < page && i < layout_.pageStyles.size(); ++i)
-        offset += layout_.pageStyles[i].height - layout_.page.height;
-    return offset;
+    // Prefix sums of the page heights, so finding a page's position is O(1); painting asks
+    // for it once per laid-out line.
+    if (!layout_.generation || pageOffsetsGeneration_ != layout_.generation ||
+        pageOffsets_.size() != layout_.pageCount + 1) {
+        pageOffsets_.assign(1, 0.0);
+        pageOffsets_.reserve(layout_.pageCount + 1);
+        for (std::size_t i = 0; i < layout_.pageCount; ++i)
+            pageOffsets_.push_back(pageOffsets_.back() + layout_.pageStyle(i).height);
+        pageOffsetsGeneration_ = layout_.generation;
+    }
+    if (page < pageOffsets_.size())
+        return pageOffsets_[page];
+    return pageOffsets_.back() +
+           static_cast<double>(page - layout_.pageCount) * layout_.page.height;
 }
 double PageView::pageLeft(std::size_t page) const {
     const double widest = widestPage();
@@ -81,11 +88,16 @@ double PageView::pageTop(std::size_t index) const {
            verticalScrollBar()->value();
 }
 std::size_t PageView::pageAtY(double viewportY) const {
-    std::size_t page = 0;
-    while (page + 1 < layout_.pageCount &&
-           pageTop(page + 1) - 12 <= viewportY)
-        ++page;
-    return page;
+    // The last page whose top (less the gap above it) is at or above viewportY.
+    std::size_t low = 0, high = layout_.pageCount ? layout_.pageCount - 1 : 0;
+    while (low < high) {
+        const auto middle = low + (high - low + 1) / 2;
+        if (pageTop(middle) - 12 <= viewportY)
+            low = middle;
+        else
+            high = middle - 1;
+    }
+    return low;
 }
 void PageView::updateScrollbars() {
     verticalScrollBar()->setPageStep(viewport()->height());
@@ -165,7 +177,8 @@ bool PageView::change(const std::function<void(Editor &)> &command) {
             present(false);
             return true;
         }
-        auto nextLayout = engine_.compose(candidate.document);
+        // Recomposes only around the change; the failure path below recomposes fully.
+        auto nextLayout = engine_.compose(candidate.document, std::move(layout_));
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);
@@ -280,7 +293,7 @@ bool PageView::insertPicture(const QString &path) {
         const auto &paragraph = document().paragraphs[selection().focus.paragraph];
         const auto maxWidth = writingWidth();
         const auto maxHeight =
-            (page.height - 2 * page.margin) / paragraph.lineSpacing - typingStyle().size;
+            page.contentHeight() / paragraph.lineSpacing - typingStyle().size;
         double width = pixels.width() * 0.75, height = pixels.height() * 0.75;
         const auto fit = std::min({1.0, 360.0 / width, maxWidth / width, maxHeight / height});
         width *= fit;
@@ -463,7 +476,7 @@ bool PageView::shadeCells(std::uint32_t color) {
 double PageView::writingWidth() const {
     const auto page = sectionPage();
     const auto &paragraph = document().paragraphs[selection().focus.paragraph];
-    double width = (page.width - 2 * page.margin -
+    double width = (page.contentWidth() -
                     static_cast<double>(page.columns - 1) * page.columnGap) /
                    static_cast<double>(page.columns);
     if (paragraph.cell) {
@@ -744,7 +757,10 @@ void PageView::paintSpelling(QPainter &painter) {
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(pen);
     const auto height = viewport()->height();
+    const auto firstPage = pageAtY(-4), lastPage = pageAtY(height + 4);
     for (const auto &line : layout_.lines) {
+        if (line.page < firstPage || line.page > lastPage)
+            continue;
         const auto y = pageTop(line.page) + (line.baseline + 2) * scale();
         if (y < -4 || y > height + 4)
             continue;
@@ -901,7 +917,10 @@ void PageView::keyPressEvent(QKeyEvent *event) {
     }
     if (event->matches(QKeySequence::Underline)) {
         const bool value = !editor_.typingStyle.underline;
-        format([value](auto &s) { s.underline = value; });
+        format([value](auto &s) {
+            s.underline = value;
+            s.underlineStyle = UnderlineStyle::Single;
+        });
         return;
     }
     if (event->modifiers().testFlag(Qt::ControlModifier) &&
@@ -984,12 +1003,12 @@ void PageView::keyPressEvent(QKeyEvent *event) {
         auto page = caret.page;
         double y = caret.y + direction * caret.height + caret.height / 2;
         const auto &sheet = layout_.pageStyle(page);
-        if (y < sheet.margin && page) {
+        if (y < sheet.marginTop && page) {
             --page;
-            y = layout_.pageStyle(page).height - layout_.pageStyle(page).margin - 1;
-        } else if (y > sheet.height - sheet.margin && page + 1 < layout_.pageCount) {
+            y = layout_.pageStyle(page).height - layout_.pageStyle(page).marginBottom - 1;
+        } else if (y > sheet.height - sheet.marginBottom && page + 1 < layout_.pageCount) {
             ++page;
-            y = layout_.pageStyle(page).margin;
+            y = layout_.pageStyle(page).marginTop;
         }
         moveCaret(layout_.hitTest(caret.x, y, page), extend);
         return;
@@ -1145,35 +1164,11 @@ void PageView::print(QPrinter &printer) {
 }
 void PageView::exportPdf(const QString &path) {
     // Export the committed scene; preedit text never enters persisted files.
-    const auto committed = engine_.compose(editor_.document);
-    PageRenderer renderer;
-    renderer.synchronize(committed);
-    SkDynamicMemoryWStream stream;
-    SkPDF::Metadata metadata;
-    metadata.fCreator = SkString("Wordforge");
-    metadata.jpegDecoder = [](sk_sp<SkData> data) {
-        return SkJpegDecoder::Decode(std::move(data), nullptr);
-    };
-    metadata.jpegEncoder = [](SkWStream *destination, const SkPixmap &pixels, int quality) {
-        SkJpegEncoder::Options options;
-        options.fQuality = quality;
-        return SkJpegEncoder::Encode(destination, pixels, options);
-    };
-    auto pdf = SkPDF::MakeDocument(&stream, metadata);
-    if (!pdf)
-        throw std::runtime_error("Skia PDF backend is unavailable");
-    for (std::size_t page = 0; page < committed.pageCount; ++page) {
-        auto *canvas = pdf->beginPage(static_cast<float>(committed.pageStyle(page).width),
-                                      static_cast<float>(committed.pageStyle(page).height));
-        renderer.drawPage(*canvas, page);
-        pdf->endPage();
-    }
-    pdf->close();
-    auto bytes = stream.detachAsData();
+    const auto bytes = renderPdf(engine_.compose(editor_.document));
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
-        file.write(static_cast<const char *>(bytes->data()), static_cast<qint64>(bytes->size())) !=
-            static_cast<qint64>(bytes->size()) ||
+        file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
+            static_cast<qint64>(bytes.size()) ||
         !file.commit())
         throw std::runtime_error("Could not atomically save the PDF");
 }

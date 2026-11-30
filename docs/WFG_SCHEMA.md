@@ -1,5 +1,76 @@
 # Native WFG schema and migration
 
+**WFG21 (unequal page margins, underline styles, capitals; 0.6.16)** adds:
+- **Page margins:** the root attributes `marginBottom`, `marginLeft` and `marginRight`
+  (points, 0–1400) beside `margin`, which is now the top margin. Each section break
+  likewise gains `sectionMarginBottom`, `sectionMarginLeft` and `sectionMarginRight`
+  beside `sectionMargin`. A missing side takes the top margin's value, so equal margins
+  are written as `margin` alone.
+- **Underline styles:** `underlineStyle` on runs (`r`, `note`, `image`), paragraph styles
+  and character styles: `double`, `thick`, `dotted`, `dashed` or `wavy`. Absent means a
+  single line; it is allowed only with `underline="true"`.
+- **Capitals:** boolean `caps` (all caps) and `smallCaps` on runs, paragraph styles and
+  character styles. The text keeps the letters as typed; all caps wins when both are on.
+  Bit 10 (1024) of a run's `direct` mask marks capitals set directly.
+
+WFG21 is written only for documents with unequal margins on the page or a section, an
+underline style other than single, or all caps or small caps; others
+keep their earlier version and still open in 0.6.15. It includes everything in WFG20.
+WFG1–20 reject the new attributes.
+
+**WFG20 (first-page headers, border styles, diagonal borders; 0.6.15)** adds:
+- **First-page headers and footers:** `<firstHeader>` and `<firstFooter>` elements with
+  the `left`/`center`/`right` attributes of `<header>`. With the root attribute
+  `differentFirstPage` on, the document's first page shows them instead of the header and
+  footer; without them it shows none, as before.
+- **Border styles:** `borderStyle` on `table` and `style` on `cellBorder`, one of
+  `dashed`, `dotted` or `double`; absent means a single line. A double line's `width`
+  covers both lines and the gap between them.
+- **Diagonal cell borders:** `cellBorder` `side` may also be `diagonalDown` (top left to
+  bottom right) or `diagonalUp` (bottom left to top right). Only the cell draws them; the
+  table's border never does.
+
+WFG20 is written only for documents that use one of these; others keep their earlier
+version. It includes everything in WFG19. WFG1–19 reject the new elements and attributes.
+
+**WFG19 (even-page headers, bookmark ranges, cell borders; 0.6.14)** adds:
+- **Even-page headers and footers:** the root attribute `differentOddEven` (boolean) and
+  `<evenHeader>`/`<evenFooter>` elements with the `left`/`center`/`right` attributes of
+  `<header>`. With the switch on, even pages (2, 4, ...) show them instead of the header
+  and footer.
+- **Bookmark ranges:** a `bookmark` may carry `endParagraph`, `endOffset` and `endAffinity`
+  (all three); without them it is a place, as before. The end must not come before the
+  start.
+- **Cell borders:** `<cellBorder row column side width color>` children of `table`, with
+  `side` one of `top`, `right`, `bottom`, `left`, `width` 0–6 points (0: no line) and an
+  opaque ARGB `color`. At most one per cell side; on a merged cell, set on its top-left
+  cell. A shared side shows the wider of the two cells' lines, each the cell's own or the
+  table's border.
+
+WFG19 is written only for documents that use one of these; others keep their earlier
+version. It includes everything in WFG18. WFG1–18 reject the new attributes and elements.
+
+**WFG18 (contextual and character spacing)** adds a boolean paragraph/style attribute
+`contextual` (Word's contextual spacing) and a run/style attribute `spacing`: points added
+after each character, -1584 to 1584. Omitted paragraph and run values are false and 0,
+and omitted style values inherit. Paragraph mask bit 10 (0x7ff in total) and character
+mask bit 9 (0x3ff in total) record explicit overrides. WFG1–17 keep their previous masks
+and reject the new attributes and bits.
+
+WFG18 also adds list numbering:
+- **List definitions:** top-level `<list id>` elements, each with exactly nine
+  `<level format text start>` children.
+  - `format` is 0–6: decimal, lower letter, upper letter, lower Roman, upper Roman,
+    bullet, none.
+  - `text` is the label, at most 32 characters, with `%1`–`%9` standing for level numbers.
+  - `start` is 0–32767.
+- **Paragraph attributes:** `listId` names a definition; omitted or 0 means Wordforge's own
+  list of the paragraph's kind. `level` is 0–8. Neither is part of styles or masks.
+
+WFG18 is written only for a paragraph or run using any of these options, a direct bit, an
+optional style value, a list definition, a list id or a level. It includes everything in
+WFG17.
+
 **WFG17 (superscript/subscript)** adds character attribute `baseline`: integer 0
 (normal), 1 (superscript), 2 (subscript). It applies to text/image/note runs and both
 style kinds. Omitted run values are normal; absent style values inherit. Character
@@ -29,7 +100,7 @@ previous version-selection rules and their old defaults.
 
 WFG15 includes WFG14 tab stops and uses the combined paragraph mask 0x1ff.
 WFG14 permits bits 0–6 (0x7f); earlier style formats permit bits 0–5 (0x3f).
-The integrated reader accepts WFG1–17. Mixed tabs/pagination documents use WFG15;
+The integrated reader accepts WFG1–20. Mixed tabs/pagination documents use WFG15;
 tabs-only documents retain WFG14. Regression tests cover combined properties,
 explicit clears, older readers and version-specific mask rejection.
 

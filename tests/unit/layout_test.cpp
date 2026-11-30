@@ -1,5 +1,8 @@
+#include "core/layout/inspect.hpp"
 #include "core/layout/layout.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -16,11 +19,49 @@ Editor widowFixture(Shaper &shaper, std::size_t leading, std::size_t words, doub
     Editor e;
     e.replace(text);
     e.selection = {{0, 0}, Position{e.document.paragraphs.size() - 1, e.document.paragraphs.back().text().size()}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
-    e.document.page = {line.width + 42, (line.ascent + line.descent) * slots + 40, 20};
+    // Spacing 1.1: two and a half lines of a 12 pt font at single spacing (Word's 13.8 pt
+    // for Arial) would leave less than the smallest allowed text area.
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
+    e.document.page = wf::PageStyle::uniform(line.width + 42, (line.ascent + line.descent) * 1.1 * slots + 40, 20);
     e.selection = {{leading, 0}, {leading, 0}};
     return e;
 }
+}
+TEST(CapitalText, AllCapsAndSmallCapsShowCapitalsWithoutChangingTheText) {
+    Shaper shaper(systemFontFiles());
+    auto glyphs = [&](const Paragraph &p) {
+        std::vector<std::uint16_t> ids;
+        for (const auto &run : shaper.shape(p, 0, p.text().size()).runs)
+            for (const auto &glyph : run.glyphs)
+                ids.push_back(glyph.id);
+        return ids;
+    };
+    Paragraph capitals, caps;
+    capitals.runs = {{u"ABC", {}}};
+    caps.runs = {{u"abc", {}}};
+    caps.runs[0].style.caps = true;
+    EXPECT_EQ(glyphs(caps), glyphs(capitals));
+    EXPECT_EQ(caps.text(), u"abc"); // only shown in capitals
+    // A capital that is two letters (sharp s) is left as typed, so indices stay aligned.
+    caps.runs[0] = {u"aßb", caps.runs[0].style};
+    const auto sharp = shaper.shape(caps, 0, 3);
+    EXPECT_EQ(sharp.runs.back().end, 3u);
+
+    // Small caps: lower-case letters become capitals at 80% of the size.
+    Paragraph small;
+    small.runs = {{u"Ab", {}}};
+    small.runs[0].style.smallCaps = true;
+    const auto line = shaper.shape(small, 0, 2);
+    ASSERT_EQ(line.runs.size(), 2u);
+    EXPECT_DOUBLE_EQ(line.runs[0].style.size, 12);
+    EXPECT_DOUBLE_EQ(line.runs[1].style.size, 12 * 0.8);
+    capitals.runs = {{u"AB", {}}};
+    EXPECT_EQ(glyphs(small), glyphs(capitals));
+    // All caps wins over small caps: everything at full size.
+    small.runs[0].style.caps = true;
+    const auto both = shaper.shape(small, 0, 2);
+    ASSERT_EQ(both.runs.size(), 1u);
+    EXPECT_DOUBLE_EQ(both.runs[0].style.size, 12);
 }
 TEST(BaselineText, ShapingMovesAndScalesTextWithoutChangingModelSize) {
     Shaper shaper(systemFontFiles());
@@ -41,7 +82,7 @@ TEST(BaselineText, AutomaticFootnoteDoesNotDoubleScaleWithCharacterMode) {
     Shaper shaper(systemFontFiles());
     Editor e;
     e.insertFootnote(u"note");
-    auto &p = e.document.paragraphs[0];
+    auto &p = e.document.paragraphs.edit(0);
     const auto ordinary = shaper.shape(p, 0, 1);
     p.runs[0].style.baseline = TextBaseline::Superscript;
     const auto raised = shaper.shape(p, 0, 1);
@@ -109,7 +150,7 @@ TEST(Widows, ColumnsContinuousSectionsAndKeepsUseTheSameReservations) {
     EXPECT_EQ(layout.lines[6].page, 1u);
     engine.clear();
     auto continuous = widowFixture(shaper, 3, 4, 4.5);
-    continuous.document.paragraphs[2].sectionBreak = SectionBreak{continuous.document.page, true};
+    continuous.document.paragraphs.edit(2).sectionBreak = SectionBreak{continuous.document.page, true};
     continuous.formatParagraph([](auto &p) { p.widowControl = true; });
     const auto continued = engine.compose(continuous.document);
     EXPECT_EQ(continued.lines[3].page, 1u);
@@ -145,7 +186,7 @@ TEST(Widows, FootnotesReserveSpaceBelowEarlierColumns) {
         p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1;
     });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {320, height * 4.5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(320, height * 4.5 + 40, 20);
     e.document.page.columns = 2;
     e.selection = {{4, 4}, {4, 4}};
     e.insertFootnote(u"A note.");
@@ -202,10 +243,10 @@ TEST(Pagination, KeepsHeadingAndShortParagraphTogether) {
     Editor e;
     e.replace(u"filler\nheading\nbody\nmore");
     e.selection = {{0, 0}, {3, 4}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
     const auto natural = engine.compose(e.document);
     const double height = natural.lines[0].height;
-    e.document.page = {300, height * 2.5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(300, height * 2.5 + 40, 20);
     e.selection = {{1, 0}, {1, 0}};
     e.formatParagraph([](auto &p) { p.keepWithNext = true; });
     const auto kept = engine.compose(e.document);
@@ -231,10 +272,10 @@ TEST(Pagination, KeepsUseColumnsAndExplicitBreaksWin) {
     Editor e;
     e.replace(u"filler\nheading\nbody");
     e.selection = {{0, 0}, {2, 4}};
-    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1.1; });
     const double height = engine.compose(e.document).lines[0].height;
     auto page = e.document.page;
-    page.width = 320; page.height = height * 2.5 + 40; page.margin = 20; page.columns = 2;
+    page.width = 320; page.height = height * 2.5 + 40; page.setMargins(20); page.columns = 2;
     e.setPage(page);
     e.selection = {{1, 0}, {1, 0}};
     e.formatParagraph([](auto &p) { p.keepWithNext = true; });
@@ -257,8 +298,8 @@ TEST(Pagination, KeepsUseColumnsAndExplicitBreaksWin) {
         EXPECT_EQ(broken.lines[i].page, oracle.lines[i].page);
         EXPECT_DOUBLE_EQ(broken.lines[i].baseline, oracle.lines[i].baseline);
     }
-    e.document.paragraphs[2].pageBreakBefore = false;
-    e.document.paragraphs[1].sectionBreak = SectionBreak{e.document.page, false};
+    e.document.paragraphs.edit(2).pageBreakBefore = false;
+    e.document.paragraphs.edit(1).sectionBreak = SectionBreak{e.document.page, false};
     const auto section = engine.compose(e.document);
     EXPECT_EQ(section.lines[1].page, 0u);
     EXPECT_DOUBLE_EQ(section.lines[1].x, section.lines[0].x);
@@ -272,7 +313,7 @@ TEST(Pagination, FootnotesMoveWithTheKeptGroup) {
     e.selection = {{0, 0}, {4, 4}};
     e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {300, height * 5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(300, height * 5 + 40, 20);
     e.selection = {{4, 4}, {4, 4}};
     e.insertFootnote(u"A footnote.");
     e.selection = {{3, 0}, {3, 0}};
@@ -291,7 +332,7 @@ TEST(Pagination, OversizedKeepsSplitWithoutBlankPages) {
     e.selection = {{0, 0}, {8, 1}};
     e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {300, height * 3.5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(300, height * 3.5 + 40, 20);
     e.selection = {{1, 0}, {8, 1}};
     e.formatParagraph([](auto &p) { p.keepWithNext = p.keepLines = true; });
     const auto kept = engine.compose(e.document);
@@ -315,8 +356,8 @@ TEST(Pagination, ContinuousSectionPreflightsItsFirstKeptHeading) {
     e.selection = {{0, 0}, {3, 4}};
     e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {300, height * 3.5 + 40, 20};
-    e.document.paragraphs[1].sectionBreak = SectionBreak{e.document.page, true};
+    e.document.page = wf::PageStyle::uniform(300, height * 3.5 + 40, 20);
+    e.document.paragraphs.edit(1).sectionBreak = SectionBreak{e.document.page, true};
     e.selection = {{2, 0}, {2, 0}};
     e.formatParagraph([](auto &p) { p.keepWithNext = true; });
     const auto kept = engine.compose(e.document);
@@ -331,7 +372,7 @@ TEST(Pagination, KeptColumnNotesDoNotOverlapEarlierColumns) {
     e.selection = {{0, 0}, {5, 4}};
     e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {320, height * 4.5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(320, height * 4.5 + 40, 20);
     e.document.page.columns = 2;
     e.selection = {{5, 4}, {5, 4}};
     e.insertFootnote(u"A note.");
@@ -357,7 +398,7 @@ TEST(Pagination, OversizedChainStillHonoursIndividualKeepLines) {
         p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; p.keepWithNext = true;
     });
     const double height = engine.compose(e.document).lines[0].height;
-    e.document.page = {300, height * 3.5 + 40, 20};
+    e.document.page = wf::PageStyle::uniform(300, height * 3.5 + 40, 20);
     e.selection = {{1, 0}, {1, 0}};
     e.formatParagraph([](auto &p) { p.keepLines = true; });
     const auto kept = engine.compose(e.document);
@@ -389,7 +430,7 @@ TEST(Tabs, AlignmentsUseShapedFieldsAcrossFormattingAndIndents) {
             const double anchor = alignment == TabAlignment::Right ? end
                                   : alignment == TabAlignment::Center ? (begin + end) / 2
                                                                      : begin;
-            EXPECT_NEAR(anchor, e.document.page.margin + 240, 0.1);
+            EXPECT_NEAR(anchor, e.document.page.marginLeft + 240, 0.1);
         }
     }
 }
@@ -402,7 +443,7 @@ TEST(Tabs, AlignedMultiwordFieldMovesTogetherAfterUnbrokenPrefix) {
                        shaper.shape(field, 0, field.text().size()).width - 20;
     Editor e;
     e.document.page.width = width + 72;
-    e.document.page.margin = 36;
+    e.document.page.setMargins(36);
     e.replace(prefix.text() + u"\t" + field.text());
     e.formatParagraph([&](auto &p) { p.tabs = {{width, TabAlignment::Right}}; });
     LayoutEngine engine(shaper);
@@ -419,7 +460,7 @@ TEST(Tabs, RightAlignedFieldAndLeaderKeepCaretEdges) {
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);
     const auto layout = engine.compose(editor.document);
-    EXPECT_NEAR(layout.caret({0, 11}).x, editor.document.page.margin + 240, 0.1);
+    EXPECT_NEAR(layout.caret({0, 11}).x, editor.document.page.marginLeft + 240, 0.1);
     EXPECT_GT(layout.caret({0, 8}).x, layout.caret({0, 7}).x);
     EXPECT_EQ(layout.hitTest(layout.caret({0, 8}).x, layout.lines[0].baseline - 2, 0).offset, 8);
 }
@@ -494,7 +535,7 @@ TEST(Layout, AppliesIndentSpacingAndExplicitPageBreaks) {
     e.formatParagraph([](auto &p) { p.pageBreakBefore = true; });
     auto layout = engine.compose(e.document);
     ASSERT_EQ(layout.lines.size(), 2u);
-    EXPECT_DOUBLE_EQ(layout.lines[0].x, e.document.page.margin + 36);
+    EXPECT_DOUBLE_EQ(layout.lines[0].x, e.document.page.marginLeft + 36);
     EXPECT_GT(layout.lines[0].height, layout.lines[1].height);
     EXPECT_EQ(layout.lines[1].page, 1u);
     EXPECT_EQ(layout.pageCount, 2u);
@@ -537,7 +578,7 @@ TEST(Layout, PaginatesWithinMarginsAndReusesUnchangedParagraphs) {
     Shaper s(systemFontFiles());
     LayoutEngine engine(s);
     Editor e;
-    e.document.page = {220, 140, 25};
+    e.document.page = wf::PageStyle::uniform(220, 140, 25);
     e.replace(u"Words wrap on a small page. This sentence needs several lines.\nSecond "
               u"paragraph.\nThird paragraph with more words that must wrap.");
     auto first = engine.compose(e.document);
@@ -558,7 +599,7 @@ TEST(Layout, WrapsLongTokensWithoutSplittingEmoji) {
     Shaper s(systemFontFiles());
     LayoutEngine engine(s);
     Editor e;
-    e.document.page = {100, 200, 20};
+    e.document.page = wf::PageStyle::uniform(100, 200, 20);
     e.replace(u"abcdefghijklmnopqrstuv👩‍💻xyz");
     auto l = engine.compose(e.document);
     ASSERT_GT(l.lines.size(), 1u);
@@ -601,7 +642,7 @@ TEST(Layout, TableCellsWrapHitTestAndPaginateAsWholeRows) {
     EXPECT_EQ(layout.hitTest(left.x + 1, left.y + 2, left.page).paragraph, 0);
     auto page = e.document.page;
     page.height = 200;
-    page.margin = 20;
+    page.setMargins(20);
     e.setPage(page);
     layout = engine.compose(e.document);
     EXPECT_GT(layout.pageCount, 1);
@@ -665,11 +706,11 @@ TEST(Layout, HeadersAndFootersRepeatInTheMarginsWithPageNumbers) {
         const double top = line.baseline - line.shaped.ascent;
         if (i % 3 < 2) { // header: left at the margin, right ending at the margin
             EXPECT_GT(top, 0);
-            EXPECT_LT(line.baseline, page.margin);
+            EXPECT_LT(line.baseline, page.marginTop);
             EXPECT_NEAR(i % 3 == 0 ? line.x : line.x + line.shaped.width,
-                        i % 3 == 0 ? page.margin : page.width - page.margin, 0.01);
+                        i % 3 == 0 ? page.marginLeft : page.width - page.marginRight, 0.01);
         } else { // footer, centred
-            EXPECT_GT(top, page.height - page.margin);
+            EXPECT_GT(top, page.height - page.marginBottom);
             EXPECT_LT(line.baseline, page.height);
             EXPECT_NEAR(line.x + line.shaped.width / 2, page.width / 2, 0.01);
         }
@@ -685,9 +726,62 @@ TEST(Layout, HeadersAndFootersRepeatInTheMarginsWithPageNumbers) {
     ASSERT_EQ(skipped.furniture.size(), 6u);
     EXPECT_EQ(skipped.furniture.front().page, 1u);
 
-    page.margin = 20; // no room
+    page.setMargins(20); // no room
     editor.setPage(page);
     EXPECT_TRUE(engine.compose(editor.document).furniture.empty());
+}
+TEST(Layout, FirstPageShowsItsOwnHeaderAndFooter) {
+    auto editor = threePages();
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto page = editor.document.page;
+    page.header = {u"Running", u"", u""};
+    page.firstHeader = {u"", u"", u"Title"};
+    page.firstFooter = {u"", u"{PAGE}", u""};
+    editor.setPage(page);
+    // Without the switch the first-page bands are unused.
+    ASSERT_EQ(engine.compose(editor.document).furniture.size(), 3u);
+    page.differentFirstPage = true;
+    editor.setPage(page);
+    const auto layout = engine.compose(editor.document);
+    // Page 1: the first-page header and footer; pages 2 and 3: the header.
+    ASSERT_EQ(layout.furniture.size(), 4u);
+    EXPECT_EQ(layout.furniture[0].page, 0u);
+    EXPECT_NEAR(layout.furniture[0].x + layout.furniture[0].shaped.width,
+                page.width - page.marginRight, 0.01);
+    EXPECT_EQ(layout.furniture[1].page, 0u);
+    EXPECT_GT(layout.furniture[1].baseline, page.height - page.marginBottom);
+    EXPECT_EQ(layout.furniture[2].page, 1u);
+    EXPECT_EQ(layout.furniture[3].page, 2u);
+}
+TEST(Layout, EvenPagesShowTheirOwnHeaderAndFooter) {
+    auto editor = threePages();
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto page = editor.document.page;
+    page.header = {u"Odd", u"", u""};
+    page.evenHeader = {u"", u"", u"Even"};
+    page.evenFooter = {u"", u"{PAGE}", u""};
+    editor.setPage(page);
+    // Without the switch, every page shows the header alone.
+    auto layout = engine.compose(editor.document);
+    ASSERT_EQ(layout.furniture.size(), 3u);
+    page.differentOddEven = true;
+    editor.setPage(page);
+    layout = engine.compose(editor.document);
+    // Pages 1 and 3: the header; page 2: the even-page header and footer.
+    ASSERT_EQ(layout.furniture.size(), 4u);
+    EXPECT_EQ(layout.furniture[0].page, 0u);
+    EXPECT_EQ(layout.furniture[1].page, 1u);
+    EXPECT_NEAR(layout.furniture[1].x + layout.furniture[1].shaped.width,
+                page.width - page.marginRight, 0.01);
+    EXPECT_EQ(layout.furniture[2].page, 1u);
+    EXPECT_GT(layout.furniture[2].baseline, page.height - page.marginBottom);
+    EXPECT_EQ(layout.furniture[3].page, 2u);
+    // An empty odd header with even-page text still draws the even pages.
+    page.header = {};
+    editor.setPage(page);
+    EXPECT_EQ(engine.compose(editor.document).furniture.size(), 2u);
 }
 TEST(Layout, HeaderTextIsValidated) {
     PageStyle page;
@@ -718,8 +812,8 @@ TEST(Layout, MergedCellsSpanTheirRowsAndColumnsWithCustomWidths) {
     const auto &merged = layout.cells[0];
     const auto &right = layout.cells[1]; // (0,2)
     const auto &below = layout.cells[3]; // (2,0)
-    const double width = e.document.page.width - 2 * e.document.page.margin;
-    EXPECT_NEAR(merged.x, e.document.page.margin, 1e-9);
+    const double width = e.document.page.contentWidth();
+    EXPECT_NEAR(merged.x, e.document.page.marginLeft, 1e-9);
     // Column 0 is 200 pt; columns 1 and 2 share the rest.
     EXPECT_NEAR(merged.width, 200 + (width - 200) / 2, 1e-6);
     EXPECT_NEAR(right.x, merged.x + merged.width, 1e-6);
@@ -787,7 +881,7 @@ TEST(Layout, FootnotesSitAtTheBottomOfTheirPageNumberedInOrder) {
     const auto layout = engine.compose(e.document);
     ASSERT_GT(layout.pageCount, 2u);
     const auto &page = e.document.page;
-    const double bottom = page.height - page.margin;
+    const double bottom = page.height - page.marginBottom;
     // Each page with notes has one rule; note lines sit between it and the bottom margin,
     // below every body line of that page.
     std::map<std::size_t, double> rule;
@@ -841,7 +935,11 @@ TEST(Layout, CellsCarryTheirFillAndTableBorder) {
     EXPECT_EQ(layout.cells[0].fill, 0xffffeeccu);
     EXPECT_EQ(layout.cells[1].fill, 0u);
     for (const auto &cell : layout.cells)
-        EXPECT_EQ(cell.border, (TableBorder{2, 0xff336699}));
+        for (int side = 0; side < 6; ++side)
+            if (side < 4)
+                EXPECT_EQ(cell.borders[side], (TableBorder{2, 0xff336699}));
+            else // no diagonals unless the cell sets them
+                EXPECT_EQ(cell.borders[side].width, 0);
 }
 TEST(Layout, FirstLineHangingAndRightIndentsAndJustifiedLines) {
     Shaper shaper(systemFontFiles());
@@ -859,7 +957,7 @@ TEST(Layout, FirstLineHangingAndRightIndentsAndJustifiedLines) {
     });
     const auto layout = engine.compose(e.document);
     ASSERT_GT(layout.lines.size(), 3u);
-    const double margin = e.document.page.margin;
+    const double margin = e.document.page.marginLeft;
     const double right = e.document.page.width - margin - 72;
     EXPECT_DOUBLE_EQ(layout.lines[0].x, margin + 18);
     EXPECT_DOUBLE_EQ(layout.lines[1].x, margin + 36);
@@ -938,7 +1036,7 @@ TEST(Layout, LongEndnotesContinueOnNewPages) {
     LayoutEngine engine(shaper);
     const auto layout = engine.compose(e.document);
     EXPECT_GE(layout.pageCount, 2u);
-    const double bottom = e.document.page.height - e.document.page.margin;
+    const double bottom = e.document.page.height - e.document.page.marginBottom;
     for (const auto &line : layout.furniture)
         EXPECT_LE(line.baseline - line.shaped.ascent + line.height, bottom + 0.5);
     EXPECT_EQ(layout.furniture.back().page, layout.pageCount - 1);
@@ -966,19 +1064,26 @@ TEST(Layout, SectionsChangePageSizeAndColumnsFlowLeftToRight) {
     EXPECT_EQ(layout.pageStyle(1).columns, 2u);
     // Page 2 holds lines in both columns: the second starts at the column top, to the right.
     const auto &sheet = layout.pageStyle(1);
-    const double columnWidth = (sheet.width - 2 * sheet.margin - sheet.columnGap) / 2;
+    const double columnWidth = (sheet.contentWidth() - sheet.columnGap) / 2;
     double leftTop = 1e9, rightTop = 1e9, leftMaxX = 0;
     for (const auto &line : layout.lines) {
         if (line.page != 1)
             continue;
         const double top = line.baseline - line.shaped.ascent;
-        if (line.x < sheet.margin + columnWidth) {
+        if (line.x < sheet.marginLeft + columnWidth) {
             leftTop = std::min(leftTop, top);
-            leftMaxX = std::max(leftMaxX, line.x + line.shaped.width);
+            // Spaces ending a line hang past the column's edge, as in Word.
+            double hanging = 0;
+            const auto text = e.document.paragraphs[line.paragraph].text();
+            for (const auto &run : line.shaped.runs)
+                for (const auto &glyph : run.glyphs)
+                    if (glyph.cluster + 1 == line.end && text[glyph.cluster] == u' ')
+                        hanging += glyph.advance;
+            leftMaxX = std::max(leftMaxX, line.x + line.shaped.width - hanging);
         } else
             rightTop = std::min(rightTop, top);
     }
-    EXPECT_LE(leftMaxX, sheet.margin + columnWidth + 0.5);
+    EXPECT_LE(leftMaxX, sheet.marginLeft + columnWidth + 0.5);
     EXPECT_LT(rightTop, 1e9);
     EXPECT_NEAR(leftTop, rightTop, 0.5);
     // A continuous break keeps the next section on the same page, below the text.
@@ -990,4 +1095,350 @@ TEST(Layout, SectionsChangePageSizeAndColumnsFlowLeftToRight) {
     const auto same = engine.compose(c.document);
     EXPECT_EQ(same.pageCount, 1u);
     EXPECT_GT(same.lines[1].baseline, same.lines[0].baseline);
+}
+TEST(Spacing, ContextualSpacingDropsSpaceOnlyNextToTheSameStyle) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Editor e;
+    e.replace(u"one\ntwo\nthree");
+    e.selection = {{0, 0}, {2, 1}};
+    e.formatParagraph([](auto &p) {
+        p.spaceBefore = 10;
+        p.spaceAfter = 20;
+        p.lineSpacing = 1;
+    });
+    auto gap = [&](std::size_t a) {
+        engine.clear();
+        const auto layout = engine.compose(e.document);
+        const auto &first = layout.lines[a], &second = layout.lines[a + 1];
+        return (second.baseline - second.shaped.ascent) -
+               (first.baseline - first.shaped.ascent + first.height);
+    };
+    EXPECT_NEAR(gap(0), 20, 0.01);
+    e.selection = {{0, 0}, {0, 0}};
+    e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
+    EXPECT_NEAR(gap(0), 10, 0.01); // only the first paragraph drops its space after
+    EXPECT_NEAR(gap(1), 20, 0.01);
+    e.selection = {{0, 0}, {2, 1}};
+    e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
+    EXPECT_NEAR(gap(0), 0, 0.01);
+    EXPECT_NEAR(gap(1), 0, 0.01);
+    e.selection = {{2, 0}, {2, 0}};
+    e.applyStyle("Heading1");
+    EXPECT_NEAR(gap(0), 0, 0.01);
+    // Different styles keep their spacing (Heading 1 brings its own space before).
+    EXPECT_GT(e.document.paragraphs[2].spaceBefore, 0);
+    EXPECT_NEAR(gap(1), std::max(e.document.paragraphs[1].spaceAfter,
+                               e.document.paragraphs[2].spaceBefore), 0.01);
+}
+TEST(Spacing, CharacterSpacingFollowsEachCharacterWithoutLigatures) {
+    Shaper shaper(systemFontFiles());
+    Paragraph p;
+    p.runs = {{u"abc", {}}};
+    const auto plain = shaper.shape(p, 0, 3);
+    p.runs[0].style.spacing = 2;
+    const auto spaced = shaper.shape(p, 0, 3);
+    EXPECT_NEAR(spaced.width, plain.width + 6, 0.001);
+    ASSERT_EQ(spaced.runs[0].glyphs.size(), 3u);
+    EXPECT_NEAR(spaced.runs[0].glyphs[1].x, plain.runs[0].glyphs[1].x + 2, 0.001);
+    p.runs[0].style.spacing = -1;
+    EXPECT_NEAR(shaper.shape(p, 0, 3).width, plain.width - 3, 0.001);
+    p.runs = {{u"office", {}}};
+    p.runs[0].style.spacing = 1;
+    EXPECT_EQ(shaper.shape(p, 0, 6).runs[0].glyphs.size(), 6u);
+}
+TEST(Lists, LayoutShowsEachLevelsLabel) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Editor e;
+    e.replace(u"one\nnested\ntwo");
+    e.selection = {{0, 0}, {2, 1}};
+    e.formatParagraph([](auto &p) { p.list = ListKind::Decimal; });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) {
+        p.listLevel = 1;
+        p.indentLeft = 36;
+    });
+    auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.lines.size(), 3u);
+    EXPECT_EQ(layout.lines[0].markerText, u"1.");
+    EXPECT_EQ(layout.lines[1].markerText, u"a.");
+    EXPECT_EQ(layout.lines[2].markerText, u"2.");
+    EXPECT_GT(layout.lines[1].markerX, layout.lines[0].markerX);
+    ListDefinition list{e.document.allocateId(), {}};
+    list.levels[0] = {NumberFormat::Decimal, u"Step %1:", 1};
+    list.levels[1] = {NumberFormat::Decimal, u"%1.%2", 1};
+    e.document.lists.push_back(list);
+    e.selection = {{0, 0}, {2, 1}};
+    e.formatParagraph([&](auto &p) { p.listId = list.id; });
+    layout = engine.compose(e.document);
+    EXPECT_EQ(layout.lines[0].markerText, u"Step 1:");
+    EXPECT_EQ(layout.lines[1].markerText, u"1.1");
+    EXPECT_EQ(layout.lines[2].markerText, u"Step 2:");
+}
+TEST(CellBorders, EditingMovesThemWithTheirCellsAndTheTableBorderReplacesThem) {
+    Editor e;
+    e.insertTable(2, 2);
+    auto &table = e.document.tables[0];
+    table.cellBorders.push_back({1, 1, CellSide::Left, {2, 0xffff0000}});
+    validateDocument(e.document);
+    e.selection = {{0, 0}, {0, 0}}; // first cell
+    e.tableRow(true, true);         // a row above: the border moves down with its cell
+    ASSERT_EQ(e.document.tables[0].cellBorders.size(), 1u);
+    EXPECT_EQ(e.document.tables[0].cellBorders[0].row, 2u);
+    e.tableColumn(false); // the first column goes; the border's cell moves left
+    ASSERT_EQ(e.document.tables[0].cellBorders.size(), 1u);
+    EXPECT_EQ(e.document.tables[0].cellBorders[0].column, 0u);
+    // A layout draws each side.
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    bool found = false;
+    for (const auto &cell : layout.cells)
+        if (cell.borders[static_cast<int>(CellSide::Left)] == TableBorder{2, 0xffff0000})
+            found = true;
+    EXPECT_TRUE(found);
+    e.undo();
+    EXPECT_EQ(e.document.tables[0].cellBorders[0].column, 1u);
+    // Choosing the table's border applies it to every side.
+    e.setTableBorder({1, 0xff000000});
+    EXPECT_TRUE(e.document.tables[0].cellBorders.empty());
+    // Repeated, unordered or out-of-range sides are rejected.
+    auto bad = e.document;
+    bad.tables[0].cellBorders = {{9, 0, CellSide::Top, {}}};
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    bad.tables[0].cellBorders = {{0, 0, CellSide::Top, {}}, {0, 0, CellSide::Top, {}}};
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    bad.tables[0].cellBorders = {{0, 0, CellSide::Bottom, {}}, {0, 0, CellSide::Top, {}}};
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument); // out of order
+    bad.tables[0].cellBorders = {{0, 0, CellSide::Top, {}}, {0, 0, CellSide::Bottom, {}}};
+    EXPECT_NO_THROW(validateDocument(bad));
+}
+TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
+    auto editor = threePages();
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto page = editor.document.page;
+    page.marginTop = 100;
+    page.marginBottom = 40;
+    page.marginLeft = 90;
+    page.marginRight = 30;
+    page.header = {u"", u"", u"Right"};
+    page.footer = {u"Left", u"", u""};
+    editor.setPage(page);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_FALSE(layout.lines.empty());
+    EXPECT_DOUBLE_EQ(layout.lines[0].x, 90);
+    EXPECT_GT(layout.lines[0].baseline, 100);
+    EXPECT_LT(layout.lines[0].baseline - layout.lines[0].shaped.ascent, 100 + 1);
+    EXPECT_DOUBLE_EQ(layout.caret({0, 0}).x, 90);
+    ASSERT_EQ(layout.furniture.size(), 6u);
+    // The header ends at the right margin, halfway into the top margin; the footer starts
+    // at the left margin, halfway into the bottom margin.
+    const auto &header = layout.furniture[0];
+    EXPECT_NEAR(header.x + header.shaped.width, page.width - 30, 0.01);
+    EXPECT_NEAR(header.baseline - header.shaped.ascent + header.height / 2, 50, 0.01);
+    const auto &footer = layout.furniture[1];
+    EXPECT_DOUBLE_EQ(footer.x, 90);
+    EXPECT_NEAR(footer.baseline - footer.shaped.ascent + footer.height / 2, page.height - 20,
+                0.01);
+}
+
+// ---- Word fidelity: font choice, line metrics and line fitting, each measured against
+// Microsoft Word 16.0.20625 with tools/fidelity (docs/evidence/2026-11-28-word-fidelity-harness.md).
+namespace {
+std::string fontFile(const std::vector<std::string> &files, const std::string &name) {
+    for (const auto &file : files) {
+        std::string lower = std::filesystem::path(file).filename().string();
+        for (auto &c : lower)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == name)
+            return file;
+    }
+    return {};
+}
+ShapedLine shapeText(Shaper &shaper, const std::u16string &text, const std::string &family, double size) {
+    Paragraph paragraph;
+    CharacterStyle style;
+    style.family = family;
+    style.size = size;
+    paragraph.runs = {wf::Run(text, style)};
+    return shaper.shape(paragraph, 0, text.size());
+}
+} // namespace
+TEST(WordFidelity, FamilyMeansItsNormalWidthFace) {
+    // Arial Narrow shares the typographic family "Arial"; Word's "Arial" is the regular face.
+    const auto files = systemFontFiles();
+    const auto regular = fontFile(files, "arial.ttf"), narrow = fontFile(files, "arialn.ttf");
+    if (regular.empty() || narrow.empty())
+        GTEST_SKIP() << "needs Arial and Arial Narrow";
+    Shaper shaper({narrow, regular}); // the narrow face first, as a sorted listing gives it
+    EXPECT_EQ(shapeText(shaper, u"Arial", "Arial", 12).runs.at(0).fontPath, regular);
+}
+TEST(WordFidelity, WindowsFamilyNameWinsOverTypographicFamily) {
+    // Aptos and Aptos Display share the typographic family "Aptos" (Microsoft 365 cloud fonts).
+    std::string aptos, display;
+    for (const auto &file : systemFontFiles()) {
+        const auto folder = std::filesystem::path(file).parent_path().filename().string();
+        if (folder == "Aptos" && aptos.empty())
+            aptos = file;
+        if (folder == "Aptos Display" && display.empty())
+            display = file;
+    }
+    if (aptos.empty() || display.empty())
+        GTEST_SKIP() << "needs the Aptos cloud fonts";
+    Shaper shaper({display, aptos});
+    EXPECT_EQ(shapeText(shaper, u"Aptos", "Aptos", 12).runs.at(0).fontPath, aptos);
+    EXPECT_EQ(shapeText(shaper, u"Aptos", "Aptos Display", 12).runs.at(0).fontPath, display);
+}
+TEST(WordFidelity, LineHeightsUseWordsUnroundedFontMetrics) {
+    // Word's single-spaced lines: Windows ascent + descent + GDI external leading, or the
+    // typographic metrics for fonts that ask for them, never rounded to whole points.
+    const auto files = systemFontFiles();
+    struct Case { const char *file, *family; double size, ascent, height; };
+    for (const auto &c : {Case{"arial.ttf", "Arial", 12, 10.863, 13.799},
+                          Case{"times.ttf", "Times New Roman", 12, 10.693, 13.799},
+                          Case{"calibri.ttf", "Calibri", 11, 10.474, 13.428}}) {
+        const auto file = fontFile(files, c.file);
+        if (file.empty())
+            continue;
+        SCOPED_TRACE(c.family);
+        Shaper shaper({file});
+        const auto line = shapeText(shaper, u"Hamburgefonstiv", c.family, c.size);
+        EXPECT_NEAR(line.ascent, c.ascent, 0.002);
+        EXPECT_NEAR(line.ascent + line.descent, c.height, 0.002);
+    }
+}
+TEST(WordFidelity, EmptyLinesAreAsTallAsTheirFontsLines) {
+    Shaper shaper(systemFontFiles());
+    Paragraph empty;
+    empty.runs = {wf::Run(u"", CharacterStyle{})};
+    const auto blank = shaper.shape(empty, 0, 0);
+    const auto text = shapeText(shaper, u"x", CharacterStyle{}.family, CharacterStyle{}.size);
+    EXPECT_DOUBLE_EQ(blank.ascent, text.ascent);
+    EXPECT_DOUBLE_EQ(blank.descent, text.descent);
+}
+TEST(WordFidelity, SpacesEndingALineHangPastTheMargin) {
+    // A line that fits without its trailing space is not broken early (Word's line 3 of
+    // 020-indents.docx ended 0.7 pt inside the margin; Wordforge moved its last word down).
+    Shaper shaper(systemFontFiles());
+    const auto visible = shapeText(shaper, u"alpha beta gamma", CharacterStyle{}.family, 12).width;
+    const auto spaced = shapeText(shaper, u"alpha beta gamma ", CharacterStyle{}.family, 12).width;
+    ASSERT_GT(spaced, visible + 1);
+    for (const auto alignment : {Alignment::Left, Alignment::Right, Alignment::Center}) {
+        SCOPED_TRACE(static_cast<int>(alignment));
+        Editor e;
+        e.replace(u"alpha beta gamma delta");
+        e.selection = {{0, 0}, {0, 0}};
+        e.formatParagraph([&](auto &p) { p.alignment = alignment; });
+        // The text area is wider than "alpha beta gamma" but narrower than with its space.
+        const double area = std::max(36.5, visible + (spaced - visible) / 2);
+        e.document.page = PageStyle::uniform(area + 40, 400, 20);
+        // A fresh engine: each case's document reuses the same paragraph id and revision.
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        ASSERT_EQ(layout.lines.size(), 2u);
+        EXPECT_EQ(layout.lines[0].end, 17u); // "alpha beta gamma " on the first line
+        // Right and centred lines are placed by their last visible character.
+        const double right = layout.lines[0].x + visible, edge = 20 + area;
+        if (alignment == Alignment::Right)
+            EXPECT_NEAR(right, edge, 0.01);
+        if (alignment == Alignment::Center)
+            EXPECT_NEAR(layout.lines[0].x - 20, edge - right, 0.01);
+    }
+}
+TEST(WordFidelity, InspectLayoutDescribesPagesLinesAndCells) {
+    Editor e;
+    e.replace(u"Heading \"quoted\"\nBody text");
+    e.insertTable(2, 2);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    const auto json = inspectLayoutJson(e.document, layout);
+    EXPECT_EQ(json.rfind("{\"schema\":\"wordforge-layout/1\",\"units\":\"pt\"", 0), 0u);
+    EXPECT_NE(json.find("\"pageCount\":1"), std::string::npos);
+    EXPECT_NE(json.find("\"text\":\"Heading \\\"quoted\\\"\""), std::string::npos); // escaped
+    char baseline[64];
+    std::snprintf(baseline, sizeof baseline, "\"baseline\":%g", std::round(layout.lines[0].baseline * 1000) / 1000);
+    EXPECT_NE(json.find(baseline), std::string::npos) << baseline;
+    std::size_t cells = 0;
+    for (auto at = json.find("\"row\":"); at != std::string::npos; at = json.find("\"row\":", at + 1))
+        ++cells;
+    EXPECT_EQ(cells, layout.cells.size());
+    EXPECT_EQ(layout.cells.size(), 4u);
+    EXPECT_EQ(json.back(), '}');
+}
+TEST(WordFidelity, GlyphRunsCarryTheTextTheyShow) {
+    // The renderer gives PDF output this text with each glyph's cluster, so a ligature's
+    // text extracts as its letters (Wordforge's PDFs read "ﬁgure" where Word's read "figure").
+    Shaper shaper(systemFontFiles());
+    Paragraph paragraph;
+    CharacterStyle plain, capitals;
+    capitals.caps = true;
+    paragraph.runs = {wf::Run(u"office ", plain), wf::Run(u"files", capitals)};
+    const auto line = shaper.shape(paragraph, 0, paragraph.text().size());
+    std::u16string shown;
+    for (const auto &run : line.runs) {
+        EXPECT_EQ(run.text.size(), run.end - run.start);
+        for (const auto &glyph : run.glyphs)
+            EXPECT_TRUE(glyph.cluster >= run.start && glyph.cluster < run.end);
+        shown += run.text;
+    }
+    EXPECT_EQ(shown, u"office FILES"); // as shown: all caps applied
+}
+
+TEST(Spacing, AdjacentBodyParagraphsUseTheLargerGap) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"first\nsecond\nthird");
+    e.selection = {{0, 0}, {2, 5}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; p.lineSpacing = 1; });
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.lines.size(), 3u);
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                e.document.page.marginTop + 12, 0.01);
+    for (std::size_t i = 1; i < layout.lines.size(); ++i) {
+        const auto &a = layout.lines[i - 1], &b = layout.lines[i];
+        EXPECT_NEAR(b.baseline - b.shaped.ascent -
+                    (a.baseline - a.shaped.ascent + a.height), 12, 0.01);
+    }
+}
+TEST(Spacing, AfterSpacingCanDominateAndPageBreakDropsBefore) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"first\nsecond\nthird");
+    e.selection = {{0, 0}, {2, 5}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 20; p.lineSpacing = 1; });
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    for (std::size_t i = 1; i < layout.lines.size(); ++i) {
+        const auto &a = layout.lines[i - 1], &b = layout.lines[i];
+        EXPECT_NEAR(b.baseline - b.shaped.ascent -
+                    (a.baseline - a.shaped.ascent + a.height), 20, 0.01);
+    }
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.pageBreakBefore = true; });
+    const auto broken = engine.compose(e.document);
+    EXPECT_EQ(broken.lines[1].page, 1u);
+    EXPECT_NEAR(broken.lines[1].baseline - broken.lines[1].shaped.ascent,
+                e.document.page.marginTop, 0.01);
+}
+TEST(Spacing, KeepReservationUsesTheSameOverlappedSpacingAsPlacement) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"filler\nheading\nbody");
+    e.selection = {{0, 0}, {2, 4}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; p.keepWithNext = true; });
+    e.selection = {{2, 0}, {2, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; });
+    LayoutEngine engine(shaper);
+    const auto natural = engine.compose(e.document);
+    const double h = natural.lines[0].height;
+    e.document.page = PageStyle::uniform(300, 40 + h * 3 + 25, 20);
+    const auto fitted = engine.compose(e.document);
+    ASSERT_EQ(fitted.lines.size(), 3u);
+    EXPECT_EQ(fitted.pageCount, 1u);
 }

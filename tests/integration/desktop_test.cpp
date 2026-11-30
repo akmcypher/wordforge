@@ -109,6 +109,69 @@ class DesktopTest : public QObject {
             QVERIFY(restored.findChild<QCheckBox *>("panelWidowControl")->isChecked());
         }
     }
+    void indentingAListItemMovesItALevelAndPersists() {
+        QTemporaryDir directory;
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->insertText("one\nnested");
+        view->selectAll();
+        window.findChild<QAction *>("numberingAction")->trigger();
+        auto *increase = window.findChild<QAction *>("increaseIndentAction");
+        auto *decrease = window.findChild<QAction *>("decreaseIndentAction");
+        QVERIFY(increase);
+        QVERIFY(decrease);
+        view->selectRange({wf::Position{1, 0}, wf::Position{1, 0}});
+        increase->trigger();
+        QCOMPARE(view->document().paragraphs[1].listLevel, 1);
+        QCOMPARE(view->document().paragraphs[0].listLevel, 0);
+        for (const auto &suffix : {QString("wfg"), QString("docx")}) {
+            const auto path = directory.filePath("levels." + suffix);
+            window.saveFile(path);
+            wf::MainWindow restored;
+            restored.openFile(path);
+            QCOMPARE(restored.pageView()->document().paragraphs[1].listLevel, 1);
+            QCOMPARE(restored.pageView()->document().paragraphs[1].list, wf::ListKind::Decimal);
+        }
+        decrease->trigger();
+        QCOMPARE(view->document().paragraphs[1].listLevel, 0);
+        view->undo();
+        QCOMPARE(view->document().paragraphs[1].listLevel, 1);
+    }
+    void contextualAndCharacterSpacingApplyFromPanelAndPersist() {
+        QTemporaryDir directory;
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->insertText("First\nSecond");
+        auto *contextual = window.findChild<QCheckBox *>("panelContextualSpacing");
+        auto *spacing = window.findChild<QDoubleSpinBox *>("panelCharacterSpacing");
+        QVERIFY(contextual);
+        QVERIFY(spacing);
+        QVERIFY(!contextual->accessibleName().isEmpty());
+        QVERIFY(!spacing->accessibleName().isEmpty());
+        view->selectAll();
+        contextual->click();
+        spacing->setValue(1.5);
+        for (const auto &p : view->document().paragraphs) {
+            QVERIFY(p.contextualSpacing);
+            for (const auto &run : p.runs)
+                if (!run.text().empty())
+                    QCOMPARE(run.style.spacing, 1.5);
+        }
+        view->undo();
+        QCOMPARE(view->document().paragraphs[0].runs[0].style.spacing, 0.0);
+        view->redo();
+        QCOMPARE(view->document().paragraphs[0].runs[0].style.spacing, 1.5);
+        for (const auto &suffix : {QString("wfg"), QString("docx")}) {
+            const auto path = directory.filePath("spacing." + suffix);
+            window.saveFile(path);
+            wf::MainWindow restored;
+            restored.openFile(path);
+            const auto &p = restored.pageView()->document().paragraphs[0];
+            QVERIFY(p.contextualSpacing);
+            QCOMPARE(p.runs[0].style.spacing, 1.5);
+            QVERIFY(restored.findChild<QCheckBox *>("panelContextualSpacing")->isChecked());
+        }
+    }
     void paragraphKeepsApplyToSelectionUndoAndPersist() {
         QTemporaryDir directory;
         wf::MainWindow window;
@@ -210,18 +273,18 @@ class DesktopTest : public QObject {
         insert->trigger();
         QVERIFY(view->hasTableOfContents());
         const auto original = view->document().text();
-        const auto width = e.document.page.width - 2 * e.document.page.margin;
+        const auto width = e.document.page.contentWidth();
         for (std::size_t p = 0; p < 2; ++p) {
             const auto &paragraph = view->document().paragraphs[p];
             QCOMPARE(paragraph.tabs.size(), std::size_t(1));
             QCOMPARE(paragraph.tabs[0].alignment, wf::TabAlignment::Right);
             QCOMPARE(paragraph.tabs[0].leader, wf::TabLeader::Dots);
             QVERIFY(std::abs(view->layout().caret({p, paragraph.text().size()}).x -
-                             e.document.page.margin - width) < 0.1);
+                             e.document.page.marginLeft - width) < 0.1);
         }
         // Update picks up the page geometry; undo restores the previous stops.
         auto page = view->sectionPage();
-        page.margin += 18;
+        page.setMargins(page.marginTop + 18);
         view->setPage(page);
         auto *update = window.findChild<QAction *>("updateTableOfContentsAction");
         QVERIFY(update);
@@ -336,7 +399,8 @@ class DesktopTest : public QObject {
         auto *margins = window.findChild<QComboBox *>("panelMargins");
         QCOMPARE(margins->currentIndex(), 0);
         emit margins->activated(3);
-        QCOMPARE(view->document().page.margin, 36.0);
+        QVERIFY(view->document().page.uniformMargins());
+        QCOMPARE(view->document().page.marginTop, 36.0);
         QCOMPARE(margins->currentIndex(), 3);
         auto *orientation = window.findChild<QComboBox *>("panelOrientation");
         emit orientation->activated(1);
@@ -507,15 +571,12 @@ class DesktopTest : public QObject {
         QVERIFY(dialogWorked);
         QTemporaryDir directory;
         window.saveFile(directory.path() + "/bookmarks.wfg");
-        const auto savedTitle = window.windowTitle();
-        QFile protectedDocx(directory.path() + "/preserve.docx");
-        QVERIFY(protectedDocx.open(QIODevice::WriteOnly));
-        protectedDocx.write("original bytes");
-        protectedDocx.close();
-        QVERIFY_THROWS_EXCEPTION(std::exception, window.saveFile(protectedDocx.fileName()));
-        QCOMPARE(window.windowTitle(), savedTitle);
-        QVERIFY(protectedDocx.open(QIODevice::ReadOnly));
-        QCOMPARE(protectedDocx.readAll(), QByteArray("original bytes"));
+        // Word documents keep bookmarks too, with their names.
+        window.saveFile(directory.path() + "/bookmarks.docx");
+        wf::MainWindow word;
+        word.openFile(directory.path() + "/bookmarks.docx");
+        QCOMPARE(word.pageView()->document().bookmarks.size(), std::size_t(2));
+        QCOMPARE(word.pageView()->document().bookmarks[1].name, std::string("dialog_created"));
         wf::MainWindow restored;
         restored.openFile(directory.path() + "/bookmarks.wfg");
         QCOMPARE(restored.pageView()->document().bookmarks.size(), std::size_t(2));
@@ -880,10 +941,10 @@ class DesktopTest : public QObject {
         wf::PageView view;
         view.insertText("keep me");
         wf::Document invalid;
-        invalid.page = {72, 72, 18};
-        invalid.paragraphs[0].runs = {{u"oversize", {}}};
-        invalid.paragraphs[0].runs[0].style.size = 200;
-        invalid.paragraphs[0].runs[0].direct = wf::SizeField; // valid model, impossible layout
+        invalid.page = wf::PageStyle::uniform(72, 72, 18);
+        invalid.paragraphs.edit(0).runs = {{u"oversize", {}}};
+        invalid.paragraphs.edit(0).runs[0].style.size = 200;
+        invalid.paragraphs.edit(0).runs[0].direct = wf::SizeField; // valid model, impossible layout
         QVERIFY_THROWS_EXCEPTION(std::runtime_error, view.setDocument(invalid));
         QCOMPARE(view.document().text(), std::u16string(u"keep me"));
         view.undo();
@@ -892,7 +953,7 @@ class DesktopTest : public QObject {
     void rejectedFormattingIsAtomic() {
         wf::PageView view;
         wf::Document small;
-        small.page = {100, 100, 20};
+        small.page = wf::PageStyle::uniform(100, 100, 20);
         view.setDocument(small);
         view.insertText("keep");
         view.selectAll();
@@ -990,6 +1051,19 @@ class DesktopTest : public QObject {
         view->insertTable(2, 2);
         auto *borders = window.findChild<QAction *>("tableBordersAction");
         QVERIFY(borders->isEnabled());
+        QTimer::singleShot(0, &window, [] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *style = dialog->findChild<QComboBox *>("borderStyle");
+            if (style && style->count() == 4) {
+                style->setCurrentIndex(3);
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+            } else
+                dialog->reject();
+        });
+        borders->trigger();
+        QVERIFY(view->document().tables[0].border.style == wf::BorderStyle::Double);
         QTimer::singleShot(0, &window, [] {
             auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             if (!dialog)
@@ -1174,6 +1248,173 @@ class DesktopTest : public QObject {
         QVERIFY(view->document().page.header.empty());
         QVERIFY(view->document().page.footer.empty());
     }
+    void headerFooterDialogSetsEvenPageBands() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        auto *action = window.findChild<QAction *>("headerFooterAction");
+        QVERIFY(action);
+        bool edited = false, disabledFirst = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *even = dialog->findChild<QLineEdit *>("evenHeaderRight");
+            auto *oddEven = dialog->findChild<QCheckBox *>("differentOddEven");
+            if (even && oddEven) {
+                disabledFirst = !even->isEnabled(); // until the switch is on
+                oddEven->setChecked(true);
+                even->setText("Chapter");
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+                edited = even->isEnabled();
+            } else
+                dialog->reject();
+        });
+        action->trigger();
+        QVERIFY(disabledFirst);
+        QVERIFY(edited);
+        const auto &page = view->document().page;
+        QVERIFY(page.differentOddEven);
+        QCOMPARE(QString::fromStdU16String(page.evenHeader.right), QString("Chapter"));
+    }
+    void underlineStyleCommandsSetAndClearTheStyle() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("word");
+        view->selectAll();
+        auto *wavy = window.findChild<QAction *>("underlineWavyAction");
+        auto *underline = window.findChild<QAction *>("underlineAction");
+        QVERIFY(wavy && underline);
+        wavy->trigger();
+        const auto &style = view->document().paragraphs[0].runs[0].style;
+        QVERIFY(style.underline);
+        QCOMPARE(style.underlineStyle, wf::UnderlineStyle::Wavy);
+        QVERIFY(wavy->isChecked());
+        QVERIFY(underline->isChecked());
+        underline->trigger(); // off: back to a plain underline next time
+        const auto &plain = view->document().paragraphs[0].runs[0].style;
+        QVERIFY(!plain.underline);
+        QCOMPARE(plain.underlineStyle, wf::UnderlineStyle::Single);
+        QVERIFY(!wavy->isChecked());
+    }
+    void capsCommandsToggleCapitals() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("word");
+        view->selectAll();
+        auto *caps = window.findChild<QAction *>("capsAction");
+        auto *small = window.findChild<QAction *>("smallCapsAction");
+        QVERIFY(caps && small);
+        QCOMPARE(caps->shortcut(), QKeySequence("Ctrl+Shift+A"));
+        QVERIFY(small->shortcut().isEmpty()); // Ctrl+Shift+K is the link command
+        caps->trigger();
+        QVERIFY(view->document().paragraphs[0].runs[0].style.caps);
+        QVERIFY(caps->isChecked());
+        QCOMPARE(view->document().paragraphs[0].text(), std::u16string(u"word"));
+        small->trigger();
+        QVERIFY(view->document().paragraphs[0].runs[0].style.smallCaps);
+        caps->trigger();
+        QVERIFY(!view->document().paragraphs[0].runs[0].style.caps);
+        QVERIFY(!caps->isChecked());
+        QVERIFY(small->isChecked());
+    }
+    void marginsDialogSetsEachSide() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        auto *action = window.findChild<QAction *>("marginsCustomAction");
+        QVERIFY(action);
+        bool blocked = false, edited = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *left = dialog->findChild<QDoubleSpinBox *>("marginLeft");
+            auto *top = dialog->findChild<QDoubleSpinBox *>("marginTop");
+            auto *ok = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+            if (!left || !top) {
+                dialog->reject();
+                return;
+            }
+            left->setValue(20); // wider than the page: no room to write
+            blocked = !ok->isEnabled();
+            left->setValue(3.18);
+            top->setValue(2.54);
+            edited = ok->isEnabled();
+            ok->click();
+        });
+        action->trigger();
+        QVERIFY(blocked);
+        QVERIFY(edited);
+        const auto &page = view->document().page;
+        QVERIFY(std::abs(page.marginLeft - 3.18 * 72 / 2.54) < 0.01);
+        QVERIFY(std::abs(page.marginTop - 72) < 0.01);
+        QCOMPARE(page.marginRight, 56.7);
+        // Unequal margins match no preset in the format panel.
+        QCOMPARE(window.findChild<QComboBox *>("panelMargins")->currentIndex(), -1);
+        view->undo();
+        QVERIFY(view->document().page.uniformMargins());
+    }
+    void headerFooterDialogSetsFirstPageBands() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        auto *action = window.findChild<QAction *>("headerFooterAction");
+        QVERIFY(action);
+        bool edited = false, disabledFirst = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *title = dialog->findChild<QLineEdit *>("firstHeaderCentre");
+            auto *first = dialog->findChild<QCheckBox *>("differentFirstPage");
+            if (title && first) {
+                disabledFirst = !title->isEnabled(); // until the switch is on
+                first->setChecked(true);
+                title->setText("Cover");
+                edited = title->isEnabled();
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+            } else
+                dialog->reject();
+        });
+        action->trigger();
+        QVERIFY(disabledFirst);
+        QVERIFY(edited);
+        const auto &page = view->document().page;
+        QVERIFY(page.differentFirstPage);
+        QCOMPARE(QString::fromStdU16String(page.firstHeader.center), QString("Cover"));
+    }
+    void bookmarksDialogHidesWordsHiddenBookmarks() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->insertText("text");
+        QVERIFY(view->addBookmark("_Toc1"));
+        QVERIFY(view->addBookmark("visible"));
+        auto *action = window.findChild<QAction *>("bookmarksAction");
+        QVERIFY(action);
+        int before = -1, after = -1;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *list = dialog->findChild<QListWidget *>("bookmarksList");
+            auto *hidden = dialog->findChild<QCheckBox *>("hiddenBookmarks");
+            if (list && hidden) {
+                before = list->count();
+                hidden->setChecked(true);
+                after = list->count();
+            }
+            dialog->accept();
+        });
+        action->trigger();
+        QCOMPARE(before, 1);
+        QCOMPARE(after, 2);
+    }
     void tableDialogEditingStructureAndFileWorkflow() {
         wf::MainWindow window;
         window.show();
@@ -1205,7 +1446,7 @@ class DesktopTest : public QObject {
         QVERIFY(rowBelow->isEnabled());
         // A picture in a two-column cell is limited to the cell's writing width.
         const auto &page = view->document().page;
-        QCOMPARE(view->writingWidth(), (page.width - 2 * page.margin) / 2 - 8);
+        QCOMPARE(view->writingWidth(), (page.contentWidth()) / 2 - 8);
         view->insertText("Left");
         QTest::keyClick(view, Qt::Key_Tab);
         view->insertText("Right");

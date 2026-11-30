@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdlib>
 #include <cmath>
 #include <filesystem>
 #include <functional>
@@ -219,12 +220,126 @@ std::optional<TextBaseline> readBaseline(pugi::xml_node properties, std::vector<
     warn(warnings, "An unsupported text baseline was omitted.");
     return std::nullopt;
 }
+// Word's name for an underline, "none" when off.
+std::string underlineName(bool underline, UnderlineStyle style) {
+    if (!underline)
+        return "none";
+    static constexpr const char *names[] = {"single", "double", "thick", "dotted", "dash", "wave"};
+    return names[static_cast<int>(style)];
+}
+// Word's underline values: those Wordforge draws, then near ones (heavier dots and dashes,
+// long dashes, double waves); `words` and dot-dash patterns are approximated with a warning.
+std::optional<UnderlineStyle> underlineStyle(const std::string &name, bool &approximated) {
+    approximated = false;
+    if (name.empty() || name == "single")
+        return UnderlineStyle::Single;
+    if (name == "none")
+        return std::nullopt;
+    if (name == "double")
+        return UnderlineStyle::Double;
+    if (name == "thick")
+        return UnderlineStyle::Thick;
+    if (name == "dotted" || name == "dottedHeavy")
+        return UnderlineStyle::Dotted;
+    if (name == "dash" || name == "dashedHeavy" || name == "dashLong" || name == "dashLongHeavy")
+        return UnderlineStyle::Dashed;
+    if (name == "wave" || name == "wavyHeavy" || name == "wavyDouble")
+        return UnderlineStyle::Wavy;
+    approximated = true;
+    return name.starts_with("dot") || name.starts_with("dash") ? UnderlineStyle::Dashed
+                                                                : UnderlineStyle::Single;
+}
 std::string baselineName(TextBaseline value) {
     return value == TextBaseline::Superscript ? "superscript" :
            value == TextBaseline::Subscript ? "subscript" : "baseline";
 }
+// Style and document-default properties Wordforge does not read, kept for saving (merged
+// back into the same style), in their schema order. The "shown" ones look the same here
+// as in Word, so they need no warning: Wordforge always kerns and uses standard
+// ligatures, and outline levels only affect Word's navigation.
+const std::set<std::string_view> keptRun{
+    "dstrike",   "outline",         "shadow",     "emboss",
+    "imprint",   "snapToGrid",      "vanish",     "webHidden", "w",
+    "kern",      "position",        "effect",     "bdr",       "fitText", "rtl",
+    "cs",        "em",              "eastAsianLayout", "specVanish", "ligatures",
+    "numForm",   "numSpacing",      "stylisticSets", "cntxtAlts"};
+const std::set<std::string_view> keptParagraph{
+    "suppressLineNumbers", "pBdr",        "shd",          "suppressAutoHyphens",
+    "kinsoku",             "wordWrap",    "overflowPunct", "topLinePunct",
+    "autoSpaceDE",         "autoSpaceDN", "bidi",         "adjustRightInd",
+    "snapToGrid",          "mirrorIndents", "suppressOverlap",
+    "textDirection",       "textAlignment", "outlineLvl"};
+// The schema order of run and paragraph properties (local names; Word 2010 run
+// extensions such as ligatures come last).
+const std::vector<std::string_view> runOrder{
+    "rStyle",  "rFonts",  "b",        "bCs",       "i",          "iCs",       "caps",
+    "smallCaps", "strike", "dstrike", "outline",   "shadow",     "emboss",    "imprint",
+    "noProof", "snapToGrid", "vanish", "webHidden", "color",     "spacing",   "w",
+    "kern",    "position", "sz",      "szCs",      "highlight",  "u",         "effect",
+    "bdr",     "shd",     "fitText",  "vertAlign", "rtl",        "cs",        "em",
+    "lang",    "eastAsianLayout", "specVanish", "oMath", "ligatures", "numForm",
+    "numSpacing", "stylisticSets", "cntxtAlts"};
+const std::vector<std::string_view> paragraphOrder{
+    "pStyle",  "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl",
+    "numPr",   "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens",
+    "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN",
+    "bidi",    "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing",
+    "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"};
+// The preserved part that holds them; it is read back when saving, never written as is.
+constexpr const char *keptStylesPath = "wordforge/style-properties.xml";
+// Inserts copies of `from`'s children into `into` at their schema positions, skipping
+// properties `into` already has.
+void mergeProperties(pugi::xml_node from, pugi::xml_node into, bool run) {
+    const auto &order = run ? runOrder : paragraphOrder;
+    auto rank = [&](pugi::xml_node node) {
+        const auto found = std::find(order.begin(), order.end(), local(node.name()));
+        return found == order.end() ? std::ptrdiff_t{-1} : found - order.begin();
+    };
+    for (auto node : from.children()) {
+        if (node.type() != pugi::node_element || into.child(node.name()))
+            continue;
+        const auto mine = rank(node);
+        pugi::xml_node before;
+        for (auto existing : into.children())
+            if (rank(existing) > mine) {
+                before = existing;
+                break;
+            }
+        if (before)
+            into.insert_copy_before(node, before);
+        else
+            into.append_copy(node);
+    }
+}
+// Adds w:<name> w:val=<value> to run or paragraph properties at its schema position.
+void orderedProperty(pugi::xml_node properties, const char *name, double value, bool run) {
+    pugi::xml_document scratch;
+    auto holder = scratch.append_child("w:holder");
+    set(element(holder, name), "val", value);
+    mergeProperties(holder, properties, run);
+}
+bool keptProperty(pugi::xml_node node, bool run) {
+    return (run ? keptRun : keptParagraph).contains(local(node.name()));
+}
+bool shownAlike(pugi::xml_node node, bool run) {
+    const auto name = local(node.name());
+    if (!run)
+        return name == "outlineLvl";
+    if (name == "kern")
+        return true;
+    if (name == "ligatures") {
+        std::string value;
+        for (auto attribute : node.attributes())
+            if (local(attribute.name()) == "val")
+                value = attribute.value();
+        return value == "standard" || value == "standardContextual";
+    }
+    return false;
+}
 void runProperties(pugi::xml_node properties, CharacterStyle &style,
-                   std::vector<std::string> &warnings, bool styleDefinition = false) {
+                   std::vector<std::string> &warnings, bool styleDefinition = false,
+                   bool kept = false) {
     auto toggle = [styleDefinition](bool previous, pugi::xml_node node) {
         return styleDefinition ? (previous != enabled(node)) : enabled(node);
     };
@@ -252,14 +367,26 @@ void runProperties(pugi::xml_node properties, CharacterStyle &style,
             style.italic = toggle(style.italic, node);
         else if (is(node, "strike"))
             style.strike = toggle(style.strike, node);
-        else if (is(node, "vertAlign"))
+        else if (is(node, "caps"))
+            style.caps = toggle(style.caps, node);
+        else if (is(node, "smallCaps"))
+            style.smallCaps = toggle(style.smallCaps, node);
+        else if (is(node, "spacing")) {
+            const double points = twips(val(node)) / 20;
+            style.spacing = std::clamp(points, -1584.0, 1584.0);
+            if (points != style.spacing)
+                warn(warnings, "Character spacing beyond 1584 points is limited.");
+        } else if (is(node, "vertAlign"))
             style.baseline = readBaseline(properties, warnings).value_or(style.baseline);
         else if (is(node, "sz"))
             style.size = halfPoints(val(node)) / 2;
         else if (is(node, "u")) {
-            style.underline = val(node) != "none";
-            if (val(node) != "single" && val(node) != "none" && !val(node).empty())
-                warn(warnings, "Underline patterns are shown as a single line.");
+            bool approximated = false;
+            const auto drawn = underlineStyle(val(node), approximated);
+            style.underline = drawn.has_value();
+            style.underlineStyle = drawn.value_or(UnderlineStyle::Single);
+            if (approximated)
+                warn(warnings, "Some underline patterns are approximated.");
         } else if (is(node, "color")) {
             // "auto" (Word's automatic colour) is Wordforge's default ink.
             style.color = val(node) == "auto" ? CharacterStyle{}.color : color(val(node));
@@ -305,6 +432,10 @@ void runProperties(pugi::xml_node properties, CharacterStyle &style,
                 style.highlight = found->second;
             else
                 warn(warnings, "An unknown highlight color was omitted.");
+        } else if (kept && keptProperty(node, true)) {
+            if (!shownAlike(node, true))
+                warn(warnings, "Some character options are kept but not shown: " +
+                                   local(node.name()));
         } else if (!is(node, "rStyle") && !is(node, "szCs") && !is(node, "bCs") &&
                    !is(node, "iCs") && !is(node, "lang") && !is(node, "noProof"))
             warn(warnings, "Some character options are not supported: " + local(node.name()));
@@ -327,6 +458,76 @@ void runProperties(pugi::xml_node properties, CharacterStyle &style,
         } else if (val(cs) != val(child(properties, "sz")))
             warn(warnings, "Different Latin and complex-script font sizes are approximated.");
     }
+}
+// A Word list level's format, label and start into `level`; `note` is told about each
+// option that is only approximated.
+void readListLevel(pugi::xml_node lvl, ListLevel &level,
+                   const std::function<void(const std::string &)> &note) {
+    static const std::map<std::string, NumberFormat> formats{
+        {"decimal", NumberFormat::Decimal},         {"lowerLetter", NumberFormat::LowerLetter},
+        {"upperLetter", NumberFormat::UpperLetter}, {"lowerRoman", NumberFormat::LowerRoman},
+        {"upperRoman", NumberFormat::UpperRoman},   {"bullet", NumberFormat::Bullet},
+        {"none", NumberFormat::None}};
+    std::string font;
+    if (auto fonts = child(child(lvl, "rPr"), "rFonts"))
+        font = attr(fonts, "ascii").empty() ? attr(fonts, "hAnsi") : attr(fonts, "ascii");
+    for (auto option : lvl.children()) {
+        if (option.type() != pugi::node_element)
+            continue;
+        const auto name = local(option.name());
+        if (name == "start")
+            level.start =
+                static_cast<std::uint32_t>(std::clamp(std::atoi(val(option).c_str()), 0, 32767));
+        else if (name == "numFmt") {
+            const auto found = formats.find(val(option));
+            level.format = found == formats.end() ? NumberFormat::Decimal : found->second;
+            if (found == formats.end())
+                note("number style " + val(option));
+        } else if (name == "lvlText") {
+            auto text = utf16(val(option));
+            if (text.size() > 32) {
+                text.resize(32);
+                note("long label");
+            }
+            for (auto &ch : text)
+                if (ch < 32)
+                    ch = u' ';
+            level.text = text;
+        } else if (name == "lvlJc") {
+            if (val(option) != "left" && val(option) != "start")
+                note("number alignment");
+        } else if (name == "suff") {
+            if (val(option) != "tab")
+                note("number spacing");
+        } else if (name == "pPr") {
+            for (auto item : option.children())
+                if (item.type() == pugi::node_element && !is(item, "ind") && !is(item, "tabs"))
+                    note(local(item.name()));
+        } else if (name == "rPr") {
+            for (auto item : option.children())
+                if (item.type() == pugi::node_element && !is(item, "rFonts"))
+                    note("number " + local(item.name()));
+        } else if (name != "pStyle")
+            note(name);
+    }
+    if (level.format != NumberFormat::Bullet)
+        return;
+    // Symbol and Wingdings bullets are private-use characters; show their Unicode look.
+    static const std::map<char16_t, char16_t> symbols{
+        {0xf0b7, 0x2022}, {0x00b7, 0x2022}, {0xf0a7, 0x25aa}, {0xf0d8, 0x27a2},
+        {0xf076, 0x2756}, {0xf0fc, 0x2713}, {0xf0a8, 0x25a1}, {0xf06e, 0x25a0},
+        {0xf071, 0x2751}, {0xf0e0, 0x27a2}};
+    for (auto &ch : level.text) {
+        if (const auto found = symbols.find(ch);
+            found != symbols.end() && (ch >= 0xf000 || font == "Symbol"))
+            ch = found->second;
+        else if (ch >= 0xf000 && ch <= 0xf0ff) {
+            ch = 0x2022;
+            note("bullet symbol");
+        }
+    }
+    if (level.text.empty())
+        level.text = u"•";
 }
 // Word's w:ind in Word's terms (left edge, first-line offset, right edge; points). List
 // paragraphs are converted to Wordforge's list geometry once the paragraph is complete.
@@ -351,7 +552,7 @@ void readIndent(pugi::xml_node node, ParagraphFormat &paragraph,
         }
 }
 void paragraphProperties(pugi::xml_node properties, Paragraph &paragraph,
-                         std::vector<std::string> &warnings) {
+                         std::vector<std::string> &warnings, bool kept = false) {
     for (auto node : properties.children()) {
         if (node.type() != pugi::node_element)
             continue;
@@ -379,6 +580,8 @@ void paragraphProperties(pugi::xml_node properties, Paragraph &paragraph,
             paragraph.keepLines = enabled(node);
         else if (is(node, "widowControl"))
             paragraph.widowControl = enabled(node);
+        else if (is(node, "contextualSpacing"))
+            paragraph.contextualSpacing = enabled(node);
         else if (is(node, "spacing")) {
             if (!attr(node, "before").empty())
                 paragraph.spaceBefore = twips(attr(node, "before")) / 20;
@@ -419,6 +622,10 @@ void paragraphProperties(pugi::xml_node properties, Paragraph &paragraph,
             }
             std::sort(paragraph.tabs.begin(), paragraph.tabs.end(),
                       [](const auto &a, const auto &b) { return a.position < b.position; });
+        } else if (kept && keptProperty(node, false)) {
+            if (!shownAlike(node, false))
+                warn(warnings, "Some paragraph options are kept but not shown: " +
+                                   local(node.name()));
         } else if (!is(node, "pStyle") && !is(node, "numPr") && !is(node, "rPr") &&
                    !is(node, "sectPr"))
             warn(warnings, "Some paragraph options are not supported: " + local(node.name()));
@@ -433,6 +640,8 @@ void readKeeps(pugi::xml_node ppr, ParagraphProperties &properties) {
         properties.keepLines = enabled(node);
     if (auto node = child(ppr, "widowControl"))
         properties.widowControl = enabled(node);
+    if (auto node = child(ppr, "contextualSpacing"))
+        properties.contextualSpacing = enabled(node);
 }
 std::string relationship(const opc::Parts &parts, const std::string &owner, const char *type,
                          const std::string &id = {}) {
@@ -510,23 +719,24 @@ std::string relationshipKind(const std::string &type) {
 }
 // Keeps the package parts Wordforge does not edit: document properties, theme, settings,
 // font table, web settings and custom XML, with the parts they reference.
-// Word settings XML with its Track Changes switch set to `on`; unchanged bytes when it
-// already is. The switch goes before the settings that follow it in the schema.
-std::string withTrackRevisions(const std::string &data, bool on) {
+// Word settings XML with the switch `name` (trackRevisions, evenAndOddHeaders) set to
+// `on`; unchanged bytes when it already is. The switch goes before the settings that
+// follow it in the schema.
+std::string withSetting(const std::string &data, const std::string &name, bool on) {
     pugi::xml_document settings;
     if (!settings.load_buffer(data.data(), data.size()))
         return data;
     auto root = settings.document_element();
     std::vector<pugi::xml_node> existing;
     for (auto node : root.children())
-        if (is(node, "trackRevisions"))
+        if (is(node, name.c_str()))
             existing.push_back(node);
     if (on == !existing.empty())
         return data;
     for (auto node : existing)
         root.remove_child(node);
     if (on) {
-        static const std::set<std::string> later{"doNotTrackMoves",
+        static const std::vector<std::string> order{"trackRevisions", "doNotTrackMoves",
                                                  "doNotTrackFormatting",
                                                  "documentProtection",
                                                  "autoFormatOverride",
@@ -592,6 +802,8 @@ std::string withTrackRevisions(const std::string &data, bool on) {
                                                  "doNotEmbedSmartTags",
                                                  "decimalSymbol",
                                                  "listSeparator"};
+        const auto at = std::find(order.begin(), order.end(), name);
+        const std::set<std::string> later(at == order.end() ? order.end() : at + 1, order.end());
         const std::string rootName = root.name();
         const auto colon = rootName.find(':');
         const auto prefix =
@@ -606,11 +818,11 @@ std::string withTrackRevisions(const std::string &data, bool on) {
                 break;
             }
         }
-        const auto name = prefix + "trackRevisions";
+        const auto element = prefix + name;
         if (before)
-            root.insert_child_before(name.c_str(), before);
+            root.insert_child_before(element.c_str(), before);
         else
-            root.append_child(name.c_str());
+            root.append_child(element.c_str());
     }
     std::ostringstream output;
     settings.save(output, "", pugi::format_raw, pugi::encoding_utf8);
@@ -704,7 +916,8 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
     roots(main, false, {"theme", "settings", "fontTable", "webSettings", "customXml"});
     if (tooLarge)
         warn(warnings, "Some document parts (theme, fonts or custom data) are too large to keep.");
-    // Settings name footnote separators and even-page headers that are not kept.
+    // Settings name footnote separators that are not kept. (The even-page header switch is
+    // rewritten on export from the document's page settings.)
     for (auto &part : package->parts) {
         if (part.contentType !=
             "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml")
@@ -712,7 +925,7 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
         auto settings = xml(part.data);
         std::vector<pugi::xml_node> removed;
         for (auto node : settings.document_element().children())
-            if (is(node, "footnotePr") || is(node, "endnotePr") || is(node, "evenAndOddHeaders"))
+            if (is(node, "footnotePr") || is(node, "endnotePr"))
                 removed.push_back(node);
         if (!removed.empty()) {
             for (auto node : removed)
@@ -805,6 +1018,8 @@ void writeCharacter(pugi::xml_node rpr, const CharacterStyle &value, const Chara
     };
     toggle(&CharacterStyle::bold, "b", "bCs");
     toggle(&CharacterStyle::italic, "i", "iCs");
+    toggle(&CharacterStyle::caps, "caps", nullptr);
+    toggle(&CharacterStyle::smallCaps, "smallCaps", nullptr);
     toggle(&CharacterStyle::strike, "strike", nullptr);
     const auto theme = activeTheme(value.theme, value.color);
     if (differs(&CharacterStyle::color) ||
@@ -812,6 +1027,8 @@ void writeCharacter(pugi::xml_node rpr, const CharacterStyle &value, const Chara
         opaque(value.color);
         writeColor(rpr, value.color, theme, true);
     }
+    if (differs(&CharacterStyle::spacing))
+        property(rpr, "spacing", value.spacing * 20);
     if (differs(&CharacterStyle::baseline))
         property(rpr, "vertAlign", baselineName(value.baseline));
     if (differs(&CharacterStyle::size)) {
@@ -821,8 +1038,8 @@ void writeCharacter(pugi::xml_node rpr, const CharacterStyle &value, const Chara
     const bool highlight = base ? value.highlight != base->highlight : value.highlight != 0;
     if (highlight && !value.highlight)
         property(rpr, "highlight", std::string("none"));
-    if (differs(&CharacterStyle::underline))
-        property(rpr, "u", std::string(value.underline ? "single" : "none"));
+    if (differs(&CharacterStyle::underline) || differs(&CharacterStyle::underlineStyle))
+        property(rpr, "u", underlineName(value.underline, value.underlineStyle));
     if (highlight && value.highlight) {
         opaque(value.highlight);
         auto shading = element(rpr, "shd");
@@ -893,6 +1110,8 @@ void writeParagraph(pugi::xml_node ppr, const ParagraphFormat &value, const Para
     if (differs(&ParagraphFormat::indentLeft) || differs(&ParagraphFormat::indentFirstLine) ||
         differs(&ParagraphFormat::indentRight))
         writeIndent(element(ppr, "ind"), value);
+    if (base ? value.contextualSpacing != base->contextualSpacing : value.contextualSpacing)
+        property(ppr, "contextualSpacing", value.contextualSpacing ? 1.0 : 0.0);
     if (differs(&ParagraphFormat::alignment))
         property(ppr, "jc", jcValue(value.alignment));
 }
@@ -935,6 +1154,40 @@ std::string attrIn(pugi::xml_node node, const char *name, const char *uri) {
         if (local(item.name()) == name && namespaceOf(node, item.name(), true) == uri)
             return item.value();
     return {};
+}
+// Bookmark names Word accepts: letters, digits and underscores, starting with a letter or
+// an underscore, at most 40 characters, each unique. Names that already are pass unchanged.
+std::map<std::string, std::string> wordBookmarkNames(const std::vector<Bookmark> &bookmarks) {
+    std::map<std::string, std::string> result;
+    std::set<std::u16string> used;
+    auto valid = [](char16_t c) {
+        return c == u'_' || (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'z') ||
+               (c >= u'A' && c <= u'Z') || c >= 0x80;
+    };
+    std::vector<std::pair<std::string, std::u16string>> pending;
+    for (const auto &bookmark : bookmarks) {
+        auto name = utf16(bookmark.name);
+        for (auto &c : name)
+            if (!valid(c) || (c >= 0xd800 && c <= 0xdfff))
+                c = u'_';
+        if (name.empty() || (name[0] >= u'0' && name[0] <= u'9'))
+            name.insert(0, u"B");
+        if (name.size() > 40)
+            name.resize(40);
+        if (name == utf16(bookmark.name) && used.insert(name).second)
+            result[bookmark.name] = bookmark.name;
+        else
+            pending.emplace_back(bookmark.name, name);
+    }
+    for (auto &[original, name] : pending) {
+        auto candidate = name;
+        for (int n = 2; !used.insert(candidate).second; ++n) {
+            const auto suffix = utf16("_" + std::to_string(n));
+            candidate = name.substr(0, 40 - suffix.size()) + suffix;
+        }
+        result[original] = utf8(candidate);
+    }
+    return result;
 }
 } // namespace
 DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPicture) {
@@ -1084,6 +1337,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         bool separated = false;
     };
     std::vector<OpenField> openFields;
+    // Bookmarks: their range marks join commentMarks under keys that start with "\1b".
+    // Names by key, in the order their starts appear. Starts between paragraphs wait for
+    // the next paragraph.
+    std::vector<std::pair<std::string, std::string>> bookmarkNames;
+    std::vector<std::string> pendingBookmarks;
+    auto bookmarkKey = [](pugi::xml_node node) { return "\1b" + attr(node, "id"); };
     std::map<std::string, std::string> fieldInstructions;
     std::size_t fieldCount = 0;
     if (!body)
@@ -1091,6 +1350,25 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     DocxImport result;
     auto &warnings = result.warnings;
     auto &document = result.document;
+    // A bookmark mark between paragraphs (in the body, a table, a row or a cell): a start
+    // goes to the next paragraph's start, an end to the end of the paragraph before it.
+    auto blockBookmark = [&](pugi::xml_node node) {
+        if (is(node, "bookmarkStart")) {
+            bookmarkNames.emplace_back(bookmarkKey(node), attr(node, "name"));
+            pendingBookmarks.push_back(bookmarkKey(node));
+        } else if (is(node, "bookmarkEnd")) {
+            const auto key = bookmarkKey(node);
+            const auto pending = std::find(pendingBookmarks.begin(), pendingBookmarks.end(), key);
+            if (pending != pendingBookmarks.end()) // nothing between: a place, not a range
+                return true;
+            if (!document.paragraphs.empty()) {
+                const auto &last = document.paragraphs.back();
+                commentMarks.push_back({key, false, last.id, last.text().size()});
+            }
+        } else
+            return false;
+        return true;
+    };
     // Tracked changes: one Revision per author and date; the marks of the w:ins / w:del
     // being read.
     std::map<std::pair<std::string, std::string>, std::uint64_t> revisionIds;
@@ -1134,6 +1412,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     defaultParagraph.lineSpacing = 1;
     pugi::xml_document styles;
     std::map<std::string, pugi::xml_node> styleNodes;
+    std::string defaultTableStyle;
+    bool keepStyleProperties = false;
     const auto stylesPart = relationship(parts, main, "styles");
     std::string defaultStyle;
     if (!stylesPart.empty()) {
@@ -1141,10 +1421,13 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             throw std::runtime_error("Missing DOCX styles part");
         styles = xml(parts.at(stylesPart));
         auto root = styles.document_element();
+        // Kept properties are written back under the transitional "w" prefix.
+        keepStyleProperties = std::string(root.attribute("xmlns:w").value()) == wordNs;
         auto defaults = child(root, "docDefaults");
-        runProperties(child(child(defaults, "rPrDefault"), "rPr"), defaultRun, warnings);
+        runProperties(child(child(defaults, "rPrDefault"), "rPr"), defaultRun, warnings, false,
+                      keepStyleProperties);
         paragraphProperties(child(child(defaults, "pPrDefault"), "pPr"), defaultParagraph,
-                            warnings);
+                            warnings, keepStyleProperties);
         if (auto baseline = readBaseline(child(child(defaults, "rPrDefault"), "rPr"), warnings))
             document.styles.find("Normal")->character.baseline = *baseline;
         readKeeps(child(child(defaults, "pPrDefault"), "pPr"),
@@ -1155,9 +1438,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 if (!styleNodes.emplace(id, node).second)
                     throw std::runtime_error("Duplicate DOCX style identifier");
                 const auto defaultValue = attr(node, "default");
-                if (attr(node, "type") == "paragraph" &&
-                    (defaultValue == "1" || defaultValue == "true" || defaultValue == "on"))
+                const bool isDefault =
+                    defaultValue == "1" || defaultValue == "true" || defaultValue == "on";
+                if (attr(node, "type") == "paragraph" && isDefault)
                     defaultStyle = id;
+                if (attr(node, "type") == "table" && isDefault)
+                    defaultTableStyle = id;
             }
     }
     std::function<void(const std::string &, Paragraph &, CharacterStyle &, std::set<std::string> &)>
@@ -1171,14 +1457,23 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (auto found = styleNodes.find(id); found != styleNodes.end()) {
             auto node = found->second;
             applyStyle(val(child(node, "basedOn")), p, s, seen);
-            paragraphProperties(child(node, "pPr"), p, warnings);
-            runProperties(child(node, "rPr"), s, warnings, true);
+            const bool keep = keepStyleProperties && attr(node, "type") != "table";
+            paragraphProperties(child(node, "pPr"), p, warnings, keep);
+            runProperties(child(node, "rPr"), s, warnings, true, keep);
         } else
             warn(warnings, "A referenced document style is missing; local defaults are used.");
         seen.erase(id);
     };
-    std::map<std::string, ListKind> numbering;
-    std::map<std::string, bool> approximateNumbering;
+    // Word's numbering instances (w:num) by numId: each level's format, label and start,
+    // with the level options Wordforge only approximates. A ListDefinition is made for an
+    // instance once a paragraph uses it.
+    struct WordList {
+        std::array<ListLevel, listLevels> levels;
+        std::array<bool, listLevels> defined{};
+        std::vector<std::string> approximated;
+    };
+    std::map<std::string, WordList> numbering;
+    std::map<std::string, std::uint64_t> numberingLists; // numId -> ListDefinition id
     // Each list level's w:ind by numId then ilvl (copies kept in `levelIndentStore`).
     pugi::xml_document levelIndentStore;
     std::map<std::string, std::map<std::string, pugi::xml_node>> levelIndents;
@@ -1187,49 +1482,79 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (!parts.contains(numberingPart))
             throw std::runtime_error("Missing DOCX numbering part");
         auto definitions = xml(parts.at(numberingPart));
-        std::map<std::string, ListKind> abstracts;
-        std::map<std::string, bool> approximate;
+        std::map<std::string, WordList> abstracts;
         std::map<std::string, std::map<std::string, pugi::xml_node>> abstractIndents;
         // Copies keep the numbering part's namespace declarations.
         auto indentHolder = levelIndentStore.append_child(definitions.document_element().name());
         for (auto attribute : definitions.document_element().attributes())
             if (std::string_view(attribute.name()).starts_with("xmlns"))
                 indentHolder.append_attribute(attribute.name()) = attribute.value();
+        auto readLevels = [](pugi::xml_node owner, WordList &list) {
+            for (auto lvl : owner.children()) {
+                if (!is(lvl, "lvl"))
+                    continue;
+                const auto at = std::atoi(attr(lvl, "ilvl").c_str());
+                if (at < 0 || at >= static_cast<int>(listLevels))
+                    continue;
+                list.defined[at] = true;
+                list.approximated.erase(
+                    std::remove_if(list.approximated.begin(), list.approximated.end(),
+                                   [&](const std::string &note) {
+                                       return note.starts_with(std::to_string(at) + ":");
+                                   }),
+                    list.approximated.end());
+                auto note = [&](const std::string &option) {
+                    list.approximated.push_back(std::to_string(at) + ":" + option);
+                };
+                readListLevel(lvl, list.levels[at], note);
+            }
+        };
         for (auto node : definitions.document_element().children())
             if (is(node, "abstractNum")) {
-                auto level = child(node, "lvl");
-                auto format = val(child(level, "numFmt"));
-                abstracts[attr(node, "abstractNumId")] = format == "bullet"    ? ListKind::Bullet
-                                                         : format == "decimal" ? ListKind::Decimal
-                                                                               : ListKind::None;
-                const auto expectedLabel = format == "bullet" ? "•" : "%1.";
-                // Level indents are kept; other level paragraph options are not.
-                bool otherOptions = false;
-                for (auto option : child(level, "pPr").children())
-                    if (option.type() == pugi::node_element && !is(option, "ind") &&
-                        !is(option, "tabs"))
-                        otherOptions = true;
-                approximate[attr(node, "abstractNumId")] =
-                    val(child(level, "start")) != "1" ||
-                    val(child(level, "lvlText")) != expectedLabel || otherOptions ||
-                    bool(child(level, "rPr"));
+                const auto id = attr(node, "abstractNumId");
+                auto &list = abstracts[id];
+                for (std::size_t n = 0; n < listLevels; ++n)
+                    list.levels[n] = builtinListLevel(ListKind::Decimal, n);
+                readLevels(node, list);
+                for (auto option : node.children())
+                    if (option.type() == pugi::node_element && !is(option, "lvl") &&
+                        !is(option, "nsid") && !is(option, "multiLevelType") &&
+                        !is(option, "tmpl") && !is(option, "name"))
+                        list.approximated.push_back("-:" + local(option.name()));
                 for (auto lvl : node.children())
                     if (is(lvl, "lvl"))
                         if (auto ind = child(child(lvl, "pPr"), "ind"))
-                            abstractIndents[attr(node, "abstractNumId")][attr(lvl, "ilvl")] =
-                                indentHolder.append_copy(ind);
+                            abstractIndents[id][attr(lvl, "ilvl")] = indentHolder.append_copy(ind);
             }
         for (auto node : definitions.document_element().children())
             if (is(node, "num")) {
                 const auto id = attr(node, "numId");
                 const auto abstract = val(child(node, "abstractNumId"));
-                numbering[id] = abstracts[abstract];
+                auto list = abstracts[abstract];
+                // Level overrides: a new start, or a whole new level.
+                for (auto override : node.children()) {
+                    if (!is(override, "lvlOverride"))
+                        continue;
+                    const auto at = std::atoi(attr(override, "ilvl").c_str());
+                    if (at < 0 || at >= static_cast<int>(listLevels))
+                        continue;
+                    if (auto start = child(override, "startOverride"))
+                        list.levels[at].start =
+                            static_cast<std::uint32_t>(std::clamp(std::atoi(val(start).c_str()), 0, 32767));
+                    if (auto lvl = child(override, "lvl")) {
+                        pugi::xml_document holder;
+                        auto wrapper = holder.append_child("w:abstractNum");
+                        auto copy = wrapper.append_copy(lvl);
+                        copy.attribute("w:ilvl")
+                            ? copy.attribute("w:ilvl").set_value(std::to_string(at).c_str())
+                            : copy.append_attribute("w:ilvl").set_value(std::to_string(at).c_str());
+                        readLevels(wrapper, list);
+                    }
+                }
+                numbering[id] = std::move(list);
                 levelIndents[id] = abstractIndents[abstract];
-                approximateNumbering[id] =
-                    approximate[abstract] || bool(child(node, "lvlOverride"));
             }
     }
-    std::string previousNum;
     // Custom paragraph styles become Wordforge styles: each records what differs from the
     // style it is based on, so its paragraphs resolve to exactly what Word shows.
     auto styleNameTaken = [&](const std::string &candidate) {
@@ -1458,11 +1783,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             page.height = twips(attr(size, "h")) / 20;
         }
         if (auto margin = child(section, "pgMar")) {
-            const auto top = twips(attr(margin, "top")) / 20;
-            page.margin = top;
-            for (auto side : {"left", "right", "bottom"})
-                if (twips(attr(margin, side)) / 20 != top)
-                    warn(warnings, "Unequal page margins are approximated by the top margin.");
+            // A negative top or bottom margin means "don't move for the header": the
+            // distance is the same.
+            page.marginTop = std::abs(twips(attr(margin, "top")) / 20);
+            page.marginBottom = std::abs(twips(attr(margin, "bottom")) / 20);
+            page.marginLeft = twips(attr(margin, "left")) / 20;
+            page.marginRight = twips(attr(margin, "right")) / 20;
         }
         page.columns = 1;
         page.columnGap = 36;
@@ -1480,7 +1806,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             if (propertyNode.type() == pugi::node_element && !is(propertyNode, "pgSz") &&
                 !is(propertyNode, "pgMar") && !is(propertyNode, "headerReference") &&
                 !is(propertyNode, "footerReference") && !is(propertyNode, "titlePg") &&
-                !is(propertyNode, "cols") && !is(propertyNode, "type"))
+                !is(propertyNode, "cols") && !is(propertyNode, "type") &&
+                // A document grid without a type (Word's default) changes nothing.
+                !(is(propertyNode, "docGrid") &&
+                  (attr(propertyNode, "type").empty() || attr(propertyNode, "type") == "default")))
                 warn(warnings, "Section features are not preserved: " + local(propertyNode.name()));
         const auto type = val(child(section, "type"));
         if (type == "evenPage" || type == "oddPage" || type == "nextColumn")
@@ -1495,6 +1824,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // Each section break's paragraph, and how each section starts (w:type), in order.
     std::vector<std::size_t> breakParagraphs;
     std::vector<std::string> sectionStarts;
+    // The table style parts that apply to the cell being read (wholeTable first, then
+    // banding, columns, rows and corners), each holding pPr/rPr/tcPr.
+    std::vector<pugi::xml_node> cellStyle;
     std::function<void(pugi::xml_node, const std::optional<TableCell> &)> readParagraph =
         [&](pugi::xml_node node, const std::optional<TableCell> &cell) {
         Paragraph paragraph = defaultParagraph;
@@ -1506,7 +1838,21 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (styleId.empty())
             styleId = defaultStyle;
         std::set<std::string> seen;
+        // A table style's paragraph and text formatting for this cell: Word lets it override
+        // the default paragraph style, while other paragraph styles override it.
+        auto applyTableStyle = [&] {
+            if (cell)
+                for (auto node : cellStyle) {
+                    paragraphProperties(child(node, "pPr"), paragraph, warnings);
+                    runProperties(child(node, "rPr"), base, warnings, true);
+                }
+        };
+        const bool tableStyleFirst = styleId != defaultStyle;
+        if (tableStyleFirst)
+            applyTableStyle();
         applyStyle(styleId, paragraph, base, seen);
+        if (!tableStyleFirst)
+            applyTableStyle();
         paragraph.style = styleId.empty() ? std::string("Normal") : importStyle(styleId);
         paragraphProperties(properties, paragraph, warnings);
         if (child(properties, "keepNext"))
@@ -1515,6 +1861,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             paragraph.direct |= KeepLinesField;
         if (child(properties, "widowControl"))
             paragraph.direct |= WidowControlField;
+        if (child(properties, "contextualSpacing"))
+            paragraph.direct |= ContextualSpacingField;
         if (cell) {
             paragraph.cell = cell;
             paragraph.pageBreakBefore = false; // not allowed inside a table
@@ -1547,20 +1895,37 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             }
         if (hasNumbering) {
             const auto &id = numberId;
-            if (id != "0") {
-                paragraph.list = numbering[id];
-                if (paragraph.list == ListKind::None)
-                    warn(warnings, "An unsupported list format was omitted.");
-                if (approximateNumbering[id])
-                        warn(warnings,
-                             "Custom list labels, starts, marker styles or indentation are "
-                                   "approximated.");
-                if (!previousNum.empty() && previousNum != id)
-                    warn(warnings, "Adjacent list restarts may be renumbered.");
-            }
             const auto &level = numberLevel;
-            if (!level.empty() && level != "0")
-                warn(warnings, "Nested lists are shown at a single level.");
+            const auto at = static_cast<std::size_t>(
+                std::clamp(level.empty() ? 0 : std::atoi(level.c_str()), 0,
+                           static_cast<int>(listLevels) - 1));
+            paragraph.list = ListKind::None;
+            paragraph.listId = 0;
+            paragraph.listLevel = 0;
+            if (id != "0") {
+                const auto found = numbering.find(id);
+                if (found == numbering.end() || !found->second.defined[at])
+                    warn(warnings, "An unsupported list format was omitted.");
+                else {
+                    const auto &list = found->second;
+                    auto &listId = numberingLists[id];
+                    if (!listId) {
+                        if (document.lists.size() >= 10000)
+                            throw std::runtime_error("Too many DOCX lists");
+                        listId = document.allocateId();
+                        document.lists.push_back({listId, list.levels});
+                    }
+                    paragraph.listId = listId;
+                    paragraph.listLevel = static_cast<std::uint8_t>(at);
+                    paragraph.list = list.levels[at].format == NumberFormat::Bullet
+                                         ? ListKind::Bullet
+                                         : ListKind::Decimal;
+                    for (const auto &note : list.approximated)
+                        if (note.starts_with("-:") || note.starts_with(std::to_string(at) + ":"))
+                            warn(warnings, "Some list options are approximated: " +
+                                               note.substr(note.find(':') + 1));
+                }
+            }
             // Word: the paragraph's own indent, else its list level's, else its style's.
             if (paragraph.list != ListKind::None && !child(properties, "ind")) {
                 const auto &levels = levelIndents[id];
@@ -1568,9 +1933,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         found != levels.end())
                     readIndent(found->second, paragraph, warnings);
             }
-            previousNum = id;
-        } else
-            previousNum.clear();
+        }
         if (paragraph.list != ListKind::None) {
             // Word puts the number at left + firstLine and the text at left; Wordforge puts
             // the number at indentLeft + indentFirstLine and the text 18 pt after indentLeft.
@@ -1592,6 +1955,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             paragraph.indentFirstLine =
                 std::clamp(paragraph.indentFirstLine, -paragraph.indentLeft, 360.0);
         std::vector<CommentMark> marks; // offsets in this paragraph before line-break splits
+        for (auto &key : pendingBookmarks)
+            marks.push_back({std::move(key), true, 0, 0});
+        pendingBookmarks.clear();
         std::function<void(pugi::xml_node, unsigned)> readRuns = [&](pugi::xml_node parent,
                                                                      unsigned depth) {
             if (depth > 64)
@@ -1600,7 +1966,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 if (run.type() != pugi::node_element || is(run, "pPr"))
                     continue;
                 if (is(run, "bookmarkStart") || is(run, "bookmarkEnd")) {
-                    warn(warnings, "DOCX bookmarks are not imported yet.");
+                    std::size_t offset = 0;
+                    for (const auto &existing : paragraph.runs)
+                        offset += existing.text().size();
+                    if (is(run, "bookmarkStart"))
+                        bookmarkNames.emplace_back(bookmarkKey(run), attr(run, "name"));
+                    marks.push_back({bookmarkKey(run), is(run, "bookmarkStart"), 0, offset});
                     continue;
                 }
                 if (is(run, "commentRangeStart") || is(run, "commentRangeEnd")) {
@@ -1812,12 +2183,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (const auto section = child(properties, "sectPr"); section && !cell) {
             SectionBreak end;
             end.page = document.page;
-            end.page.header = end.page.footer = {};
-            end.page.differentFirstPage = false;
+            end.page.setBands({});
             readGeometry(section, end.page);
-            end.page.header = end.page.footer = {};
-            end.page.differentFirstPage = false;
-            document.paragraphs.back().sectionBreak = end;
+            end.page.setBands({});
+            document.paragraphs.edit(document.paragraphs.size() - 1).sectionBreak = end;
             breakParagraphs.push_back(document.paragraphs.size() - 1);
             sectionStarts.push_back(val(child(section, "type")));
         }
@@ -1864,7 +2233,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                             for (auto inner : row.children())
                                 if (is(inner, "tc"))
                                     readCell(inner, cell, depth + 1);
-                } else
+                } else if (!blockBookmark(item))
                     warn(warnings, "Unsupported table content was omitted: " + local(item.name()));
             }
         };
@@ -1876,7 +2245,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             std::uint32_t color;
         };
         std::vector<Fill> fills;
-        bool cellBorders = false;
         // Spans: (row, column, columns, vMerge state: 0 none, 1 restart, 2 continue).
         struct Span {
             std::size_t row, column, columns;
@@ -1887,14 +2255,15 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             if (row.type() != pugi::node_element || is(row, "tblPr") || is(row, "tblGrid"))
                 continue;
             if (!is(row, "tr")) {
-                warn(warnings, "Unsupported table content was omitted: " + local(row.name()));
+                if (!blockBookmark(row))
+                    warn(warnings, "Unsupported table content was omitted: " + local(row.name()));
                 continue;
             }
             std::vector<pugi::xml_node> cells;
             for (auto cell : row.children()) {
                 if (!is(cell, "tc")) {
                     if (cell.type() == pugi::node_element && !is(cell, "trPr") &&
-                        !is(cell, "tblPrEx"))
+                        !is(cell, "tblPrEx") && !blockBookmark(cell))
                         warn(warnings,
                              "Unsupported table content was omitted: " + local(cell.name()));
                     continue;
@@ -1910,8 +2279,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         }
                     }
                 }
-                if (child(properties, "tcBorders"))
-                    cellBorders = true;
                 const auto span = val(child(properties, "gridSpan"));
                 const auto count = span.empty() ? 1.0 : std::clamp(number(span), 1.0, 64.0);
                 const auto vMerge = child(properties, "vMerge");
@@ -1938,8 +2305,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         readCell(cell, std::nullopt, 0);
             return;
         }
-        if (cellBorders)
-            warn(warnings, "Borders set on single cells are shown like the table's borders.");
         // Two tables in a row need a body paragraph between them.
         if (!document.paragraphs.empty() && document.paragraphs.back().cell)
             document.paragraphs.push_back(emptyParagraph(std::nullopt));
@@ -1996,38 +2361,250 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             if (!created.fillAt(fill.row, fill.column))
                 created.shading.push_back({fill.row, fill.column, fill.color});
         }
-        // Borders: one width and colour for the whole table, from its own border settings
-        // (borders from a table style keep Wordforge's default).
-        if (const auto borders = child(child(table, "tblPr"), "tblBorders")) {
-            bool any = false, none = true, plain = true;
-            for (auto side : borders.children()) {
-                if (side.type() != pugi::node_element)
-                    continue;
-                any = true;
-                const auto kind = val(side);
-                if (kind == "nil" || kind == "none")
-                    continue;
-                if (none) {
-                    const auto size = attr(side, "sz");
-                    created.border.width =
-                        size.empty() ? 0.5 : std::clamp(number(size) / 8, 0.25, 6.0);
-                    const auto shade = attr(side, "color");
-                    if (shade.empty() || shade == "auto")
-                        created.border.color = 0xff000000;
-                    else
-                        try {
-                            created.border.color = color(shade);
-                        } catch (const std::runtime_error &) {
-                        }
+        // The table style (or the document's default table style), base styles first.
+        std::vector<pugi::xml_node> styleChain;
+        {
+            auto id = val(child(child(table, "tblPr"), "tblStyle"));
+            if (id.empty())
+                id = defaultTableStyle;
+            std::set<std::string> seen;
+            while (!id.empty() && seen.size() < 64 && seen.insert(id).second) {
+                const auto found = styleNodes.find(id);
+                if (found == styleNodes.end()) {
+                    warn(warnings, "A referenced table style is missing; its formatting is not shown.");
+                    break;
                 }
-                none = false;
-                plain = plain && kind == "single";
+                styleChain.insert(styleChain.begin(), found->second);
+                id = val(child(found->second, "basedOn"));
             }
-            if (any && none)
-                created.border.width = 0;
-            if (!plain)
-                warn(warnings, "Table border styles are shown as single lines of one width.");
         }
+        // Which conditional parts show (w:tblLook attributes, or the older hexadecimal value).
+        auto look = [&](const char *name, unsigned bit) {
+            const auto node = child(child(table, "tblPr"), "tblLook");
+            const auto value = attr(node, name);
+            if (!value.empty())
+                return value == "1" || value == "true" || value == "on";
+            const auto hex = attr(node, "val");
+            return !hex.empty() && (std::strtoul(hex.c_str(), nullptr, 16) & bit) != 0;
+        };
+        const bool firstRow = look("firstRow", 0x20), lastRow = look("lastRow", 0x40),
+                   firstColumn = look("firstColumn", 0x80), lastColumn = look("lastColumn", 0x100),
+                   rowBands = !look("noHBand", 0x200), columnBands = !look("noVBand", 0x400);
+        auto bandSize = [&](const char *name) {
+            double size = 1;
+            for (auto node : styleChain)
+                if (const auto found = val(child(child(node, "tblPr"), name)); !found.empty())
+                    size = std::clamp(number(found), 1.0, 1000.0);
+            return static_cast<std::size_t>(size);
+        };
+        const auto rowBand = bandSize("tblStyleRowBandSize"),
+                   columnBand = bandSize("tblStyleColBandSize");
+        auto conditional = [&](std::vector<pugi::xml_node> &into, const char *type) {
+            for (auto node : styleChain)
+                for (auto part : node.children())
+                    if (is(part, "tblStylePr") && attr(part, "type") == type)
+                        into.push_back(part);
+        };
+        auto partsFor = [&](std::size_t r, std::size_t c) {
+            std::vector<pugi::xml_node> parts(styleChain);
+            conditional(parts, "wholeTable");
+            const bool top = firstRow && r == 0, bottom = lastRow && r + 1 == rows.size(),
+                       left = firstColumn && c == 0, right = lastColumn && c + 1 == columns;
+            if (columnBands && !left && !right) {
+                const auto index = c - (firstColumn ? 1 : 0);
+                conditional(parts, (index / columnBand) % 2 ? "band2Vert" : "band1Vert");
+            }
+            if (rowBands && !top && !bottom) {
+                const auto index = r - (firstRow ? 1 : 0);
+                conditional(parts, (index / rowBand) % 2 ? "band2Horz" : "band1Horz");
+            }
+            if (left)
+                conditional(parts, "firstCol");
+            if (right)
+                conditional(parts, "lastCol");
+            if (top)
+                conditional(parts, "firstRow");
+            if (bottom)
+                conditional(parts, "lastRow");
+            if (top && left)
+                conditional(parts, "nwCell");
+            if (top && right)
+                conditional(parts, "neCell");
+            if (bottom && left)
+                conditional(parts, "swCell");
+            if (bottom && right)
+                conditional(parts, "seCell");
+            return parts;
+        };
+        // Cell fills from the style, under the cell's own.
+        for (std::size_t r = 0; r < rows.size(); ++r)
+            for (std::size_t c = 0; c < columns; ++c) {
+                if (const auto *merge = created.mergeAt(r, c);
+                    merge && (merge->row != r || merge->column != c))
+                    continue;
+                if (created.fillAt(r, c))
+                    continue;
+                bool own = false;
+                if (c < rows[r].size() && rows[r][c])
+                    own = static_cast<bool>(child(child(rows[r][c], "tcPr"), "shd"));
+                if (own)
+                    continue;
+                std::uint32_t fill = 0;
+                for (auto part : partsFor(r, c))
+                    if (const auto shading = child(child(part, "tcPr"), "shd")) {
+                        const auto value = attr(shading, "fill");
+                        if (value.empty() || value == "auto")
+                            fill = 0;
+                        else
+                            try {
+                                fill = color(value);
+                            } catch (const std::runtime_error &) {
+                            }
+                    }
+                if (fill)
+                    created.shading.push_back({r, c, fill});
+            }
+        // Borders, side by side for each cell, as Word layers them: the style's table
+        // borders, the table's own, the style's parts for the cell's region (whole table,
+        // bands, first and last rows and columns, corners), then the cell's own. The most
+        // common line becomes the table's border; other sides are the cells' own.
+        bool plain = true, anyBorder = false;
+        auto readSide = [&](pugi::xml_node side) {
+            const auto kind = val(side);
+            TableBorder border; // default colour for "none", so that all nones compare equal
+            if (kind == "nil" || kind == "none") {
+                border.width = 0;
+                return border;
+            }
+            // Word's styles Wordforge draws; others are drawn as single lines.
+            if (kind == "dashed" || kind == "dashSmallGap")
+                border.style = BorderStyle::Dashed;
+            else if (kind == "dotted")
+                border.style = BorderStyle::Dotted;
+            else if (kind == "double")
+                border.style = BorderStyle::Double;
+            else
+                plain = plain && (kind == "single" || kind == "thick");
+            const auto size = attr(side, "sz");
+            // A double border's size is each of its lines; Wordforge's covers both and the gap.
+            const double lines = border.style == BorderStyle::Double ? 3 : 1;
+            border.width =
+                size.empty() ? 0.5 * lines : std::clamp(number(size) / 8 * lines, 0.25, 6.0);
+            const auto shade = attr(side, "color");
+            border.color = 0xff000000;
+            if (!shade.empty() && shade != "auto")
+                try {
+                    border.color = color(shade);
+                } catch (const std::runtime_error &) {
+                }
+            return border;
+        };
+        using Sides = std::array<std::optional<TableBorder>, 6>; // sides, then diagonals
+        std::vector<Sides> sides(rows.size() * columns);
+        // Applies a w:tblBorders or w:tcBorders to the cell box (r, c, height, width) as part
+        // of a region: its outer sides take the region's, inner ones the inside lines.
+        enum class Region { Table, Rows, Columns, Cell };
+        auto layer = [&](pugi::xml_node borders, Region region, std::size_t r, std::size_t c,
+                         std::size_t height, std::size_t width) {
+            if (!borders)
+                return;
+            const bool first = r == 0, last = r + height == rows.size(), left = c == 0,
+                       right = c + width == columns;
+            const bool rowsOuter = region == Region::Rows || region == Region::Cell;
+            const bool columnsOuter = region == Region::Columns || region == Region::Cell;
+            const std::tuple<CellSide, bool, const char *, const char *> each[] = {
+                {CellSide::Top, first || rowsOuter, "top", nullptr},
+                {CellSide::Bottom, last || rowsOuter, "bottom", nullptr},
+                {CellSide::Left, left || columnsOuter, "left", "start"},
+                {CellSide::Right, right || columnsOuter, "right", "end"},
+            };
+            auto &cell = sides[r * columns + c];
+            for (auto [side, outer, name, alias] : each) {
+                const bool across = side == CellSide::Top || side == CellSide::Bottom;
+                auto node = child(borders, outer ? name : across ? "insideH" : "insideV");
+                if (!node && outer && alias)
+                    node = child(borders, alias);
+                if (node) {
+                    cell[static_cast<int>(side)] = readSide(node);
+                    anyBorder = true;
+                }
+            }
+            // Diagonals belong to the cell (or the region's every cell), never shared.
+            for (auto [side, name] : {std::pair{CellSide::DiagonalDown, "tl2br"},
+                                      std::pair{CellSide::DiagonalUp, "tr2bl"}})
+                if (auto node = child(borders, name))
+                    cell[static_cast<int>(side)] = readSide(node);
+        };
+        auto regionOf = [](pugi::xml_node part) {
+            const auto type = attr(part, "type");
+            if (!is(part, "tblStylePr") || type == "wholeTable")
+                return Region::Table;
+            if (type == "firstRow" || type == "lastRow" || type == "band1Horz" ||
+                type == "band2Horz")
+                return Region::Rows;
+            if (type == "firstCol" || type == "lastCol" || type == "band1Vert" ||
+                type == "band2Vert")
+                return Region::Columns;
+            return Region::Cell;
+        };
+        for (std::size_t r = 0; r < rows.size(); ++r)
+            for (std::size_t c = 0; c < columns; ++c) {
+                std::size_t height = 1, width = 1;
+                if (const auto *merge = created.mergeAt(r, c)) {
+                    if (merge->row != r || merge->column != c)
+                        continue;
+                    height = merge->rows, width = merge->columns;
+                }
+                for (auto node : styleChain)
+                    layer(child(child(node, "tblPr"), "tblBorders"), Region::Table, r, c, height,
+                          width);
+                layer(child(child(table, "tblPr"), "tblBorders"), Region::Table, r, c, height,
+                      width);
+                for (auto part : partsFor(r, c))
+                    layer(child(child(part, "tcPr"), "tcBorders"), regionOf(part), r, c, height,
+                          width);
+                if (c < rows[r].size() && rows[r][c])
+                    layer(child(child(rows[r][c], "tcPr"), "tcBorders"), Region::Cell, r, c,
+                          height, width);
+            }
+        // A table without a style or any borders keeps Wordforge's default lines.
+        if (anyBorder || !styleChain.empty()) {
+            TableBorder none;
+            none.width = 0;
+            std::vector<std::pair<TableBorder, std::size_t>> counts;
+            for (std::size_t i = 0; i < sides.size(); ++i)
+                for (int s = 0; s < 4; ++s) {
+                    const auto &side = sides[i][s];
+                    if (const auto *merge = created.mergeAt(i / columns, i % columns);
+                        merge && (merge->row != i / columns || merge->column != i % columns))
+                        continue; // covered by a merged cell
+                    const auto value = side.value_or(none);
+                    auto found = std::find_if(counts.begin(), counts.end(),
+                                              [&](const auto &item) { return item.first == value; });
+                    if (found == counts.end())
+                        counts.emplace_back(value, 1);
+                    else
+                        ++found->second;
+                }
+            const auto common = std::max_element(
+                counts.begin(), counts.end(),
+                [](const auto &a, const auto &b) { return a.second < b.second; });
+            created.border = common == counts.end() ? none : common->first;
+            for (std::size_t r = 0; r < rows.size(); ++r)
+                for (std::size_t c = 0; c < columns; ++c) {
+                    if (const auto *merge = created.mergeAt(r, c);
+                        merge && (merge->row != r || merge->column != c))
+                        continue;
+                    for (int side = 0; side < 6; ++side) {
+                        const auto value = sides[r * columns + c][side].value_or(none);
+                        if (side < 4 ? value != created.border : value.width > 0)
+                            created.cellBorders.push_back(
+                                {r, c, static_cast<CellSide>(side), value});
+                    }
+                }
+        }
+        if (!plain)
+            warn(warnings, "Some table border styles are shown as single lines.");
         // Column widths from the grid, when it matches.
         std::vector<double> widths;
         for (auto column : child(table, "tblGrid").children())
@@ -2044,8 +2621,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             for (std::size_t c = 0; c < columns; ++c) {
                 const TableCell cell{created.id, r, c};
                 const auto before = document.paragraphs.size();
+                cellStyle = partsFor(r, c);
                 if (c < rows[r].size() && rows[r][c])
                     readCell(rows[r][c], cell, 0);
+                cellStyle.clear();
                 if (document.paragraphs.size() == before)
                     document.paragraphs.push_back(emptyParagraph(cell));
             }
@@ -2173,14 +2752,14 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 continue;
             const auto type = attr(reference, "type");
             const auto id = attrIn(reference, "id", relationshipsNs);
-            if (type == "even") {
-                warn(warnings, "Separate even-page headers and footers are not preserved.");
+            if (type == "even") { // shown when the settings ask for even-page headers
+                (header ? document.page.evenHeader : document.page.evenFooter) =
+                    readBand(id, header);
                 continue;
             }
-            if (type == "first") {
-                if (document.page.differentFirstPage && !readBand(id, header).empty())
-                    warn(warnings, "A first-page header or footer is not preserved; the first "
-                                   "page shows none.");
+            if (type == "first") { // shown on the title page when titlePg is on
+                (header ? document.page.firstHeader : document.page.firstFooter) =
+                    readBand(id, header);
                 continue;
             }
             (header ? document.page.header : document.page.footer) = readBand(id, header);
@@ -2194,7 +2773,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             readGeometry(node, page);
             document.page.width = page.width;
             document.page.height = page.height;
-            document.page.margin = page.margin;
+            document.page.marginTop = page.marginTop;
+            document.page.marginBottom = page.marginBottom;
+            document.page.marginLeft = page.marginLeft;
+            document.page.marginRight = page.marginRight;
             document.page.columns = page.columns;
             document.page.columnGap = page.columnGap;
             readBands(node);
@@ -2205,6 +2787,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             readTable(node);
             continue;
         }
+        if (blockBookmark(node))
+            continue;
         if (!is(node, "p")) {
             warn(warnings, "Unsupported document content was omitted: " + local(node.name()));
             continue;
@@ -2214,26 +2798,32 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // A section break is continuous when the section after it starts that way (Word records
     // how each section starts in that section's own w:type).
     for (std::size_t k = 0; k < breakParagraphs.size(); ++k)
-        document.paragraphs[breakParagraphs[k]].sectionBreak->continuous =
+        document.paragraphs.edit(breakParagraphs[k]).sectionBreak->continuous =
             k + 1 < sectionStarts.size() && sectionStarts[k + 1] == "continuous";
     // The last section has no break; a break on the last paragraph would end an empty one.
     if (!document.paragraphs.empty() && document.paragraphs.back().sectionBreak &&
         breakParagraphs.size() + 1 > sectionStarts.size())
-        document.paragraphs.back().sectionBreak.reset();
+        document.paragraphs.edit(document.paragraphs.size() - 1).sectionBreak.reset();
     // A table must be followed by a body paragraph.
     if (!document.paragraphs.empty() && document.paragraphs.back().cell)
         document.paragraphs.push_back(emptyParagraph(std::nullopt));
     if (document.paragraphs.empty())
         document.paragraphs.emplace_back(document.allocateId());
+    // Bookmarks that start after the last paragraph mark the document's end.
+    for (auto &key : pendingBookmarks) {
+        const auto &last = document.paragraphs.back();
+        commentMarks.push_back({std::move(key), true, last.id, last.text().size()});
+    }
+    pendingBookmarks.clear();
     // Indents that leave less than 54 pt to write in (a narrow table column, say) would not
     // lay out: shrink them in proportion.
     {
-        const double content = document.page.width - 2 * document.page.margin;
+        const double content = document.page.contentWidth();
         std::map<std::uint64_t, std::size_t> columns;
         for (const auto &table : document.tables)
             columns[table.id] = table.columns;
         bool shrunk = false;
-        for (auto &paragraph : document.paragraphs) {
+        document.paragraphs.editEach([&](Paragraph &paragraph) {
             const double available =
                 paragraph.cell
                     ? content / static_cast<double>(columns.at(paragraph.cell->tableId)) - 8
@@ -2249,17 +2839,17 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 paragraph.indentRight *= scale;
                 shrunk = true;
             }
-        }
+        });
         if (shrunk)
             warn(warnings, "Indents too wide for their page or table column were narrowed.");
     }
     // Pictures larger than their column or the page would not lay out: scale them down.
     if (!document.images.empty()) {
-        const double content = document.page.width - 2 * document.page.margin;
+        const double content = document.page.contentWidth();
         std::map<std::uint64_t, std::size_t> tableColumns;
         for (const auto &table : document.tables)
             tableColumns[table.id] = table.columns;
-        for (auto &paragraph : document.paragraphs) {
+        document.paragraphs.editEach([&](Paragraph &paragraph) {
             double available =
                 paragraph.cell ? content / tableColumns.at(paragraph.cell->tableId) - 8 : content;
             available -= paragraph.indentLeft + std::max(0.0, paragraph.indentFirstLine) +
@@ -2267,7 +2857,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             double tallest = 0;
             for (const auto &run : paragraph.runs)
                 tallest = std::max(tallest, run.style.size);
-            const double maxHeight = (document.page.height - 2 * document.page.margin) /
+            const double maxHeight = document.page.contentHeight() /
                                          std::max(1.0, paragraph.lineSpacing) -
                                      tallest - 1;
             for (auto &run : paragraph.runs)
@@ -2283,7 +2873,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     run = Run::fromImage(std::move(fitted), run.style);
                     run.characterStyle = std::move(characterStyle);
                 }
-        }
+        });
     }
     // Enter after an imported style continues with its DOCX "next" style when that was kept.
     for (const auto &[id, node] : createdStyles) {
@@ -2297,6 +2887,17 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     adoptStyles(document); // DOCX values arrive resolved; mark those differing from styles direct
     if (simplifiedNotes)
         warn(warnings, "Footnotes are kept as one paragraph of plain text each.");
+    // A mark's anchor with its offset on a grapheme boundary.
+    auto snap = [&](Anchor anchor) {
+        for (const auto &p : document.paragraphs)
+            if (p.id == anchor.paragraphId) {
+                const auto boundaries = p.boundaries();
+                const auto found =
+                    std::lower_bound(boundaries.begin(), boundaries.end(), anchor.offset);
+                anchor.offset = found == boundaries.end() ? boundaries.back() : *found;
+            }
+        return anchor;
+    };
     if (!commentTexts.empty()) {
         std::map<std::string, std::pair<std::optional<Anchor>, std::optional<Anchor>>> ranges;
         for (const auto &mark : commentMarks) {
@@ -2306,17 +2907,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 slot = Anchor{mark.paragraph, mark.offset,
                               mark.start ? Affinity::Before : Affinity::After};
         }
-        // Offsets on grapheme boundaries.
-        auto snap = [&](Anchor anchor) {
-            for (const auto &p : document.paragraphs)
-                if (p.id == anchor.paragraphId) {
-                    const auto boundaries = p.boundaries();
-                    const auto found =
-                        std::lower_bound(boundaries.begin(), boundaries.end(), anchor.offset);
-                    anchor.offset = found == boundaries.end() ? boundaries.back() : *found;
-                }
-            return anchor;
-        };
         bool unanchored = false;
         for (const auto &[id, comment] : commentTexts) {
             const auto found = ranges.find(id);
@@ -2355,16 +2945,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     slot = Anchor{mark.paragraph, mark.offset,
                                   mark.start ? Affinity::Before : Affinity::After};
             }
-        auto snap = [&](Anchor anchor) {
-            for (const auto &p : document.paragraphs)
-                if (p.id == anchor.paragraphId) {
-                    const auto boundaries = p.boundaries();
-                    const auto found =
-                        std::lower_bound(boundaries.begin(), boundaries.end(), anchor.offset);
-                    anchor.offset = found == boundaries.end() ? boundaries.back() : *found;
-                }
-            return anchor;
-        };
         bool dropped = false;
         for (std::size_t n = 1; n <= fieldCount; ++n) {
             const auto key = "\1f" + std::to_string(n);
@@ -2399,12 +2979,114 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (dropped)
             warn(warnings, "Some fields were kept as plain text.");
     }
+    // Bookmarks from their marks: a range, or a place where start and end meet. Word's names
+    // are unique; a repeated or unusable name, or one without a start, is left out.
+    if (!bookmarkNames.empty()) {
+        std::map<std::string, std::pair<std::optional<Anchor>, std::optional<Anchor>>> ranges;
+        for (const auto &mark : commentMarks)
+            if (mark.id.starts_with("\1b")) {
+                auto &range = ranges[mark.id];
+                auto &slot = mark.start ? range.first : range.second;
+                if (!slot)
+                    slot = Anchor{mark.paragraph, mark.offset,
+                                  mark.start ? Affinity::Before : Affinity::After};
+            }
+        std::set<std::string> names, keys;
+        bool dropped = false;
+        for (const auto &[key, name] : bookmarkNames) {
+            const auto found = ranges.find(key);
+            bool usable = keys.insert(key).second && found != ranges.end() &&
+                          found->second.first && names.insert(name).second &&
+                          document.bookmarks.size() < 100000;
+            try {
+                validateBookmarkName(name);
+            } catch (const std::exception &) {
+                usable = false;
+            }
+            if (!usable) {
+                dropped = true;
+                continue;
+            }
+            auto start = snap(*found->second.first);
+            std::optional<Anchor> end;
+            if (found->second.second)
+                end = snap(*found->second.second);
+            const auto from = document.resolve(start);
+            const auto to = end ? document.resolve(*end) : from;
+            if (!from || !to) {
+                dropped = true;
+                continue;
+            }
+            Bookmark bookmark{document.allocateId(), name, start, std::nullopt};
+            if (*from < *to)
+                bookmark.end = end; // a range; otherwise a place
+            else
+                bookmark.anchor.affinity = Affinity::After;
+            document.bookmarks.push_back(std::move(bookmark));
+        }
+        if (dropped)
+            warn(warnings, "Bookmarks without a name or a place in the text were left out.");
+    }
     for (std::size_t i = 0; i + 1 < document.paragraphs.size(); ++i) {
         const auto &p = document.paragraphs[i], &next = document.paragraphs[i + 1];
         if (p.keepWithNext && p.cell != next.cell && (p.cell || next.cell))
             warn(warnings, "Keep with next across table boundaries is preserved, but not laid out.");
     }
     document.preserved = preservePackage(parts, main, warnings);
+    // Style and default properties Wordforge does not read, kept for saving.
+    if (keepStyleProperties) {
+        pugi::xml_document kept;
+        auto keptRoot = kept.append_child("styleProperties");
+        const auto stylesRoot = styles.document_element();
+        // Sorted, so the kept bytes are the same after saving and reopening.
+        std::map<std::string, std::string> declarations;
+        for (auto attribute : stylesRoot.attributes())
+            if (std::string_view(attribute.name()).starts_with("xmlns") ||
+                local(attribute.name()) == "Ignorable")
+                declarations[attribute.name()] = attribute.value();
+        for (const auto &[name, value] : declarations)
+            keptRoot.append_attribute(name.c_str()) = value.c_str();
+        bool any = false;
+        auto copy = [&](pugi::xml_node from, pugi::xml_node owner, const char *name, bool run) {
+            pugi::xml_node into;
+            for (auto node : from.children())
+                if (node.type() == pugi::node_element && keptProperty(node, run)) {
+                    if (!into)
+                        into = owner.append_child(name);
+                    into.append_copy(node);
+                    any = true;
+                }
+        };
+        auto addOwner = [&](const char *name, pugi::xml_node pPr, pugi::xml_node rPr,
+                            const std::string &id) {
+            auto owner = keptRoot.append_child(name);
+            if (!id.empty())
+                owner.append_attribute("id") = id.c_str();
+            copy(pPr, owner, "pPr", false);
+            copy(rPr, owner, "rPr", true);
+            if (!owner.first_child())
+                keptRoot.remove_child(owner);
+        };
+        const auto defaults = child(stylesRoot, "docDefaults");
+        addOwner("docDefaults", child(child(defaults, "pPrDefault"), "pPr"),
+                 child(child(defaults, "rPrDefault"), "rPr"), {});
+        for (auto node : stylesRoot.children())
+            if (is(node, "style") &&
+                (attr(node, "type") == "paragraph" || attr(node, "type") == "character"))
+                addOwner("style", child(node, "pPr"), child(node, "rPr"), attr(node, "styleId"));
+        if (any) {
+            auto package = document.preserved
+                               ? std::make_shared<PreservedPackage>(*document.preserved)
+                               : std::make_shared<PreservedPackage>();
+            package->parts.push_back({keptStylesPath, "application/xml", saved(kept)});
+            try {
+                validatePreserved(*package);
+                document.preserved = std::move(package);
+            } catch (const std::invalid_argument &) {
+                warn(warnings, "Some style options could not be kept.");
+            }
+        }
+    }
     // Read settings that affect editing; retain the original package bytes.
     if (document.preserved)
         for (const auto &part : document.preserved->parts)
@@ -2417,17 +3099,22 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                             document.trackChanges = attr(node, "val") != "false" &&
                                                     attr(node, "val") != "0" &&
                                                     attr(node, "val") != "off";
+                        else if (is(node, "evenAndOddHeaders"))
+                            document.page.differentOddEven = enabled(node);
                         else if (is(node, "defaultTabStop") && twips(attr(node, "val")) != 720)
                             warn(warnings, "The custom default tab interval is preserved, but "
                                            "Wordforge displays automatic tabs every 36 points.");
             }
+    // Word ignores even-page headers unless the settings ask for them.
+    if (!document.page.differentOddEven)
+        document.page.evenHeader = document.page.evenFooter = {};
+    // and first-page headers unless the section has a title page.
+    if (!document.page.differentFirstPage)
+        document.page.firstHeader = document.page.firstFooter = {};
     validateDocument(document);
     return result;
 }
 std::string serializeDocx(const Document &document) {
-    if (!document.bookmarks.empty())
-        throw std::runtime_error(
-            "DOCX bookmark export is not implemented yet; save as .wfg to preserve bookmarks");
     validateDocument(document);
     pugi::xml_document content;
     auto root = content.append_child("w:document");
@@ -2446,21 +3133,48 @@ std::string serializeDocx(const Document &document) {
     pugi::xml_document numbers;
     auto numRoot = numbers.append_child("w:numbering");
     numRoot.append_attribute("xmlns:w") = wordNs;
+    // Abstract lists 0 and 1 are Wordforge's own bullets and numbers; then one per list
+    // definition, each with a single instance (numId 1, 2...) so its paragraphs are
+    // numbered together as they are here.
+    auto writeLevels = [&](pugi::xml_node abstract, auto levelAt) {
+        static const char *names[] = {"decimal",    "lowerLetter", "upperLetter", "lowerRoman",
+                                      "upperRoman", "bullet",      "none"};
+        property(abstract, "multiLevelType", std::string("hybridMultilevel"));
+        for (std::size_t n = 0; n < listLevels; ++n) {
+            const ListLevel value = levelAt(n);
+            auto level = element(abstract, "lvl");
+            set(level, "ilvl", static_cast<double>(n));
+            property(level, "start", value.start);
+            property(level, "numFmt", std::string(names[static_cast<int>(value.format)]));
+            property(level, "lvlText", utf8(value.text));
+            property(level, "lvlJc", std::string("left"));
+            auto indent = element(element(level, "pPr"), "ind");
+            set(indent, "left", 360.0 * static_cast<double>(n + 1));
+            set(indent, "hanging", 360);
+        }
+    };
     for (int kind = 0; kind < 2; ++kind) {
         auto abstract = element(numRoot, "abstractNum");
         set(abstract, "abstractNumId", kind);
-        auto level = element(abstract, "lvl");
-        set(level, "ilvl", 0);
-        property(level, "start", 1);
-        property(level, "numFmt", std::string(kind ? "decimal" : "bullet"));
-        property(level, "lvlText", std::string(kind ? "%1." : "•"));
-        property(level, "lvlJc", std::string("left"));
-        auto indent = element(element(level, "pPr"), "ind");
-        set(indent, "left", 360);
-        set(indent, "hanging", 360);
+        writeLevels(abstract, [kind](std::size_t n) {
+            return builtinListLevel(kind ? ListKind::Decimal : ListKind::Bullet, n);
+        });
     }
-    ListKind previous = ListKind::None;
-    int numId = 0;
+    std::map<std::uint64_t, int> listNums; // ListDefinition id -> numId
+    for (std::size_t k = 0; k < document.lists.size(); ++k) {
+        auto abstract = element(numRoot, "abstractNum");
+        set(abstract, "abstractNumId", static_cast<double>(k + 2));
+        const auto &definition = document.lists[k];
+        writeLevels(abstract, [&](std::size_t n) { return definition.levels[n]; });
+        listNums[definition.id] = static_cast<int>(k + 1);
+    }
+    std::vector<std::pair<int, int>> listInstances; // numId, abstractNumId (written last)
+    for (std::size_t k = 0; k < document.lists.size(); ++k)
+        listInstances.emplace_back(static_cast<int>(k + 1), static_cast<int>(k + 2));
+    int numId = static_cast<int>(document.lists.size());
+    // Wordforge's own lists restart outside a list and in each table cell; until then
+    // each kind continues its current instance.
+    std::array<int, 2> ownNum{};
     std::map<std::uint64_t, const Table *> tables;
     for (const auto &table : document.tables)
         tables.emplace(table.id, &table);
@@ -2473,6 +3187,21 @@ std::string serializeDocx(const Document &document) {
         std::size_t id; // a comment's number, or a field's index in `exportedFields`
         bool field = false;
         bool empty = false; // a field with no result: written whole at its start
+        bool bookmark = false; // id: the bookmark's index in document.bookmarks
+    };
+    const auto bookmarkNames = wordBookmarkNames(document.bookmarks);
+    // A table or cell border side: a line in its style, or nil for none.
+    auto writeBorder = [](pugi::xml_node border, const TableBorder &line) {
+        if (line.width <= 0) {
+            set(border, "val", std::string("nil"));
+            return;
+        }
+        static constexpr const char *styles[] = {"single", "dashed", "dotted", "double"};
+        set(border, "val", std::string(styles[static_cast<int>(line.style)]));
+        // Eighths of a point (each line's, for a double border); Word accepts 2 to 96.
+        const double lines = line.style == BorderStyle::Double ? 3 : 1;
+        set(border, "sz", std::clamp(std::round(line.width / lines * 8), 2.0, 96.0));
+        set(border, "color", hex(line.color));
     };
     std::vector<const Field *> exportedFields; // in nesting order: outer before inner
     std::vector<pugi::xml_node> fieldParents;  // where each field's begin was written
@@ -2520,14 +3249,28 @@ std::string serializeDocx(const Document &document) {
             if (!empty)
                 markers[end.paragraph].push_back({end.offset, true, id, true});
         }
-        // At one offset: field ends (inner first), comment starts, field starts (outer
-        // first), comment ends.
+        // Bookmarks: a place is written as a start and an end together.
+        for (std::size_t n = 0; n < document.bookmarks.size(); ++n) {
+            const auto &bookmark = document.bookmarks[n];
+            const auto start = document.resolve(bookmark.anchor);
+            const auto end = bookmark.end ? document.resolve(*bookmark.end) : start;
+            if (!start || !end || !written(start->paragraph) || !written(end->paragraph))
+                continue;
+            const bool place = *start == *end;
+            markers[start->paragraph].push_back({start->offset, false, n, false, place, true});
+            if (!place)
+                markers[end->paragraph].push_back({end->offset, true, n, false, false, true});
+        }
+        // At one offset: field ends (inner first), bookmark ends, comment starts, bookmark
+        // starts, field starts (outer first), comment ends.
         for (auto &[index, list] : markers)
             std::stable_sort(list.begin(), list.end(), [](const Marker &a, const Marker &b) {
                 if (a.offset != b.offset)
                     return a.offset < b.offset;
                 auto phase = [](const Marker &m) {
-                    return m.field ? (m.end ? 0 : 2) : (m.end ? 3 : 1);
+                    return m.field      ? (m.end ? 0 : 4)
+                           : m.bookmark ? (m.end ? 1 : 3)
+                                        : (m.end ? 5 : 2);
                 };
                 if (phase(a) != phase(b))
                     return phase(a) < phase(b);
@@ -2540,12 +3283,18 @@ std::string serializeDocx(const Document &document) {
     bool wroteSection = false;
     auto writeSection = [&](pugi::xml_node section, const PageStyle &page, bool continuous,
                             bool references) {
-        if (references && (!document.page.header.empty() || !document.page.footer.empty())) {
+        if (references && document.page.anyBand()) {
             for (const bool header : {true, false}) {
                 auto node = element(section, header ? "headerReference" : "footerReference");
                 set(node, "type", std::string("default"));
                 node.append_attribute("r:id") = header ? "header" : "footer";
             }
+            if (document.page.differentOddEven)
+                for (const bool header : {true, false}) {
+                    auto node = element(section, header ? "headerReference" : "footerReference");
+                    set(node, "type", std::string("even"));
+                    node.append_attribute("r:id") = header ? "headerEven" : "footerEven";
+                }
             if (document.page.differentFirstPage)
                 for (const bool header : {true, false}) {
                     auto node = element(section, header ? "headerReference" : "footerReference");
@@ -2561,16 +3310,19 @@ std::string serializeDocx(const Document &document) {
         if (page.width > page.height)
             set(size, "orient", std::string("landscape"));
         auto margin = element(section, "pgMar");
-        for (auto side : {"top", "bottom", "left", "right"})
-            set(margin, side, page.margin * 20);
-        for (auto side : {"header", "footer"}) // where Wordforge draws them: mid-margin
-            set(margin, side, page.margin * 10);
+        set(margin, "top", page.marginTop * 20);
+        set(margin, "bottom", page.marginBottom * 20);
+        set(margin, "left", page.marginLeft * 20);
+        set(margin, "right", page.marginRight * 20);
+        // where Wordforge draws them: halfway into the top and bottom margins
+        set(margin, "header", page.marginTop * 10);
+        set(margin, "footer", page.marginBottom * 10);
         if (page.columns > 1) {
             auto columns = element(section, "cols");
             set(columns, "num", static_cast<double>(page.columns));
             set(columns, "space", page.columnGap * 20);
         }
-        // Wordforge leaves out the header and footer on the document's first page only,
+        // Wordforge's first-page header and footer apply to the document's first page only,
         // which in Word is the first section's title page.
         if (document.page.differentFirstPage && !wroteSection)
             element(section, "titlePg");
@@ -2580,7 +3332,9 @@ std::string serializeDocx(const Document &document) {
     pugi::xml_node tableNode, rowNode, cellNode;
     std::vector<double> edges;
     std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
-    for (const auto &paragraph : document.paragraphs) {
+    for (std::size_t paragraphIndex = 0; paragraphIndex < document.paragraphs.size();
+         ++paragraphIndex) {
+        const auto &paragraph = document.paragraphs[paragraphIndex];
         auto parent = body;
         if (paragraph.cell) {
             const auto &cell = *paragraph.cell;
@@ -2588,24 +3342,15 @@ std::string serializeDocx(const Document &document) {
                 const auto &table = *tables.at(cell.tableId);
                 tableNode = element(body, "tbl");
                 auto properties = element(tableNode, "tblPr");
-                const auto width = (document.page.width - 2 * document.page.margin) * 20;
-                edges = columnEdges(table, document.page.width - 2 * document.page.margin);
+                const auto width = (document.page.contentWidth()) * 20;
+                edges = columnEdges(table, document.page.contentWidth());
                 anchors.clear();
                 auto tableWidth = element(properties, "tblW");
                 set(tableWidth, "w", width);
                 set(tableWidth, "type", std::string("dxa"));
                 auto borders = element(properties, "tblBorders");
-                for (const auto *side : {"top", "left", "bottom", "right", "insideH", "insideV"}) {
-                    auto border = element(borders, side);
-                    if (table.border.width <= 0) {
-                        set(border, "val", std::string("nil"));
-                        continue;
-                    }
-                    set(border, "val", std::string("single"));
-                    // Eighths of a point; Word accepts 2 to 96.
-                    set(border, "sz", std::clamp(std::round(table.border.width * 8), 2.0, 96.0));
-                    set(border, "color", hex(table.border.color));
-                }
+                for (const auto *side : {"top", "left", "bottom", "right", "insideH", "insideV"})
+                    writeBorder(element(borders, side), table.border);
                 set(element(properties, "tblLayout"), "type", std::string("fixed"));
                 auto margins = element(properties, "tblCellMar");
                 for (const auto *side : {"top", "left", "bottom", "right"}) {
@@ -2641,6 +3386,22 @@ std::string serializeDocx(const Document &document) {
                         if (anchor)
                             set(vertical, "val", std::string("restart"));
                     }
+                    // The cell's own sides (a merged cell's, on each of its parts).
+                    const auto ownRow = merge ? merge->row : cell.row,
+                               ownColumn = merge ? merge->column : cell.column;
+                    pugi::xml_node cellBorders;
+                    static constexpr const char *sideNames[] = {"top",    "right", "bottom",
+                                                                "left",   "tl2br", "tr2bl"};
+                    // the schema's order: top, left, bottom, right, then the diagonals
+                    for (int side : {0, 3, 2, 1, 4, 5}) {
+                        const auto *own =
+                            table.ownBorder(ownRow, ownColumn, static_cast<CellSide>(side));
+                        if (!own)
+                            continue;
+                        if (!cellBorders)
+                            cellBorders = element(properties, "tcBorders");
+                        writeBorder(element(cellBorders, sideNames[side]), *own);
+                    }
                     if (const auto fill = merge ? table.fillAt(merge->row, merge->column)
                                                 : table.fillAt(cell.row, cell.column)) {
                         auto shading = element(properties, "shd");
@@ -2653,7 +3414,7 @@ std::string serializeDocx(const Document &document) {
                     else
                         element(cellNode, "p"); // Word requires a paragraph in every cell
                 }
-                previous = ListKind::None;
+                ownNum = {};
             }
             if (!anchor) {
                 // Content typed into a covered cell is shown in, and saved to, the merged cell.
@@ -2664,7 +3425,7 @@ std::string serializeDocx(const Document &document) {
             } else
                 parent = cellNode;
         } else if (previousCell) {
-            previous = ListKind::None;
+            ownNum = {};
         }
         previousCell = paragraph.cell;
         auto p = element(parent, "p");
@@ -2681,17 +3442,22 @@ std::string serializeDocx(const Document &document) {
         if (paragraph.pageBreakBefore)
             element(ppr, "pageBreakBefore");
         if (paragraph.list != ListKind::None) {
-            if (paragraph.list != previous) {
-                ++numId;
-                auto num = element(numRoot, "num");
-                set(num, "numId", numId);
-                property(num, "abstractNumId", paragraph.list == ListKind::Bullet ? 0 : 1);
+            int instance = 0;
+            if (const auto found = listNums.find(paragraph.listId); found != listNums.end())
+                instance = found->second;
+            else {
+                auto &own = ownNum[paragraph.list == ListKind::Bullet ? 0 : 1];
+                if (!own) {
+                    own = ++numId;
+                    listInstances.emplace_back(own, paragraph.list == ListKind::Bullet ? 0 : 1);
+                }
+                instance = own;
             }
             auto num = element(ppr, "numPr");
-            property(num, "ilvl", 0);
-            property(num, "numId", numId);
-        }
-        previous = paragraph.list;
+            property(num, "ilvl", paragraph.listLevel);
+            property(num, "numId", instance);
+        } else
+            ownNum = {};
         auto spacing = element(ppr, "spacing");
         set(spacing, "before", paragraph.spaceBefore * 20);
         set(spacing, "after", paragraph.spaceAfter * 20);
@@ -2700,14 +3466,14 @@ std::string serializeDocx(const Document &document) {
         writeTabs(ppr, paragraph.tabs,
                   resolveStyle(document.styles, paragraph.style).paragraph.tabs);
         writeIndent(element(ppr, "ind"), paragraph);
+        if (paragraph.direct & ContextualSpacingField)
+            property(ppr, "contextualSpacing", paragraph.contextualSpacing ? 1.0 : 0.0);
         property(ppr, "jc", jcValue(paragraph.alignment));
         if (const auto &end = paragraph.sectionBreak) {
             writeSection(element(ppr, "sectPr"), end->page, previousContinuous, true);
             previousContinuous = end->continuous;
         }
         // Runs split where comment ranges start or end, with the markers between them.
-        const auto paragraphIndex =
-            static_cast<std::size_t>(&paragraph - document.paragraphs.data());
         const auto paragraphMarkers = markers.find(paragraphIndex);
         std::vector<std::pair<std::size_t, Run>> pieces;
         {
@@ -2763,6 +3529,17 @@ std::string serializeDocx(const Document &document) {
                         fieldChar("end");
                     continue;
                 }
+                if (marker.bookmark) {
+                    if (!marker.end) {
+                        auto start = element(p, "bookmarkStart");
+                        set(start, "id", static_cast<double>(marker.id));
+                        set(start, "name",
+                            bookmarkNames.at(document.bookmarks[marker.id].name));
+                    }
+                    if (marker.end || marker.empty)
+                        set(element(p, "bookmarkEnd"), "id", static_cast<double>(marker.id));
+                    continue;
+                }
                 set(element(p, marker.end ? "commentRangeEnd" : "commentRangeStart"), "id",
                     static_cast<double>(marker.id));
                 if (marker.end)
@@ -2781,8 +3558,11 @@ std::string serializeDocx(const Document &document) {
                 if (!hyperlink || p.last_child() != hyperlink || hyperlinkTarget != run.link) {
                     hyperlink = element(p, "hyperlink");
                     hyperlinkTarget = run.link;
-                    if (run.link[0] == '#')
-                        set(hyperlink, "anchor", run.link.substr(1));
+                    if (run.link[0] == '#') {
+                        const auto found = bookmarkNames.find(run.link.substr(1));
+                        set(hyperlink, "anchor",
+                            found == bookmarkNames.end() ? run.link.substr(1) : found->second);
+                    }
                     else {
                         auto &id = linkIds[run.link];
                         if (id.empty())
@@ -2817,6 +3597,10 @@ std::string serializeDocx(const Document &document) {
             property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
             property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
             property(rpr, "iCs", std::string(run.style.italic ? "1" : "0"));
+            if (run.style.caps || (run.direct & CapsField))
+                property(rpr, "caps", std::string(run.style.caps ? "1" : "0"));
+            if (run.style.smallCaps || (run.direct & CapsField))
+                property(rpr, "smallCaps", std::string(run.style.smallCaps ? "1" : "0"));
             property(rpr, "strike", std::string(run.style.strike ? "1" : "0"));
             if ((run.style.color >> 24) != 255 ||
                 (run.style.highlight && (run.style.highlight >> 24) != 255))
@@ -2824,13 +3608,15 @@ std::string serializeDocx(const Document &document) {
                     "DOCX export cannot preserve transparent text colors; save as .wfg");
             // Wordforge's default ink is Word's automatic text colour.
             writeColor(rpr, run.style.color, activeTheme(run.style.theme, run.style.color), true);
+            if (run.style.spacing || (run.direct & SpacingField))
+                property(rpr, "spacing", run.style.spacing * 20);
             if (!run.note() && (run.direct & BaselineField))
                 property(rpr, "vertAlign", baselineName(run.style.baseline));
             property(rpr, "sz", run.style.size * 2);
             property(rpr, "szCs", run.style.size * 2);
             if (!run.style.highlight) // override a highlight the paragraph style may set
                 property(rpr, "highlight", std::string("none"));
-            property(rpr, "u", std::string(run.style.underline ? "single" : "none"));
+            property(rpr, "u", underlineName(run.style.underline, run.style.underlineStyle));
             if (run.style.highlight) {
                 auto shading = element(rpr, "shd");
                 set(shading, "val", std::string("clear"));
@@ -2911,20 +3697,26 @@ std::string serializeDocx(const Document &document) {
     auto section = element(body, "sectPr");
     // Header and footer references come first in sectPr.
     std::vector<std::pair<std::string, std::string>> bandParts; // name, XML
-    if (!document.page.header.empty() || !document.page.footer.empty()) {
-        const double textWidth = document.page.width - 2 * document.page.margin;
-        auto reference = [&](bool header, bool first, const PageBand &band) {
-            const auto name = std::string(header ? "header" : "footer") + (first ? "First" : "");
+    if (document.page.anyBand()) {
+        const double textWidth = document.page.contentWidth();
+        auto reference = [&](bool header, const char *type, const PageBand &band) {
+            const std::string kind = type;
+            const auto name = std::string(header ? "header" : "footer") +
+                              (kind == "first" ? "First" : kind == "even" ? "Even" : "");
             auto node = element(section, header ? "headerReference" : "footerReference");
-            set(node, "type", std::string(first ? "first" : "default"));
+            set(node, "type", kind);
             node.append_attribute("r:id") = name.c_str();
             bandParts.emplace_back(name, bandPart(header, band, textWidth));
         };
-        reference(true, false, document.page.header);
-        reference(false, false, document.page.footer);
+        reference(true, "default", document.page.header);
+        reference(false, "default", document.page.footer);
+        if (document.page.differentOddEven) {
+            reference(true, "even", document.page.evenHeader);
+            reference(false, "even", document.page.evenFooter);
+        }
         if (document.page.differentFirstPage) {
-            reference(true, true, {});
-            reference(false, true, {});
+            reference(true, "first", document.page.firstHeader);
+            reference(false, "first", document.page.firstFooter);
         }
     }
     writeSection(section, document.page, previousContinuous, false);
@@ -2963,6 +3755,9 @@ std::string serializeDocx(const Document &document) {
             property(ppr, "keepLines", *definition.paragraph.keepLines ? 1.0 : 0.0);
         if (definition.paragraph.widowControl)
             property(ppr, "widowControl", *definition.paragraph.widowControl ? 1.0 : 0.0);
+        if (definition.paragraph.contextualSpacing && !child(ppr, "contextualSpacing"))
+            orderedProperty(ppr, "contextualSpacing",
+                            *definition.paragraph.contextualSpacing ? 1.0 : 0.0, false);
         auto rpr = element(style, "rPr");
         writeCharacter(rpr, self.character, &base.character);
         if (definition.character.baseline && !child(rpr, "vertAlign"))
@@ -2988,6 +3783,10 @@ std::string serializeDocx(const Document &document) {
             property(rpr, "b", std::string(*c.bold ? "1" : "0"));
         if (c.italic)
             property(rpr, "i", std::string(*c.italic ? "1" : "0"));
+        if (c.caps)
+            property(rpr, "caps", std::string(*c.caps ? "1" : "0"));
+        if (c.smallCaps)
+            property(rpr, "smallCaps", std::string(*c.smallCaps ? "1" : "0"));
         if (c.strike)
             property(rpr, "strike", std::string(*c.strike ? "1" : "0"));
         if (c.color) {
@@ -2997,6 +3796,8 @@ std::string serializeDocx(const Document &document) {
             writeColor(rpr, *c.color, c.theme ? activeTheme(*c.theme, *c.color) : std::nullopt,
                        false);
         }
+        if (c.spacing)
+            property(rpr, "spacing", *c.spacing * 20);
         if (c.baseline)
             property(rpr, "vertAlign", baselineName(*c.baseline));
         if (c.size)
@@ -3004,7 +3805,8 @@ std::string serializeDocx(const Document &document) {
         if (c.highlight && !*c.highlight)
             property(rpr, "highlight", std::string("none"));
         if (c.underline)
-            property(rpr, "u", std::string(*c.underline ? "single" : "none"));
+            property(rpr, "u", underlineName(*c.underline,
+                                             c.underlineStyle.value_or(UnderlineStyle::Single)));
         if (c.highlight && *c.highlight) {
             if ((*c.highlight >> 24) != 255)
                 throw std::runtime_error(
@@ -3014,6 +3816,52 @@ std::string serializeDocx(const Document &document) {
             set(shading, "fill", hex(*c.highlight));
         }
     }
+    // List instances follow every abstract list, as the schema requires.
+    std::sort(listInstances.begin(), listInstances.end());
+    for (const auto &[instance, abstract] : listInstances) {
+        auto num = element(numRoot, "num");
+        set(num, "numId", instance);
+        property(num, "abstractNumId", abstract);
+    }
+    // Properties kept from the imported styles go back into the styles they came from.
+    if (document.preserved)
+        for (const auto &part : document.preserved->parts) {
+            if (part.path != keptStylesPath)
+                continue;
+            pugi::xml_document kept;
+            if (!kept.load_buffer(part.data.data(), part.data.size()))
+                break;
+            const auto keptRoot = kept.document_element();
+            for (auto attribute : keptRoot.attributes())
+                if (!styleRoot.attribute(attribute.name()))
+                    styleRoot.append_attribute(attribute.name()) = attribute.value();
+            auto target = [](pugi::xml_node owner, const char *name) {
+                const auto qualified = "w:" + std::string(name);
+                auto found = owner.child(qualified.c_str());
+                return found ? found : owner.append_child(qualified.c_str());
+            };
+            auto mergeInto = [&](pugi::xml_node owner, pugi::xml_node pPr, pugi::xml_node rPr) {
+                if (pPr)
+                    mergeProperties(pPr, target(owner, "pPr"),
+                                    false);
+                if (rPr)
+                    mergeProperties(rPr, target(owner, "rPr"), true);
+            };
+            for (auto owner : keptRoot.children()) {
+                if (std::string_view(owner.name()) == "docDefaults") {
+                    auto defaults = styleRoot.child("w:docDefaults");
+                    if (auto pPr = owner.child("pPr"))
+                        mergeProperties(pPr, target(target(defaults, "pPrDefault"), "pPr"), false);
+                    if (auto rPr = owner.child("rPr"))
+                        mergeProperties(rPr, target(target(defaults, "rPrDefault"), "rPr"), true);
+                    continue;
+                }
+                const std::string id = owner.attribute("id").value();
+                for (auto style : styleRoot.children("w:style"))
+                    if (id == style.attribute("w:styleId").value())
+                        mergeInto(style, owner.child("pPr"), owner.child("rPr"));
+            }
+        }
     opc::Parts parts{
         {"[Content_Types].xml",
          "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Default "
@@ -3202,11 +4050,14 @@ std::string serializeDocx(const Document &document) {
                         return part.contentType == "application/vnd.openxmlformats-"
                                                    "officedocument.wordprocessingml.settings+xml";
                     });
-    if (document.trackChanges && !keptSettings) {
+    if ((document.trackChanges || document.page.differentOddEven) && !keptSettings) {
         pugi::xml_document settings, types, relationships;
         auto root = settings.append_child("w:settings");
         root.append_attribute("xmlns:w") = wordNs;
-        element(root, "trackRevisions");
+        if (document.trackChanges)
+            element(root, "trackRevisions");
+        if (document.page.differentOddEven)
+            element(root, "evenAndOddHeaders");
         types.load_string(parts.at("[Content_Types].xml").c_str());
         relationships.load_string(parts.at("word/_rels/document.xml.rels").c_str());
         auto entry = types.document_element().append_child("Override");
@@ -3228,12 +4079,17 @@ std::string serializeDocx(const Document &document) {
         packageRelationships.load_string(parts.at("_rels/.rels").c_str());
         relationships.load_string(parts.at("word/_rels/document.xml.rels").c_str());
         for (const auto &part : document.preserved->parts) {
+            if (part.path == keptStylesPath)
+                continue;
             const bool settings =
                 part.contentType ==
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
             if (!parts
                      .emplace(part.path, settings
-                                             ? withTrackRevisions(part.data, document.trackChanges)
+                                             ? withSetting(withSetting(part.data, "trackRevisions",
+                                                                       document.trackChanges),
+                                                           "evenAndOddHeaders",
+                                                           document.page.differentOddEven)
                                                   : part.data)
                      .second)
                 throw std::runtime_error("A kept document part collides with generated content");

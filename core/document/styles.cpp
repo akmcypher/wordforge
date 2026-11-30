@@ -20,10 +20,18 @@ void apply(CharacterStyle &target, const CharacterProperties &properties) {
         target.bold = *properties.bold;
     if (properties.italic)
         target.italic = *properties.italic;
-    if (properties.underline)
+    if (properties.underline) {
         target.underline = *properties.underline;
+        target.underlineStyle = target.underline
+                                    ? properties.underlineStyle.value_or(UnderlineStyle::Single)
+                                    : UnderlineStyle::Single;
+    }
     if (properties.strike)
         target.strike = *properties.strike;
+    if (properties.caps)
+        target.caps = *properties.caps;
+    if (properties.smallCaps)
+        target.smallCaps = *properties.smallCaps;
     if (properties.color) {
         target.color = *properties.color;
         target.theme = properties.theme.value_or(ThemeColor{});
@@ -32,6 +40,8 @@ void apply(CharacterStyle &target, const CharacterProperties &properties) {
         target.highlight = *properties.highlight;
     if (properties.baseline)
         target.baseline = *properties.baseline;
+    if (properties.spacing)
+        target.spacing = *properties.spacing;
 }
 
 void apply(ParagraphFormat &target, const ParagraphProperties &properties) {
@@ -59,6 +69,8 @@ void apply(ParagraphFormat &target, const ParagraphProperties &properties) {
         target.keepLines = *properties.keepLines;
     if (properties.widowControl)
         target.widowControl = *properties.widowControl;
+    if (properties.contextualSpacing)
+        target.contextualSpacing = *properties.contextualSpacing;
 }
 
 void checkText(const std::string &value, std::size_t limit, bool allowEmpty, const char *what) {
@@ -192,14 +204,20 @@ void fillUnset(CharacterProperties &target, const CharacterProperties &fallback)
     fill(target.size, fallback.size);
     fill(target.bold, fallback.bold);
     fill(target.italic, fallback.italic);
-    fill(target.underline, fallback.underline);
+    if (!target.underline) {
+        target.underline = fallback.underline;
+        target.underlineStyle = fallback.underlineStyle;
+    }
     fill(target.strike, fallback.strike);
+    fill(target.caps, fallback.caps);
+    fill(target.smallCaps, fallback.smallCaps);
     if (!target.color) {
         target.color = fallback.color;
         target.theme = fallback.theme;
     }
     fill(target.highlight, fallback.highlight);
     fill(target.baseline, fallback.baseline);
+    fill(target.spacing, fallback.spacing);
 }
 
 void fillUnset(ParagraphProperties &target, const ParagraphProperties &fallback) {
@@ -219,6 +237,7 @@ void fillUnset(ParagraphProperties &target, const ParagraphProperties &fallback)
     fill(target.keepWithNext, fallback.keepWithNext);
     fill(target.keepLines, fallback.keepLines);
     fill(target.widowControl, fallback.widowControl);
+    fill(target.contextualSpacing, fallback.contextualSpacing);
 }
 
 std::string uniqueStyleId(const StyleSheet &sheet, const std::string &name) {
@@ -327,16 +346,20 @@ CharacterMask differingFields(const CharacterStyle &a, const CharacterStyle &b) 
         mask |= BoldField;
     if (a.italic != b.italic)
         mask |= ItalicField;
-    if (a.underline != b.underline)
+    if (a.underline != b.underline || a.underlineStyle != b.underlineStyle)
         mask |= UnderlineField;
     if (a.strike != b.strike)
         mask |= StrikeField;
+    if (a.caps != b.caps || a.smallCaps != b.smallCaps)
+        mask |= CapsField;
     if (a.color != b.color || activeTheme(a.theme, a.color) != activeTheme(b.theme, b.color))
         mask |= ColorField;
     if (a.highlight != b.highlight)
         mask |= HighlightField;
     if (a.baseline != b.baseline)
         mask |= BaselineField;
+    if (a.spacing != b.spacing)
+        mask |= SpacingField;
     return mask;
 }
 
@@ -363,6 +386,8 @@ ParagraphMask differingFields(const ParagraphFormat &a, const ParagraphFormat &b
         mask |= KeepLinesField;
     if (a.widowControl != b.widowControl)
         mask |= WidowControlField;
+    if (a.contextualSpacing != b.contextualSpacing)
+        mask |= ContextualSpacingField;
     return mask;
 }
 
@@ -375,10 +400,16 @@ void inheritFields(CharacterStyle &target, const CharacterStyle &source, Charact
         target.bold = source.bold;
     if (!(keep & ItalicField))
         target.italic = source.italic;
-    if (!(keep & UnderlineField))
+    if (!(keep & UnderlineField)) {
         target.underline = source.underline;
+        target.underlineStyle = source.underlineStyle;
+    }
     if (!(keep & StrikeField))
         target.strike = source.strike;
+    if (!(keep & CapsField)) {
+        target.caps = source.caps;
+        target.smallCaps = source.smallCaps;
+    }
     if (!(keep & ColorField)) {
         target.color = source.color;
         target.theme = source.theme;
@@ -387,6 +418,8 @@ void inheritFields(CharacterStyle &target, const CharacterStyle &source, Charact
         target.highlight = source.highlight;
     if (!(keep & BaselineField))
         target.baseline = source.baseline;
+    if (!(keep & SpacingField))
+        target.spacing = source.spacing;
 }
 
 void inheritFields(ParagraphFormat &target, const ParagraphFormat &source, ParagraphMask keep) {
@@ -413,6 +446,8 @@ void inheritFields(ParagraphFormat &target, const ParagraphFormat &source, Parag
         target.keepLines = source.keepLines;
     if (!(keep & WidowControlField))
         target.widowControl = source.widowControl;
+    if (!(keep & ContextualSpacingField))
+        target.contextualSpacing = source.contextualSpacing;
 }
 
 CharacterProperties propertiesFor(const CharacterStyle &base, const CharacterStyle &value) {
@@ -425,10 +460,17 @@ CharacterProperties propertiesFor(const CharacterStyle &base, const CharacterSty
         result.bold = value.bold;
     if (base.italic != value.italic)
         result.italic = value.italic;
-    if (base.underline != value.underline)
+    if (base.underline != value.underline || base.underlineStyle != value.underlineStyle) {
         result.underline = value.underline;
+        if (value.underline && value.underlineStyle != UnderlineStyle::Single)
+            result.underlineStyle = value.underlineStyle;
+    }
     if (base.strike != value.strike)
         result.strike = value.strike;
+    if (base.caps != value.caps)
+        result.caps = value.caps;
+    if (base.smallCaps != value.smallCaps)
+        result.smallCaps = value.smallCaps;
     if (base.color != value.color ||
         activeTheme(base.theme, base.color) != activeTheme(value.theme, value.color)) {
         result.color = value.color;
@@ -438,6 +480,8 @@ CharacterProperties propertiesFor(const CharacterStyle &base, const CharacterSty
         result.highlight = value.highlight;
     if (base.baseline != value.baseline)
         result.baseline = value.baseline;
+    if (base.spacing != value.spacing)
+        result.spacing = value.spacing;
     return result;
 }
 
@@ -467,13 +511,15 @@ ParagraphProperties propertiesFor(const ParagraphFormat &base, const ParagraphFo
         result.keepLines = value.keepLines;
     if (base.widowControl != value.widowControl)
         result.widowControl = value.widowControl;
+    if (base.contextualSpacing != value.contextualSpacing)
+        result.contextualSpacing = value.contextualSpacing;
     return result;
 }
 
 void adoptStyles(Document &document) {
     validateStyles(document.styles);
     std::unordered_map<std::string, ResolvedStyle> resolved;
-    for (auto &paragraph : document.paragraphs) {
+    document.paragraphs.editEach([&](Paragraph &paragraph) {
         if (!document.styles.find(paragraph.style))
             paragraph.style = "Normal";
         auto found = resolved.find(paragraph.style);
@@ -490,7 +536,7 @@ void adoptStyles(Document &document) {
                 run.style,
                 inheritedCharacter(document.styles, found->second.character, run.characterStyle));
         }
-    }
+    });
 }
 
 Paragraph styledParagraph(const Document &document, std::uint64_t id, const std::string &style) {

@@ -92,6 +92,42 @@ tables/images, broader desktop testing and recovery across upgrades remain open.
 
 ## Publication record
 
+* 2026-11-29 IST: stable updated to 0.6.16-preview, amd64 revision 107 / ARM64 106,
+  source e122fba1623f8c1b31c1c682ca6d2361cf3dafcb (tag v0.6.16). Edge run 46254102088
+  passed strict-confinement checks. Promotion run 46256256751 verified both archives
+  before release and the public stable pointers afterward.
+* 2026-11-27 IST: stable updated to 0.6.15-preview, amd64 revision 99 / ARM64 98,
+  source a452901d4a400f03c96b678aeb88e82321c6b968 (tag v0.6.15). Edge run 46005561410
+  passed strict-confinement checks. Promotion run 46021933095 verified both archives
+  before release and the public stable pointers afterward.
+* 2026-11-27 IST: stable updated to 0.6.14-preview, amd64 revision 91 / ARM64 90,
+  source 38b5d00719102e93d5474cadc96ee4e3fa978cb2 (tag v0.6.14). Edge run 45880396217
+  passed strict-confinement checks. Promotion run 45882208032 verified both archives
+  before release and the public stable pointers afterward.
+* 2026-11-25 IST: stable updated to 0.6.13-preview, amd64 revision 87 / ARM64 86,
+  source 0baebd510a5501cf70ce4c937b9e46336a643280 (tag v0.6.13). Edge run 45430038003
+  passed strict-confinement checks. Promotion run 45589594999 verified both archives
+  before release and the public stable pointers afterward.
+* 2026-11-24 IST: Store listing updated through the Store API: title, summary and
+  description from `snap.yaml.in` (the live summary had still been the 2026-11-15 one, as
+  uploads don't overwrite a listing edited on the dashboard), and three current light-theme
+  screenshots (a report with a table, a letter with tracked changes and comments, the
+  multilingual sample) replacing the two from 2026-11-13. The icon is unchanged.
+* 2026-11-24 IST: stable updated to 0.6.12-preview, amd64 revision 78 / ARM64 77,
+  source a13c8d26698bdbc6891a6e62b1ebef542a3ddf32 (tag v0.6.12). Edge run 45259641652
+  passed strict-confinement checks. Promotion run 45263092624 verified both archives
+  before release and the public stable pointers afterward.
+* 2026-11-23 IST: stable updated to 0.6.11-preview, amd64 revision 76 / ARM64 75,
+  source df9bb14681e45efc04b1825efe00a494466faf68 (tag v0.6.11). Edge run 45186259390
+  passed strict-confinement checks. Promotion run 45199653472 verified both archives
+  before release and the public stable pointers afterward. Its first three attempts
+  failed downloading the Store archives (TLS EOF while the Store was throttling); the
+  fourth passed.
+* 2026-11-23 IST: stable updated to 0.6.10-preview, amd64 revision 64 / ARM64 63,
+  source 7eedc2b2e78f98beef27fa2b4e2e9ab5e22982b7 (tag v0.6.10). Edge run 45065655776
+  passed strict-confinement checks (the amd64 upload was rerun after a Store
+  "Connection aborted"). Promotion run 45070162245 verified both archives before
+  release and the public stable pointers afterward.
 * 2026-11-23 IST: stable updated to 0.6.9-preview, amd64 revision 60 / ARM64 59,
   clean source 53f8fdcefacaa8207438f97286e30ae304dd5266. Run 45058770992 passed
   both installed strict-confinement checks before edge upload. Manual promotion

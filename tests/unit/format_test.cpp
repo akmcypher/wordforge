@@ -11,11 +11,11 @@ TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {
     const auto tableId = 9007199254740993ull;
     document.tables = {{tableId, 1, 2}};
     document.paragraphs = {Paragraph{1}, Paragraph{2}, Paragraph{3}, Paragraph{4}};
-    document.paragraphs[0].cell = document.paragraphs[1].cell = TableCell{tableId, 0, 0};
-    document.paragraphs[2].cell = TableCell{tableId, 0, 1};
-    document.paragraphs[0].runs = {{u"first नमस्ते", {}}};
-    document.paragraphs[1].runs = {{u"second paragraph", {}}};
-    document.paragraphs[2].runs = {{u"right", {}}};
+    document.paragraphs.edit(0).cell = document.paragraphs.edit(1).cell = TableCell{tableId, 0, 0};
+    document.paragraphs.edit(2).cell = TableCell{tableId, 0, 1};
+    document.paragraphs.edit(0).runs = {{u"first नमस्ते", {}}};
+    document.paragraphs.edit(1).runs = {{u"second paragraph", {}}};
+    document.paragraphs.edit(2).runs = {{u"right", {}}};
     document.nextId = tableId + 1;
     auto bytes = serializeNative(document);
     ASSERT_TRUE(bytes.starts_with("PK"));
@@ -30,7 +30,7 @@ TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {
     ASSERT_TRUE(file.good());
     const std::string png((std::istreambuf_iterator<char>(file)), {});
     document.images.emplace(5, std::make_shared<const ImageResource>(ImageResource{4, 2, png}));
-    document.paragraphs[1].runs.push_back(Run::fromImage({5, 72, 36, "cell picture"}));
+    document.paragraphs.edit(1).runs.push_back(Run::fromImage({5, 72, 36, "cell picture"}));
     document.bookmarks.push_back({6, "cell", {2, 0, Affinity::After}});
     restored = parseNative(serializeNative(document));
     EXPECT_EQ(restored.paragraphs, document.paragraphs);
@@ -138,14 +138,15 @@ TEST(NativeFormat, MigratesV1AndPersistsExactSparseV2Identifiers) {
     ASSERT_TRUE(file.good());
     auto legacy = parseNative(std::string((std::istreambuf_iterator<char>(file)), {}));
     EXPECT_EQ(legacy.text(), u"old नमस्ते\ntwo");
-    EXPECT_EQ(legacy.page.margin, 36);
+    EXPECT_TRUE(legacy.page.uniformMargins());
+    EXPECT_EQ(legacy.page.marginTop, 36);
     EXPECT_EQ(legacy.paragraphs[0].alignment, Alignment::Center);
     EXPECT_TRUE(legacy.paragraphs[0].runs[0].style.bold);
     EXPECT_EQ(legacy.paragraphs[1].list, ListKind::Decimal);
     EXPECT_EQ(legacy.paragraphs[0].id, 1);
     EXPECT_EQ(legacy.paragraphs[1].id, 2);
-    legacy.paragraphs[0].id = 9007199254740993ull;
-    legacy.paragraphs[1].id = 9007199254741001ull;
+    legacy.paragraphs.edit(0).id = 9007199254740993ull;
+    legacy.paragraphs.edit(1).id = 9007199254741001ull;
     legacy.nextId = 9007199254741010ull;
     const auto bytes = serializeNative(legacy);
     EXPECT_NE(bytes.find("version=\"2\""), std::string::npos);
@@ -174,14 +175,15 @@ TEST(NativeFormat, RoundTripsUnicodeRunsAndPageGeometry) {
         s.size = 22;
     });
     e.align(Alignment::Center);
-    e.document.page = {612, 792, 36};
+    e.document.page = wf::PageStyle::uniform(612, 792, 36);
     const auto d = parseNative(serializeNative(e.document));
     EXPECT_EQ(d.text(), u"First\nनमस्ते & <text>");
     ASSERT_EQ(d.paragraphs.size(), 2u);
     EXPECT_EQ(d.paragraphs[1].alignment, Alignment::Center);
     EXPECT_TRUE(d.paragraphs[1].runs.front().style.bold);
     EXPECT_EQ(d.page.width, 612);
-    EXPECT_EQ(d.page.margin, 36);
+    EXPECT_TRUE(d.page.uniformMargins());
+    EXPECT_EQ(d.page.marginTop, 36);
 }
 TEST(NativeFormat, RejectsMalformedAndUnsafeGeometry) {
     EXPECT_THROW(parseNative("broken"), std::runtime_error);
@@ -214,7 +216,7 @@ TEST(NativeFormat, RoundTripsTypedImagesWithStylesAndBookmarks) {
     document.images.emplace(2, std::make_shared<const ImageResource>(ImageResource{4, 2, png}));
     CharacterStyle style;
     style.bold = true;
-    document.paragraphs[0].runs = {
+    document.paragraphs.edit(0).runs = {
         {u"before", {}}, Run::fromImage({2, 72, 36, "red & blue"}, style), {u"after", {}}};
     document.bookmarks.push_back({3, "picture", {1, 6, Affinity::Before}});
     document.nextId = 4;
@@ -291,12 +293,12 @@ TEST(NativeFormat, OmitsUnreferencedImageResourcesFromSavedDocuments) {
     auto resource = std::make_shared<const ImageResource>(ImageResource{4, 2, png});
     document.images = {{2, resource}, {3, resource}};
     document.nextId = 4;
-    document.paragraphs[0].runs = {Run::fromImage({2, 72, 36, "live"})};
+    document.paragraphs.edit(0).runs = {Run::fromImage({2, 72, 36, "live"})};
     const auto parts = opc::read(serializeNative(document));
     EXPECT_TRUE(parts.contains("images/2.png"));
     EXPECT_FALSE(parts.contains("images/3.png"));
     EXPECT_EQ(parseNative(opc::write(parts)).images.size(), 1);
-    document.paragraphs[0].runs = {{u"deleted picture", {}}};
+    document.paragraphs.edit(0).runs = {{u"deleted picture", {}}};
     const auto saved = serializeNative(document);
     EXPECT_FALSE(saved.starts_with("PK"));
     const auto restored = parseNative(saved);
@@ -307,6 +309,55 @@ TEST(NativeFormat, OmitsUnreferencedImageResourcesFromSavedDocuments) {
     const auto bookmarked = serializeNative(document);
     EXPECT_FALSE(bookmarked.starts_with("PK"));
     EXPECT_EQ(parseNative(bookmarked).bookmarks, document.bookmarks);
+}
+
+TEST(NativeFormat, FirstPageHeadersNeedWfg20Only) {
+    Document document;
+    document.page.header = {u"Running", u"", u""};
+    document.page.differentFirstPage = true;
+    EXPECT_EQ(serializeNative(document).find("version=\"20\""), std::string::npos);
+    document.page.firstHeader = {u"", u"Title", u""};
+    document.page.firstFooter = {u"", u"", u"{PAGE}"};
+    const auto bytes = serializeNative(document);
+    EXPECT_NE(bytes.find("version=\"20\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).page, document.page);
+    // WFG19 doesn't know first-page bands.
+    auto older = bytes;
+    older.replace(older.find("version=\"20\""), 12, "version=\"19\"");
+    EXPECT_THROW(parseNative(older), std::runtime_error);
+    auto twice = bytes;
+    const auto at = twice.find("<firstHeader");
+    twice.insert(at, twice.substr(at, twice.find("/>", at) + 2 - at));
+    EXPECT_THROW(parseNative(twice), std::runtime_error);
+}
+
+TEST(NativeFormat, BorderStylesNeedWfg20Only) {
+    Editor e;
+    e.insertTable(1, 2);
+    auto document = e.document;
+    validateDocument(document);
+    EXPECT_EQ(serializeNative(document).find("version=\"20\""), std::string::npos);
+    document.tables[0].border = {1, 0xff000000, BorderStyle::Dotted};
+    document.tables[0].cellBorders = {{0, 1, CellSide::Top, {3, 0xff112233, BorderStyle::Double}}};
+    const auto bytes = serializeNative(document);
+    const auto xml = opc::read(bytes).at("document.xml");
+    EXPECT_NE(xml.find("version=\"20\""), std::string::npos);
+    EXPECT_NE(xml.find("borderStyle=\"dotted\""), std::string::npos);
+    EXPECT_NE(xml.find("style=\"double\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).tables, document.tables);
+}
+
+TEST(NativeFormat, DiagonalCellBordersNeedWfg20Only) {
+    Editor e;
+    e.insertTable(1, 2);
+    auto document = e.document;
+    document.tables[0].cellBorders = {{0, 1, CellSide::DiagonalUp, {1, 0xff000000}}};
+    validateDocument(document);
+    const auto bytes = serializeNative(document);
+    const auto xml = opc::read(bytes).at("document.xml");
+    EXPECT_NE(xml.find("version=\"20\""), std::string::npos);
+    EXPECT_NE(xml.find("side=\"diagonalUp\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).tables, document.tables);
 }
 
 TEST(NativeFormat, HeadersAndFootersRoundTripInV8Only) {
@@ -566,7 +617,7 @@ TEST(NativeFormat, ThemeColoursRoundTripInV12) {
         return bytes.starts_with("PK") ? opc::read(bytes).at("document.xml") : bytes;
     };
     EXPECT_EQ(xml(serializeNative(e.document)).find("version=\"12\""), std::string::npos);
-    auto &run = e.document.paragraphs[0].runs.front();
+    auto &run = e.document.paragraphs.edit(0).runs.front();
     run.style.color = 0xff0f4761;
     run.style.theme = {themeColorIndex("accent1"), 0xbf, -1, 0xff0f4761};
     run.direct |= ColorField;
@@ -713,4 +764,99 @@ TEST(PlainText, DecodesTheWorldsCommonEncodings) {
     }
     // Control characters other than tabs and line breaks are dropped.
     EXPECT_EQ(decodePlainText(std::string("a\0b\tc\fd", 7)).text, u"ab\tc\nd");
+}
+
+TEST(NativeFormat, UnequalMarginsNeedWfg21Only) {
+    Document document;
+    document.page.setMargins(72);
+    EXPECT_EQ(serializeNative(document).find("version=\"21\""), std::string::npos);
+    document.page.marginLeft = 90;
+    document.page.marginRight = 90;
+    const auto bytes = serializeNative(document);
+    EXPECT_NE(bytes.find("version=\"21\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).page, document.page);
+    // WFG20 doesn't know separate margins.
+    auto older = bytes;
+    older.replace(older.find("version=\"21\""), 12, "version=\"20\"");
+    EXPECT_THROW(parseNative(older), std::runtime_error);
+
+    // A section with its own unequal margins also needs WFG21.
+    Editor e;
+    e.replace(u"one");
+    e.insertSectionBreak(false);
+    auto page = e.document.page;
+    page.marginBottom = 30;
+    e.setPage(page);
+    const auto sectioned = serializeNative(e.document);
+    EXPECT_NE(sectioned.find("version=\"21\""), std::string::npos);
+    const auto read = parseNative(sectioned);
+    ASSERT_EQ(read.paragraphs.size(), e.document.paragraphs.size());
+    for (std::size_t i = 0; i < read.paragraphs.size(); ++i)
+        EXPECT_EQ(read.paragraphs[i].sectionBreak.has_value(),
+                  e.document.paragraphs[i].sectionBreak.has_value());
+    EXPECT_EQ(read.page, e.document.page);
+}
+
+TEST(NativeFormat, UnderlineStylesNeedWfg21Only) {
+    Editor e;
+    e.replace(u"plain");
+    e.selection = {{0, 0}, {0, 5}};
+    e.format([](CharacterStyle &s) { s.underline = true; });
+    EXPECT_EQ(serializeNative(e.document).find("version=\"21\""), std::string::npos);
+    e.format([](CharacterStyle &s) { s.underlineStyle = UnderlineStyle::Wavy; });
+    const auto bytes = serializeNative(e.document);
+    EXPECT_NE(bytes.find("version=\"21\""), std::string::npos);
+    EXPECT_NE(bytes.find("underlineStyle=\"wavy\""), std::string::npos);
+    const auto read = parseNative(bytes);
+    EXPECT_EQ(read.paragraphs[0].runs[0].style, e.document.paragraphs[0].runs[0].style);
+    // WFG20 doesn't know underline styles, and a style needs the underline on.
+    auto older = bytes;
+    older.replace(older.find("version=\"21\""), 12, "version=\"20\"");
+    EXPECT_THROW(parseNative(older), std::runtime_error);
+    auto off = bytes;
+    off.replace(off.find("underline=\"true\""), 16, "underline=\"false\"");
+    EXPECT_THROW(parseNative(off), std::runtime_error);
+}
+
+TEST(NativeFormat, CapitalsNeedWfg21Only) {
+    Editor e;
+    e.replace(u"plain");
+    EXPECT_EQ(serializeNative(e.document).find("version=\"21\""), std::string::npos);
+    e.selection = {{0, 0}, {0, 5}};
+    e.format([](CharacterStyle &s) { s.smallCaps = true; });
+    const auto bytes = serializeNative(e.document);
+    EXPECT_NE(bytes.find("version=\"21\""), std::string::npos);
+    EXPECT_NE(bytes.find("smallCaps=\"true\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).paragraphs[0].runs[0].style, e.document.paragraphs[0].runs[0].style);
+    auto older = bytes;
+    older.replace(older.find("version=\"21\""), 12, "version=\"20\"");
+    EXPECT_THROW(parseNative(older), std::runtime_error);
+
+    Document document;
+    NamedCharacterStyle shout;
+    shout.id = shout.name = "Shout";
+    shout.character.caps = true;
+    document.styles.characterStyles.push_back(shout);
+    const auto read = parseNative(serializeNative(document));
+    ASSERT_EQ(read.styles.characterStyles.size(), 1u);
+    EXPECT_EQ(read.styles.characterStyles[0].character, shout.character);
+    EXPECT_TRUE(inheritedCharacter(read.styles, CharacterStyle{}, "Shout").caps);
+}
+
+TEST(NativeFormat, CharacterStylesKeepTheirUnderlineStyle) {
+    Document document;
+    NamedCharacterStyle emphasis;
+    emphasis.id = emphasis.name = "Emphasis";
+    emphasis.character.underline = true;
+    emphasis.character.underlineStyle = UnderlineStyle::Double;
+    document.styles.characterStyles.push_back(emphasis);
+    const auto bytes = serializeNative(document);
+    EXPECT_NE(bytes.find("version=\"21\""), std::string::npos);
+    const auto read = parseNative(bytes);
+    ASSERT_EQ(read.styles.characterStyles.size(), 1u);
+    EXPECT_EQ(read.styles.characterStyles[0].character, emphasis.character);
+    // A run in that style is drawn with a double underline.
+    const auto shown = inheritedCharacter(read.styles, CharacterStyle{}, "Emphasis");
+    EXPECT_TRUE(shown.underline);
+    EXPECT_EQ(shown.underlineStyle, UnderlineStyle::Double);
 }

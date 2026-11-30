@@ -1,4 +1,9 @@
-# Wordforge final integration handoff
+# Wordforge final integration handoff (historical)
+
+Archived on 2026-11-30 during worktree reconciliation. This is the state recorded
+on 2026-11-23, including its then-current channels and next steps. Current
+`AGENT_HANDOFF.md` and `CURRENT_STATUS.md` take precedence; the merge authorization
+and release instructions below are historical, not fresh authorization.
 
 Updated 2026-11-23 IST. Read AGENTS.md and its ordered entry documents first.
 This checkpoint supersedes older open/pending/old-channel snapshots. The owner

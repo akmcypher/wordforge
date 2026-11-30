@@ -23,13 +23,13 @@ TEST(BaselineText, NativeAndStyleOverridePreserveNormalAndNominalSize) {
 }
 TEST(BaselineText, OldNativeMaskAndInvalidModesAreRejected) {
     Editor e;
-    e.document.paragraphs[0].runs[0].direct = BaselineField;
+    e.document.paragraphs.edit(0).runs[0].direct = BaselineField;
     auto bytes = serializeNative(e.document);
     ASSERT_NE(bytes.find("version=\"17\""), std::string::npos);
     auto old = bytes;
     old.replace(old.find("version=\"17\""), 12, "version=\"16\"");
     EXPECT_THROW(parseNative(old), std::runtime_error);
-    e.document.paragraphs[0].runs[0].style.baseline = static_cast<TextBaseline>(3);
+    e.document.paragraphs.edit(0).runs[0].style.baseline = static_cast<TextBaseline>(3);
     EXPECT_THROW(validateDocument(e.document), std::invalid_argument);
 }
 TEST(Widows, NativeAndStyleInheritanceRetainExplicitFalse) {
@@ -53,7 +53,7 @@ TEST(Widows, NativeAndStyleInheritanceRetainExplicitFalse) {
 }
 TEST(Widows, NativeOldVersionRejectsNewMaskEvenWithoutNewAttributes) {
     Editor e;
-    e.document.paragraphs[0].direct = WidowControlField;
+    e.document.paragraphs.edit(0).direct = WidowControlField;
     auto bytes = serializeNative(e.document);
     ASSERT_NE(bytes.find("version=\"16\""), std::string::npos);
     EXPECT_EQ(parseNative(bytes).paragraphs[0].direct, WidowControlField);
@@ -565,4 +565,63 @@ TEST(CharacterStyles, WfgSevenPersistsAndOlderVersionsAreKept) {
     // Without character styles the file version does not change.
     e.deleteStyle("Label");
     EXPECT_EQ(serializeNative(e.document).find("version=\"7\""), std::string::npos);
+}
+TEST(Spacing, NativeKeepsContextualAndCharacterSpacingInWfg18) {
+    EXPECT_EQ(serializeNative(Document{}).find("version=\"18\""), std::string::npos);
+    Editor e;
+    e.replace(u"ab");
+    e.selection = {{0, 0}, {0, 2}};
+    e.format([](auto &s) { s.spacing = 1.5; });
+    e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
+    const auto bytes = serializeNative(e.document);
+    ASSERT_NE(bytes.find("version=\"18\""), std::string::npos);
+    const auto restored = parseNative(bytes);
+    EXPECT_TRUE(restored.paragraphs[0].contextualSpacing);
+    EXPECT_NE(restored.paragraphs[0].direct & ContextualSpacingField, 0);
+    EXPECT_DOUBLE_EQ(restored.paragraphs[0].runs[0].style.spacing, 1.5);
+    EXPECT_NE(restored.paragraphs[0].runs[0].direct & SpacingField, 0);
+    auto old = bytes;
+    old.replace(old.find("version=\"18\""), 12, "version=\"17\"");
+    EXPECT_THROW(parseNative(old), std::runtime_error);
+    // Through styles.
+    Editor styled;
+    styled.document.styles.find("Normal")->paragraph.contextualSpacing = true;
+    styled.document.styles.find("Normal")->character.spacing = -0.5;
+    styled.applyStyle("Normal");
+    const auto again = parseNative(serializeNative(styled.document));
+    EXPECT_TRUE(resolveStyle(again.styles, "Normal").paragraph.contextualSpacing);
+    EXPECT_DOUBLE_EQ(resolveStyle(again.styles, "Normal").character.spacing, -0.5);
+    EXPECT_TRUE(again.paragraphs[0].contextualSpacing);
+    EXPECT_EQ(again.paragraphs[0].direct, 0);
+    // Out of range.
+    e.document.paragraphs.edit(0).runs[0].style.spacing = 2000;
+    EXPECT_THROW(validateDocument(e.document), std::invalid_argument);
+}
+TEST(Lists, NativeKeepsDefinitionsAndLevelsInWfg18) {
+    Editor e;
+    e.replace(u"one\ntwo");
+    ListDefinition list{e.document.allocateId(), {}};
+    list.levels[0] = {NumberFormat::LowerRoman, u"%1)", 4};
+    list.levels[1] = {NumberFormat::Bullet, u"–", 1};
+    e.document.lists.push_back(list);
+    e.selection = {{0, 0}, {1, 1}};
+    e.formatParagraph([&](auto &p) {
+        p.list = ListKind::Decimal;
+        p.listId = list.id;
+    });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.listLevel = 1; });
+    const auto bytes = serializeNative(e.document);
+    ASSERT_NE(bytes.find("version=\"18\""), std::string::npos);
+    const auto restored = parseNative(bytes);
+    ASSERT_EQ(restored.lists.size(), 1u);
+    EXPECT_EQ(restored.lists[0], list);
+    EXPECT_EQ(restored.paragraphs[0].listId, list.id);
+    EXPECT_EQ(restored.paragraphs[1].listLevel, 1);
+    auto old = bytes;
+    old.replace(old.find("version=\"18\""), 12, "version=\"17\"");
+    EXPECT_THROW(parseNative(old), std::runtime_error);
+    auto missing = bytes;
+    missing.replace(missing.find("<list "), 5, "<lost");
+    EXPECT_THROW(parseNative(missing), std::runtime_error);
 }

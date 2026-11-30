@@ -39,14 +39,15 @@ int main(int argc, char **argv) {
         example.runs = {{u"An independent document engine measures this line.", {}}};
         example.spaceAfter = 2;
         auto line = shaper.shape(example, 0, example.text().size());
-        wf::PageStyle page{612, 792, 72};
+        wf::PageStyle page = wf::PageStyle::uniform(612, 792, 72);
         const auto perPage = static_cast<std::size_t>(
-            std::floor((page.height - 2 * page.margin + example.spaceAfter) /
+            std::floor((page.contentHeight() + example.spaceAfter) /
                        ((line.ascent + line.descent) * 1.15 + example.spaceAfter)));
         std::vector<int> sizes = {1, 100, 500, 1000};
         if (argc > 1)
             sizes = {std::stoi(argv[1])};
-        std::cout << "requested_pages,actual_pages,paragraphs,layout_ms,edit_layout_ms,remeasured,"
+        std::cout << "requested_pages,actual_pages,paragraphs,layout_ms,edit_layout_ms,incremental_edit_ms,"
+                     "recomposed,keyed_sync_ms,sync_edit_ms,rerecorded,remeasured,"
                      "record_ms,repaint_ms,save_ms,peak_process_mib\n"
                   << std::fixed << std::setprecision(2) << std::flush;
         for (auto size : sizes) {
@@ -78,6 +79,19 @@ int main(int argc, char **argv) {
             begin = Clock::now();
             layout = engine.compose(editor.document);
             auto edit = milliseconds(begin);
+            // Content keys compared on every page (no stamps in common with the last sync).
+            begin = Clock::now();
+            renderer.synchronize(layout);
+            auto keyedSync = milliseconds(begin);
+            // The same kind of edit again, recomposed incrementally as the editor does.
+            editor.replace(u"again ");
+            begin = Clock::now();
+            layout = engine.compose(editor.document, std::move(layout));
+            auto incremental = milliseconds(begin);
+            const auto composed = layout.composedParagraphs;
+            begin = Clock::now();
+            const auto rerecorded = renderer.synchronize(layout);
+            auto sync = milliseconds(begin);
             auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(900, 1200));
             if (!surface)
                 throw std::runtime_error("Cannot allocate benchmark surface");
@@ -90,7 +104,9 @@ int main(int argc, char **argv) {
             if (bytes.empty())
                 throw std::runtime_error("Empty persistence result");
             std::cout << size << ',' << layout.pageCount << ',' << editor.document.paragraphs.size()
-                      << ',' << initial << ',' << edit << ',' << layout.measuredParagraphs << ','
+                      << ',' << initial << ',' << edit << ',' << incremental << ',' << composed << ',' << keyedSync << ',' << sync << ','
+                      << rerecorded << ','
+                      << layout.measuredParagraphs << ','
                       << record << ',' << repaint << ',' << save << ',' << peakMemoryMiB() << '\n'
                       << std::flush;
         }

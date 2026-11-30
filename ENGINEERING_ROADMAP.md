@@ -187,7 +187,20 @@ with documented policies. Mixed edits, undo branches and migration have regressi
 
 ## Phase 2 — Incremental layout and caret correctness
 
-**Status: existing paragraph measurements and basic pages; v2 planned.**
+**Status: paragraph measurement cache; 2A incremental pagination first slice implemented.**
+
+2026-11-23: `LayoutEngine::compose(document, previous)` resumes at the checkpoint before
+the first changed paragraph and stops at convergence, splicing the reused tail. It matches
+a full-layout oracle across edits, keeps, widow/orphan control, notes, tables, sections
+and 150 random edits. `PageView::change` uses it. At 1000 pages, layout after a
+middle edit drops from 75 ms to 3.4 ms. Page stamps then let the renderer re-record
+only changed pages: sync after that edit drops from about 58 ms to 0.27 ms. Copy-on-write
+paragraphs then removed the model copy: a 34,000-paragraph model edit takes about 1 ms
+instead of 9–13 ms, and undo is O(change). The status bar's word count is now incremental
+too, and page positions are prefix sums: a 1000-page keystroke with its paint takes
+about 5.6 ms, against a median of 181–185 ms in 0.6.10. Still open:
+O(paragraphs) key/move work and 2C background layout. Evidence:
+`docs/evidence/2026-11-23-incremental-pagination.md`.
 
 2026-11-20 branch slice of 2B: keep-with-next and keep-lines now participate in text
 group placement, including columns, continuous sections and footnote reservations,

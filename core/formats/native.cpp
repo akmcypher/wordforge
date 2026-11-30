@@ -56,6 +56,29 @@ void pageGeometry(const PageStyle &page) {
         throw std::runtime_error(error.what());
     }
 }
+constexpr const char *borderStyleNames[] = {"single", "dashed", "dotted", "double"};
+// A border style attribute; single when absent.
+BorderStyle borderStyle(pugi::xml_node node, const char *key) {
+    const auto attribute = node.attribute(key);
+    if (!attribute)
+        return BorderStyle::Single;
+    for (int i = 1; i < 4; ++i)
+        if (std::string_view(attribute.value()) == borderStyleNames[i])
+            return static_cast<BorderStyle>(i);
+    throw std::runtime_error("Invalid native border style");
+}
+constexpr const char *underlineStyleNames[] = {"single", "double", "thick",
+                                               "dotted", "dashed", "wavy"};
+// An underline style attribute (WFG21); single when absent, which is never written.
+std::optional<UnderlineStyle> underlineStyleAttribute(pugi::xml_node node) {
+    const auto attribute = node.attribute("underlineStyle");
+    if (!attribute)
+        return std::nullopt;
+    for (int i = 1; i < 6; ++i)
+        if (std::string_view(attribute.value()) == underlineStyleNames[i])
+            return static_cast<UnderlineStyle>(i);
+    throw std::runtime_error("Invalid native underline style");
+}
 bool boolean(pugi::xml_node node, const char *key) {
     auto attr = node.attribute(key);
     if (!attr)
@@ -130,6 +153,8 @@ void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
         node.append_attribute("keepLines") = *p.keepLines;
     if (p.widowControl)
         node.append_attribute("widow") = *p.widowControl;
+    if (p.contextualSpacing)
+        node.append_attribute("contextual") = *p.contextualSpacing;
     writeCharacterProperties(node, style.character);
 }
 void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c) {
@@ -143,8 +168,16 @@ void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c)
         node.append_attribute("italic") = *c.italic;
     if (c.underline)
         node.append_attribute("underline") = *c.underline;
+    if (c.underline && *c.underline && c.underlineStyle &&
+        *c.underlineStyle != UnderlineStyle::Single)
+        node.append_attribute("underlineStyle") =
+            underlineStyleNames[static_cast<int>(*c.underlineStyle)];
     if (c.strike)
         node.append_attribute("strike") = *c.strike;
+    if (c.caps)
+        node.append_attribute("caps") = *c.caps;
+    if (c.smallCaps)
+        node.append_attribute("smallCaps") = *c.smallCaps;
     if (c.color)
         node.append_attribute("color") = static_cast<unsigned long long>(*c.color);
     if (c.color && c.theme && activeTheme(*c.theme, *c.color))
@@ -153,6 +186,8 @@ void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c)
         node.append_attribute("highlight") = static_cast<unsigned long long>(*c.highlight);
     if (c.baseline)
         node.append_attribute("baseline") = static_cast<unsigned>(*c.baseline);
+    if (c.spacing)
+        node.append_attribute("spacing") = *c.spacing;
 }
 template <typename T> std::optional<T> whole(pugi::xml_node node, const char *key, double high) {
     if (!node.attribute(key))
@@ -180,11 +215,17 @@ CharacterProperties readCharacterProperties(pugi::xml_node node) {
     character.bold = flag(node, "bold");
     character.italic = flag(node, "italic");
     character.underline = flag(node, "underline");
+    character.underlineStyle = underlineStyleAttribute(node);
+    if (character.underlineStyle && !character.underline.value_or(false))
+        throw std::runtime_error("An underline style needs an underline");
     character.strike = flag(node, "strike");
+    character.caps = flag(node, "caps");
+    character.smallCaps = flag(node, "smallCaps");
     character.color = whole<std::uint32_t>(node, "color", 4294967295.0);
     character.highlight = whole<std::uint32_t>(node, "highlight", 4294967295.0);
     if (auto baseline = whole<unsigned>(node, "baseline", 2))
         character.baseline = static_cast<TextBaseline>(*baseline);
+    character.spacing = real(node, "spacing", -1584, 1584);
     if (node.attribute("theme")) {
         if (!character.color)
             throw std::runtime_error("A style theme colour needs a colour");
@@ -194,7 +235,10 @@ CharacterProperties readCharacterProperties(pugi::xml_node node) {
 }
 // `indented`: WFG11, which adds first-line and right indents and justified alignment.
 // `themed`: WFG12, which adds Word theme colours.
-ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool tabbed, bool kept, bool widowed, bool baseline) {
+// `spaced`: WFG18, which adds contextual spacing, character spacing and list levels.
+// `styledLines`: WFG21, which adds underline styles, all caps and small caps.
+ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool tabbed, bool kept,
+                         bool widowed, bool baseline, bool spaced, bool styledLines) {
     if (indented)
         attributes(node, {"id",
                           "name",
@@ -218,7 +262,10 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
                           "highlight",
                           themed ? "theme" : "id",
                           tabbed ? "tabs" : "id", kept ? "keepNext" : "id",
-                          kept ? "keepLines" : "id", widowed ? "widow" : "id", baseline ? "baseline" : "id"});
+                          kept ? "keepLines" : "id", widowed ? "widow" : "id", baseline ? "baseline" : "id",
+                          spaced ? "contextual" : "id", spaced ? "spacing" : "id",
+                          styledLines ? "underlineStyle" : "id",
+                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id"});
     else
         attributes(node, {"id", "name", "basedOn", "next", "align", "list", "indent", "before",
                           "after", "line", "family", "size", "bold", "italic", "underline",
@@ -242,14 +289,18 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
     style.paragraph.keepWithNext = flag(node, "keepNext");
     style.paragraph.keepLines = flag(node, "keepLines");
     style.paragraph.widowControl = flag(node, "widow");
+    style.paragraph.contextualSpacing = flag(node, "contextual");
     if (node.attribute("tabs"))
         style.paragraph.tabs = readTabs(node);
     style.character = readCharacterProperties(node);
     return style;
 }
-NamedCharacterStyle readCharacterStyle(pugi::xml_node node, bool themed, bool baseline) {
+NamedCharacterStyle readCharacterStyle(pugi::xml_node node, bool themed, bool baseline, bool spaced,
+                                       bool styledLines) {
     attributes(node, {"id", "name", "basedOn", "family", "size", "bold", "italic", "underline",
-                      "strike", "color", "highlight", themed ? "theme" : "id", baseline ? "baseline" : "id"});
+                      "strike", "color", "highlight", themed ? "theme" : "id", baseline ? "baseline" : "id",
+                      spaced ? "spacing" : "id", styledLines ? "underlineStyle" : "id",
+                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id"});
     for (auto child : node.children())
         if (!indentation(child))
             throw std::runtime_error("Unexpected style content");
@@ -360,9 +411,72 @@ std::string serializeNative(const Document &document) {
         [](const ParagraphStyle &s) { return s.character.baseline.has_value(); }) ||
         std::any_of(document.styles.characterStyles.begin(), document.styles.characterStyles.end(),
         [](const NamedCharacterStyle &s) { return s.character.baseline.has_value(); });
+    // WFG18 only for contextual or character spacing or list levels and definitions, so
+    // other files stay readable by 0.6.12.
+    const bool spaced =
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+                    [](const Paragraph &p) {
+                        return p.contextualSpacing || (p.direct & ContextualSpacingField) ||
+                               std::any_of(p.runs.begin(), p.runs.end(), [](const Run &r) {
+                                   return r.style.spacing != 0 || (r.direct & SpacingField);
+                               });
+                    }) ||
+        std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
+                    [](const ParagraphStyle &s) {
+                        return s.paragraph.contextualSpacing.has_value() ||
+                               s.character.spacing.has_value();
+                    }) ||
+        std::any_of(document.styles.characterStyles.begin(), document.styles.characterStyles.end(),
+                    [](const NamedCharacterStyle &s) { return s.character.spacing.has_value(); }) ||
+        // and for list levels and numbering definitions
+        !document.lists.empty() ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+                    [](const Paragraph &p) { return p.listId || p.listLevel; });
+    // WFG19 only for even-page headers and footers, bookmark ranges or cell borders, so
+    // other files stay readable by 0.6.13.
+    const bool paired =
+        document.page.differentOddEven || !document.page.evenHeader.empty() ||
+        !document.page.evenFooter.empty() ||
+        std::any_of(document.bookmarks.begin(), document.bookmarks.end(),
+                    [](const Bookmark &b) { return b.end.has_value(); }) ||
+        std::any_of(document.tables.begin(), document.tables.end(),
+                    [](const Table &t) { return !t.cellBorders.empty(); });
+    // WFG20 only for first-page headers and footers, dashed, dotted and double borders or
+    // diagonal cell borders,
+    // so other files stay readable by 0.6.14.
+    auto styledBorder = [](const TableBorder &b) { return b.style != BorderStyle::Single; };
+    const bool titled =
+        !document.page.firstHeader.empty() || !document.page.firstFooter.empty() ||
+        std::any_of(document.tables.begin(), document.tables.end(), [&](const Table &t) {
+            return styledBorder(t.border) ||
+                   std::any_of(t.cellBorders.begin(), t.cellBorders.end(), [&](const CellBorder &c) {
+                       return styledBorder(c.border) ||
+                              static_cast<int>(c.side) > static_cast<int>(CellSide::Left);
+                   });
+        });
+    // WFG21 only for unequal page margins, underline styles or capitals, so other files stay
+    // readable by 0.6.15.
+    auto styledLine = [](const CharacterProperties &c) {
+        return c.underlineStyle.has_value() || c.caps.has_value() || c.smallCaps.has_value();
+    };
+    const bool margined =
+        !document.page.uniformMargins() ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+            return (p.sectionBreak && !p.sectionBreak->page.uniformMargins()) ||
+                   std::any_of(p.runs.begin(), p.runs.end(), [](const Run &r) {
+                       return (r.style.underline &&
+                               r.style.underlineStyle != UnderlineStyle::Single) ||
+                              r.style.caps || r.style.smallCaps || (r.direct & CapsField);
+                   });
+        }) ||
+        std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
+                    [&](const ParagraphStyle &s) { return styledLine(s.character); }) ||
+        std::any_of(document.styles.characterStyles.begin(), document.styles.characterStyles.end(),
+                    [&](const NamedCharacterStyle &s) { return styledLine(s.character); });
     const bool semantic = styled || banded || preserving || noted || reviewed || decorated ||
-                          themed || sectioned || tabbed || kept || widowed || baseline;
-    root.append_attribute("version") = baseline ? "17" : widowed ? "16" : kept                         ? "15"
+                          themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
+                          paired || titled || margined;
+    root.append_attribute("version") = margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -390,13 +504,21 @@ std::string serializeNative(const Document &document) {
     root.append_attribute("nextId") = static_cast<unsigned long long>(document.nextId);
     root.append_attribute("width") = document.page.width;
     root.append_attribute("height") = document.page.height;
-    root.append_attribute("margin") = document.page.margin;
+    // `margin` is the top margin and, when all four are equal, every margin.
+    root.append_attribute("margin") = document.page.marginTop;
+    if (!document.page.uniformMargins()) {
+        root.append_attribute("marginBottom") = document.page.marginBottom;
+        root.append_attribute("marginLeft") = document.page.marginLeft;
+        root.append_attribute("marginRight") = document.page.marginRight;
+    }
     if (document.page.columns != 1 || document.page.columnGap != 36) {
         root.append_attribute("columns") = static_cast<unsigned long long>(document.page.columns);
         root.append_attribute("columnGap") = document.page.columnGap;
     }
     if (document.page.differentFirstPage)
         root.append_attribute("differentFirstPage") = "true";
+    if (document.page.differentOddEven)
+        root.append_attribute("differentOddEven") = "true";
     if (document.trackChanges)
         root.append_attribute("trackChanges") = "true";
     for (const auto &revision : document.revisions) {
@@ -407,7 +529,11 @@ std::string serializeNative(const Document &document) {
             node.append_attribute("date") = revision.date.c_str();
     }
     for (auto [name, band] :
-         {std::pair{"header", &document.page.header}, std::pair{"footer", &document.page.footer}}) {
+         {std::pair{"header", &document.page.header}, std::pair{"footer", &document.page.footer},
+          std::pair{"evenHeader", &document.page.evenHeader},
+          std::pair{"evenFooter", &document.page.evenFooter},
+          std::pair{"firstHeader", &document.page.firstHeader},
+          std::pair{"firstFooter", &document.page.firstFooter}}) {
         if (band->empty())
             continue;
         auto node = root.append_child(name);
@@ -477,6 +603,16 @@ std::string serializeNative(const Document &document) {
             node.append_attribute("target") = relationship.target.c_str();
         }
     }
+    for (const auto &definition : document.lists) {
+        auto node = root.append_child("list");
+        node.append_attribute("id") = static_cast<unsigned long long>(definition.id);
+        for (const auto &level : definition.levels) {
+            auto item = node.append_child("level");
+            item.append_attribute("format") = static_cast<unsigned>(level.format);
+            item.append_attribute("text") = utf8(level.text).c_str();
+            item.append_attribute("start") = static_cast<unsigned long long>(level.start);
+        }
+    }
     for (const auto &table : document.tables) {
         auto node = root.append_child("table");
         node.append_attribute("id") = static_cast<unsigned long long>(table.id);
@@ -486,6 +622,9 @@ std::string serializeNative(const Document &document) {
             node.append_attribute("borderWidth") = table.border.width;
             node.append_attribute("borderColor") =
                 static_cast<unsigned long long>(table.border.color);
+            if (table.border.style != BorderStyle::Single)
+                node.append_attribute("borderStyle") =
+                    borderStyleNames[static_cast<int>(table.border.style)];
         }
         for (const auto width : table.widths)
             node.append_child("column").append_attribute("width") = width;
@@ -501,6 +640,19 @@ std::string serializeNative(const Document &document) {
             item.append_attribute("column") = static_cast<unsigned long long>(merge.column);
             item.append_attribute("rows") = static_cast<unsigned long long>(merge.rows);
             item.append_attribute("columns") = static_cast<unsigned long long>(merge.columns);
+        }
+        static constexpr const char *sides[] = {"top",  "right",        "bottom",
+                                                "left", "diagonalDown", "diagonalUp"};
+        for (const auto &border : table.cellBorders) {
+            auto item = node.append_child("cellBorder");
+            item.append_attribute("row") = static_cast<unsigned long long>(border.row);
+            item.append_attribute("column") = static_cast<unsigned long long>(border.column);
+            item.append_attribute("side") = sides[static_cast<int>(border.side)];
+            item.append_attribute("width") = border.border.width;
+            item.append_attribute("color") = static_cast<unsigned long long>(border.border.color);
+            if (border.border.style != BorderStyle::Single)
+                item.append_attribute("style") =
+                    borderStyleNames[static_cast<int>(border.border.style)];
         }
     }
     for (const auto &p : document.paragraphs) {
@@ -543,11 +695,22 @@ std::string serializeNative(const Document &document) {
             paragraph.append_attribute("keepLines") = true;
         if (p.widowControl)
             paragraph.append_attribute("widow") = true;
+        if (p.contextualSpacing)
+            paragraph.append_attribute("contextual") = true;
+        if (p.listId)
+            paragraph.append_attribute("listId") = static_cast<unsigned long long>(p.listId);
+        if (p.listLevel)
+            paragraph.append_attribute("level") = static_cast<unsigned>(p.listLevel);
         if (const auto &end = p.sectionBreak) {
             paragraph.append_attribute("section") = end->continuous ? "continuous" : "page";
             paragraph.append_attribute("sectionWidth") = end->page.width;
             paragraph.append_attribute("sectionHeight") = end->page.height;
-            paragraph.append_attribute("sectionMargin") = end->page.margin;
+            paragraph.append_attribute("sectionMargin") = end->page.marginTop;
+            if (!end->page.uniformMargins()) {
+                paragraph.append_attribute("sectionMarginBottom") = end->page.marginBottom;
+                paragraph.append_attribute("sectionMarginLeft") = end->page.marginLeft;
+                paragraph.append_attribute("sectionMarginRight") = end->page.marginRight;
+            }
             paragraph.append_attribute("sectionColumns") =
                 static_cast<unsigned long long>(end->page.columns);
             paragraph.append_attribute("sectionGap") = end->page.columnGap;
@@ -571,13 +734,22 @@ std::string serializeNative(const Document &document) {
             run.append_attribute("bold") = r.style.bold;
             run.append_attribute("italic") = r.style.italic;
             run.append_attribute("underline") = r.style.underline;
+            if (r.style.underline && r.style.underlineStyle != UnderlineStyle::Single)
+                run.append_attribute("underlineStyle") =
+                    underlineStyleNames[static_cast<int>(r.style.underlineStyle)];
             run.append_attribute("color") = static_cast<unsigned long long>(r.style.color);
             if (activeTheme(r.style.theme, r.style.color))
                 run.append_attribute("theme") = themeColorText(r.style.theme).c_str();
             if (r.style.strike)
                 run.append_attribute("strike") = true;
+            if (r.style.caps)
+                run.append_attribute("caps") = true;
+            if (r.style.smallCaps)
+                run.append_attribute("smallCaps") = true;
             if (r.style.baseline != TextBaseline::Normal)
                 run.append_attribute("baseline") = static_cast<unsigned>(r.style.baseline);
+            if (r.style.spacing)
+                run.append_attribute("spacing") = r.style.spacing;
             if (r.style.highlight)
                 run.append_attribute("highlight") =
                     static_cast<unsigned long long>(r.style.highlight);
@@ -604,6 +776,12 @@ std::string serializeNative(const Document &document) {
         node.append_attribute("offset") = static_cast<unsigned long long>(bookmark.anchor.offset);
         node.append_attribute("affinity") =
             bookmark.anchor.affinity == Affinity::Before ? "before" : "after";
+        if (const auto &end = bookmark.end) {
+            node.append_attribute("endParagraph") = static_cast<unsigned long long>(end->paragraphId);
+            node.append_attribute("endOffset") = static_cast<unsigned long long>(end->offset);
+            node.append_attribute("endAffinity") =
+                end->affinity == Affinity::Before ? "before" : "after";
+        }
     }
     std::ostringstream output;
     xml.save(output, "  ", pugi::format_default, pugi::encoding_utf8);
@@ -645,11 +823,18 @@ Document parseNative(const std::string &input) {
         (version != "1" && version != "2" && version != "3" && version != "4" && version != "5" &&
          version != "6" && version != "7" && version != "8" && version != "9" && version != "10" &&
          version != "11" && version != "12" && version != "13" && version != "14" &&
-         version != "15" && version != "16" && version != "17"))
+         version != "15" && version != "16" && version != "17" && version != "18" &&
+         version != "19" && version != "20" && version != "21"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
-    const bool v17 = version == "17";
+    // WFG20 adds first-page headers and footers.
+    // WFG21 adds unequal page margins.
+    const bool v21 = version == "21";
+    const bool v20 = version == "20" || v21;
+    const bool v19 = version == "19" || v20;
+    const bool v18 = version == "18" || v19;
+    const bool v17 = version == "17" || v18;
     const bool v16 = version == "16" || v17;
     const bool v15 = version == "15" || v16;
     const bool v14 = version == "14" || v15;
@@ -665,6 +850,13 @@ Document parseNative(const std::string &input) {
         throw std::runtime_error("WFG4/5 require ZIP transport; legacy versions require XML");
     if (version == "1")
         attributes(root, {"version", "width", "height", "margin"});
+    else if (v21)
+        attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
+                          "trackChanges", "columns", "columnGap", "differentOddEven",
+                          "marginBottom", "marginLeft", "marginRight"});
+    else if (v19)
+        attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
+                          "trackChanges", "columns", "columnGap", "differentOddEven"});
     else if (v13)
         attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
                           "trackChanges", "columns", "columnGap"});
@@ -682,11 +874,19 @@ Document parseNative(const std::string &input) {
     if (v6)
         document.styles.paragraphStyles.clear();
     document.page = {number(root, "width", 595.28, 72, 2880),
-                     number(root, "height", 841.89, 72, 2880),
-                     number(root, "margin", 56.7, 0, 1400)};
+                     number(root, "height", 841.89, 72, 2880)};
+    document.page.setMargins(number(root, "margin", 56.7, 0, 1400));
+    if (v21) {
+        const auto top = document.page.marginTop;
+        document.page.marginBottom = number(root, "marginBottom", top, 0, 1400);
+        document.page.marginLeft = number(root, "marginLeft", top, 0, 1400);
+        document.page.marginRight = number(root, "marginRight", top, 0, 1400);
+    }
     pageGeometry(document.page);
     if (v8)
         document.page.differentFirstPage = boolean(root, "differentFirstPage");
+    if (v19)
+        document.page.differentOddEven = boolean(root, "differentOddEven");
     if (v10)
         document.trackChanges = boolean(root, "trackChanges");
     if (v13) {
@@ -783,14 +983,20 @@ Document parseNative(const std::string &input) {
                                                 p.attribute("target").value()});
             continue;
         }
-        if (v8 &&
-            (std::string_view(p.name()) == "header" || std::string_view(p.name()) == "footer")) {
+        const std::string_view bandName = p.name();
+        if ((v8 && (bandName == "header" || bandName == "footer")) ||
+            (v19 && (bandName == "evenHeader" || bandName == "evenFooter")) ||
+            (v20 && (bandName == "firstHeader" || bandName == "firstFooter"))) {
             attributes(p, {"left", "center", "right"});
             for (auto nested : p.children())
                 if (!indentation(nested))
                     throw std::runtime_error("Unexpected header or footer content");
-            auto &band = std::string_view(p.name()) == "header" ? document.page.header
-                                                                : document.page.footer;
+            auto &band = bandName == "header"       ? document.page.header
+                         : bandName == "footer"     ? document.page.footer
+                         : bandName == "evenHeader" ? document.page.evenHeader
+                         : bandName == "evenFooter" ? document.page.evenFooter
+                         : bandName == "firstHeader" ? document.page.firstHeader
+                                                     : document.page.firstFooter;
             if (!band.empty())
                 throw std::runtime_error("Duplicate native header or footer");
             band = {utf16(p.attribute("left").value()), utf16(p.attribute("center").value()),
@@ -800,15 +1006,47 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if (v6 && std::string_view(p.name()) == "style") {
-            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17));
+            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17, v18, v21));
+            continue;
+        }
+        if (v18 && std::string_view(p.name()) == "list") {
+            attributes(p, {"id"});
+            ListDefinition definition{identifier(p, "id"), {}};
+            std::size_t levels = 0;
+            for (auto item : p.children()) {
+                if (indentation(item))
+                    continue;
+                if (std::string_view(item.name()) != "level" || levels == listLevels ||
+                    item.first_child())
+                    throw std::runtime_error("Invalid native list level");
+                attributes(item, {"format", "text", "start"});
+                auto &level = definition.levels[levels++];
+                const auto format = number(item, "format", 0, 0, 6);
+                const auto start = number(item, "start", 1, 0, 32767);
+                if (std::floor(format) != format || std::floor(start) != start)
+                    throw std::runtime_error("Invalid native list level");
+                level.format = static_cast<NumberFormat>(static_cast<int>(format));
+                level.text = utf16(item.attribute("text").value());
+                level.start = static_cast<std::uint32_t>(start);
+            }
+            if (levels != listLevels)
+                throw std::runtime_error("A native list needs nine levels");
+            try {
+                validateListDefinition(definition);
+            } catch (const std::invalid_argument &error) {
+                throw std::runtime_error(error.what());
+            }
+            document.lists.push_back(std::move(definition));
             continue;
         }
         if (v7 && std::string_view(p.name()) == "charStyle") {
-            document.styles.characterStyles.push_back(readCharacterStyle(p, v12, v17));
+            document.styles.characterStyles.push_back(readCharacterStyle(p, v12, v17, v18, v21));
             continue;
         }
         if ((version == "5" || v6) && std::string_view(p.name()) == "table") {
-            if (v11)
+            if (v20)
+                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle"});
+            else if (v11)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor"});
             else
                 attributes(p, {"id", "rows", "columns"});
@@ -817,12 +1055,35 @@ Document parseNative(const std::string &input) {
                 table.border.width = number(p, "borderWidth", 0.5, 0, 6);
                 table.border.color = static_cast<std::uint32_t>(
                     number(p, "borderColor", 0xff805a3b, 0, 4294967295.0));
+                table.border.style = borderStyle(p, "borderStyle");
             }
             for (auto nested : p.children()) {
                 if (indentation(nested))
                     continue;
                 const std::string_view name = nested.name();
-                if (v11 && name == "shade") {
+                if (v19 && name == "cellBorder") {
+                    if (v20)
+                        attributes(nested, {"row", "column", "side", "width", "color", "style"});
+                    else
+                        attributes(nested, {"row", "column", "side", "width", "color"});
+                    if (nested.first_child() || table.cellBorders.size() >= 40000 ||
+                        !nested.attribute("width") || !nested.attribute("color"))
+                        throw std::runtime_error("Invalid native table cell border");
+                    const std::string_view side = nested.attribute("side").value();
+                    const auto which = side == "top"      ? CellSide::Top
+                                       : side == "right"  ? CellSide::Right
+                                       : side == "bottom" ? CellSide::Bottom
+                                       : side == "left"     ? CellSide::Left
+                                       : v20 && side == "diagonalDown" ? CellSide::DiagonalDown
+                                       : v20 && side == "diagonalUp"
+                                           ? CellSide::DiagonalUp
+                                           : throw std::runtime_error("Invalid cell border side");
+                    table.cellBorders.push_back(
+                        {index(nested, "row", true), index(nested, "column", true), which,
+                         {number(nested, "width", 0, 0, 6),
+                          static_cast<std::uint32_t>(number(nested, "color", 0, 0, 4294967295.0)),
+                          borderStyle(nested, "style")}});
+                } else if (v11 && name == "shade") {
                     attributes(nested, {"row", "column", "color"});
                     if (nested.first_child() || table.shading.size() >= 10000)
                         throw std::runtime_error("Invalid native table shading");
@@ -872,7 +1133,11 @@ Document parseNative(const std::string &input) {
         }
         if ((version == "3" || version == "4" || version == "5" || v6) &&
             std::string_view(p.name()) == "bookmark") {
-            attributes(p, {"id", "name", "paragraph", "offset", "affinity"});
+            if (v19)
+                attributes(p, {"id", "name", "paragraph", "offset", "affinity", "endParagraph",
+                               "endOffset", "endAffinity"});
+            else
+                attributes(p, {"id", "name", "paragraph", "offset", "affinity"});
             for (auto nested : p.children())
                 if (!indentation(nested))
                     throw std::runtime_error("Unexpected bookmark content");
@@ -887,6 +1152,18 @@ Document parseNative(const std::string &input) {
                  p.attribute("name").value(),
                  {identifier(p, "paragraph"), static_cast<std::size_t>(offset),
                   affinity == "before" ? Affinity::Before : Affinity::After}});
+            if (p.attribute("endParagraph") || p.attribute("endOffset") ||
+                p.attribute("endAffinity")) {
+                const auto endOffset = identifier(p, "endOffset", true);
+                if (endOffset > std::numeric_limits<std::size_t>::max())
+                    throw std::runtime_error("Bookmark offset exceeds native index size");
+                const std::string_view endAffinity = p.attribute("endAffinity").value();
+                if (endAffinity != "before" && endAffinity != "after")
+                    throw std::runtime_error("Invalid bookmark affinity");
+                document.bookmarks.back().end =
+                    Anchor{identifier(p, "endParagraph"), static_cast<std::size_t>(endOffset),
+                           endAffinity == "before" ? Affinity::Before : Affinity::After};
+            }
             continue;
         }
         if (std::string_view(p.name()) != "p")
@@ -917,7 +1194,10 @@ Document parseNative(const std::string &input) {
                            v13 ? "sectionColumns" : "id",
                            v13 ? "sectionGap" : "id",
                            v14 ? "tabs" : "id", v15 ? "keepNext" : "id",
-                           v15 ? "keepLines" : "id", v16 ? "widow" : "id"});
+                           v15 ? "keepLines" : "id", v16 ? "widow" : "id",
+                           v18 ? "contextual" : "id", v18 ? "listId" : "id",
+                           v18 ? "level" : "id", v21 ? "sectionMarginBottom" : "id",
+                           v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id"});
         else if (v6)
             attributes(p, {"align", "after", "list", "style", "direct", "indent", "before", "line",
                            "break", "id", "table", "row", "column"});
@@ -945,7 +1225,7 @@ Document parseNative(const std::string &input) {
             if (p.attribute("style"))
                 paragraph.style = p.attribute("style").value();
             if (p.attribute("direct"))
-                paragraph.direct = mask(p, v16 ? AllParagraphFields : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
+                paragraph.direct = mask(p, v18 ? AllParagraphFields : v16 ? 0x3ff : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
         } else
             paragraph.style = presetStyleId(static_cast<ParagraphPreset>(static_cast<int>(preset)));
         if (p.attribute("tabs"))
@@ -959,6 +1239,13 @@ Document parseNative(const std::string &input) {
         paragraph.keepWithNext = boolean(p, "keepNext");
         paragraph.keepLines = boolean(p, "keepLines");
         paragraph.widowControl = boolean(p, "widow");
+        paragraph.contextualSpacing = boolean(p, "contextual");
+        if (p.attribute("listId"))
+            paragraph.listId = identifier(p, "listId");
+        const auto level = number(p, "level", 0, 0, listLevels - 1);
+        if (std::floor(level) != level)
+            throw std::runtime_error("Invalid list level");
+        paragraph.listLevel = static_cast<std::uint8_t>(level);
         if (p.attribute("section")) {
             const std::string_view kind = p.attribute("section").value();
             if (kind != "page" && kind != "continuous")
@@ -967,7 +1254,13 @@ Document parseNative(const std::string &input) {
             end.continuous = kind == "continuous";
             end.page.width = number(p, "sectionWidth", 595.28, 72, 2880);
             end.page.height = number(p, "sectionHeight", 841.89, 72, 2880);
-            end.page.margin = number(p, "sectionMargin", 56.7, 0, 1400);
+            end.page.setMargins(number(p, "sectionMargin", 56.7, 0, 1400));
+            if (v21) {
+                const auto top = end.page.marginTop;
+                end.page.marginBottom = number(p, "sectionMarginBottom", top, 0, 1400);
+                end.page.marginLeft = number(p, "sectionMarginLeft", top, 0, 1400);
+                end.page.marginRight = number(p, "sectionMarginRight", top, 0, 1400);
+            }
             const auto columns = number(p, "sectionColumns", 1, 1, 6);
             if (std::floor(columns) != columns)
                 throw std::runtime_error("Invalid column count");
@@ -987,18 +1280,24 @@ Document parseNative(const std::string &input) {
             if (note)
                 attributes(r, {"id", "family", "size", "bold", "italic", "underline", "color",
                                "strike", "highlight", "direct", "cstyle", v10 ? "ins" : "id",
-                               v10 ? "del" : "id", v12 ? "theme" : "id", v12 ? "endnote" : "id", v17 ? "baseline" : "id"});
+                               v10 ? "del" : "id", v12 ? "theme" : "id", v12 ? "endnote" : "id", v17 ? "baseline" : "id",
+                               v18 ? "spacing" : "id", v21 ? "underlineStyle" : "id",
+                               v21 ? "caps" : "id", v21 ? "smallCaps" : "id"});
             else if (image)
                 attributes(r, {"resource", "width", "height", "description", "family", "size",
                                "bold", "italic", "underline", "color", "strike", "highlight",
                                v6 ? "direct" : "resource", v7 ? "cstyle" : "resource",
                                v10 ? "ins" : "resource", v10 ? "del" : "resource",
-                               v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource"});
+                               v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource",
+                               v18 ? "spacing" : "resource", v21 ? "underlineStyle" : "resource",
+                               v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource"});
             else
                 attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
                                "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
                                v10 ? "ins" : "family", v10 ? "del" : "family",
-                               v12 ? "theme" : "family", v12 ? "link" : "family", v17 ? "baseline" : "family"});
+                               v12 ? "theme" : "family", v12 ? "link" : "family", v17 ? "baseline" : "family",
+                               v18 ? "spacing" : "family", v21 ? "underlineStyle" : "family",
+                               v21 ? "caps" : "family", v21 ? "smallCaps" : "family"});
             for (auto child : r.children())
                 if (image || note
                         ? !indentation(child)
@@ -1017,10 +1316,18 @@ Document parseNative(const std::string &input) {
             run.style.size = number(r, "size", 12, 1, 200);
             if (auto baseline = whole<unsigned>(r, "baseline", 2))
                 run.style.baseline = static_cast<TextBaseline>(*baseline);
+            run.style.spacing = number(r, "spacing", 0, -1584, 1584);
             run.style.bold = boolean(r, "bold");
             run.style.italic = boolean(r, "italic");
             run.style.underline = boolean(r, "underline");
+            if (const auto drawn = underlineStyleAttribute(r)) {
+                if (!run.style.underline)
+                    throw std::runtime_error("An underline style needs an underline");
+                run.style.underlineStyle = *drawn;
+            }
             run.style.strike = boolean(r, "strike");
+            run.style.caps = boolean(r, "caps");
+            run.style.smallCaps = boolean(r, "smallCaps");
             run.style.highlight =
                 static_cast<std::uint32_t>(number(r, "highlight", 0, 0, 4294967295.0));
             run.style.color =
@@ -1036,7 +1343,7 @@ Document parseNative(const std::string &input) {
                                       r.attribute("description").value()},
                                      run.style);
             if (v6 && r.attribute("direct"))
-                run.direct = mask(r, v17 ? AllCharacterFields : 0xff);
+                run.direct = mask(r, v21 ? AllCharacterFields : v18 ? 0x3ff : v17 ? 0x1ff : 0xff);
             if (r.attribute("link")) {
                 run.link = r.attribute("link").value();
                 validateLink(run.link);

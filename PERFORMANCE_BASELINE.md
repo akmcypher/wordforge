@@ -1,5 +1,38 @@
 # Performance evidence register
 
+## Incremental pagination (2026-11-23, Phase 2A)
+
+`wordforge_benchmark`, Windows ARM64 Release, one run; the edit is typing in the middle
+paragraph. The figures are layout composition only.
+
+| Pages | Full edit layout ms | Incremental edit layout ms | Steps recomposed |
+|---:|---:|---:|---:|
+| 100 | 5.41 | 0.46 | 2 |
+| 500 | 40.24 | 2.28 | 2 |
+| 1000 | 75.33 | 3.36 | 2 |
+
+These don't cover the editor's document copy. Since page stamps were added (2026-11-23),
+renderer sync after the same edit takes 0.27 ms instead of 56–60 ms, re-recording 1 page
+(`docs/evidence/2026-11-23-page-stamps.md`). Evidence: `docs/evidence/2026-11-23-incremental-pagination.md`.
+
+## Copy-on-write paragraphs (2026-11-23)
+
+Windows ARM64 Release, single runs; before is main 7939d73 on the same machine.
+
+| Workload | Before | After |
+|---|---:|---:|
+| 34,000 paragraphs: single edit ms | 8.9–13.4 | 0.9–1.9 |
+| 34,000 paragraphs: grouped page break ms | 41 | 2.7–9 |
+| 34,000 paragraphs: undo / redo ms | 19–21 | <0.01 |
+| 34,000 paragraphs: peak MiB | 126 | 36 |
+| 32,000 paragraphs, `PageView` keystroke + paint, median ms | 115.5 | 94–95 |
+
+About 70 ms of that keystroke was the status bar's whole-document word count. With the
+incremental `DocumentCounter` (same day), the median keystroke is 24–27 ms (P95 25–31 ms).
+With page positions as prefix sums (same day), it is 5.4–5.8 ms (P95 6.7 ms);
+`docs/evidence/2026-11-23-keystroke-profile.md`.
+Evidence: `docs/evidence/2026-11-23-shared-paragraphs.md`.
+
 ## Anchor-heavy model workload (0.5)
 
 `wordforge_transaction_benchmark --anchors`: one 100,000-character paragraph,

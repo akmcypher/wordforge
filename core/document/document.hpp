@@ -1,7 +1,11 @@
 #pragma once
+#include "core/document/lists.hpp"
 #include "core/document/styles.hpp"
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <stdexcept>
+#include <type_traits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -16,7 +20,13 @@ struct CharacterStyle {
     std::string family = "Arial";
     double size = 12;
     bool bold = false, italic = false, underline = false;
+    UnderlineStyle underlineStyle = UnderlineStyle::Single;
     bool strike = false;
+    // Word's all caps and small caps; all caps wins when both are on. The text is kept as
+    // typed and only shown in capitals.
+    bool caps = false, smallCaps = false;
+    // Points added after each character (Word's character spacing); negative condenses.
+    double spacing = 0;
     std::uint32_t color = 0xff202631;
     std::uint32_t highlight = 0;
     ThemeColor theme; // the Word theme colour `color` came from, if any
@@ -37,6 +47,13 @@ struct ParagraphFormat {
     double indentFirstLine = 0, indentRight = 0;
     bool pageBreakBefore = false;
     bool keepWithNext = false, keepLines = false, widowControl = false;
+    // Word's "Don't add space between paragraphs of the same style": the space before is
+    // dropped after a paragraph of the same style, the space after before one.
+    bool contextualSpacing = false;
+    // A list paragraph's level (0-8) and the document list numbering it (a
+    // ListDefinition id; 0 for Wordforge's own list of its kind). Not part of styles.
+    std::uint64_t listId = 0;
+    std::uint8_t listLevel = 0;
     bool operator==(const ParagraphFormat &) const = default;
 };
 void validateParagraphFormat(const ParagraphFormat &);
@@ -112,11 +129,26 @@ struct CellMerge {
     }
     bool operator==(const CellMerge &) const = default;
 };
-// The lines around and between a table's cells, all alike. Width 0: no borders.
+// How a border line is drawn. A double line's width covers both lines and the gap.
+enum class BorderStyle : std::uint8_t { Single, Dashed, Dotted, Double };
+// The lines around and between a table's cells, unless a cell sets its own. Width 0: no
+// borders.
 struct TableBorder {
     double width = 0.5; // points, at most 6
     std::uint32_t color = 0xff805a3b; // opaque ARGB
+    BorderStyle style = BorderStyle::Single;
     bool operator==(const TableBorder &) const = default;
+};
+// A cell's four sides, then its two diagonals (top-left to bottom-right, and top-right to
+// bottom-left), which only the cell itself sets.
+enum class CellSide : std::uint8_t { Top, Right, Bottom, Left, DiagonalDown, DiagonalUp };
+// One side of a cell drawn its own way instead of with the table's border (width 0: no
+// line), as Word's cell borders are. For a merged cell, set on its top-left cell.
+struct CellBorder {
+    std::size_t row = 0, column = 0;
+    CellSide side = CellSide::Top;
+    TableBorder border;
+    bool operator==(const CellBorder &) const = default;
 };
 // A cell's background colour (for a merged cell, set on its top-left cell).
 struct CellShading {
@@ -133,7 +165,15 @@ struct Table {
     std::vector<double> widths;
     std::vector<CellMerge> merges;
     TableBorder border;
+    // At most one per cell side, in order of row, column and side.
+    std::vector<CellBorder> cellBorders;
     std::vector<CellShading> shading;
+    // The cell's own border on `side`, if it sets one.
+    const TableBorder *ownBorder(std::size_t row, std::size_t column, CellSide) const;
+    // The line drawn on `side` of the cell at (row, column) (for a merged cell, its top-left
+    // cell): of the cell's border there and its neighbour's on the shared side (each its
+    // own, or else the table's), the wider, as in Word.
+    TableBorder borderAt(std::size_t row, std::size_t column, CellSide) const;
     // The merge covering (row, column), if any.
     const CellMerge *mergeAt(std::size_t row, std::size_t column) const;
     bool operator==(const Table &) const = default;
@@ -153,13 +193,40 @@ struct PageBand {
     bool operator==(const PageBand &) const = default;
 };
 struct PageStyle {
-    double width = 595.28, height = 841.89, margin = 56.7;
+    double width = 595.28, height = 841.89;
+    // Distances from the page edges to the text area. Headers and footers sit halfway into
+    // the top and bottom margins.
+    double marginTop = 56.7, marginBottom = 56.7, marginLeft = 56.7, marginRight = 56.7;
+    double contentWidth() const { return width - marginLeft - marginRight; }
+    double contentHeight() const { return height - marginTop - marginBottom; }
+    void setMargins(double value) { marginTop = marginBottom = marginLeft = marginRight = value; }
+    static PageStyle uniform(double width, double height, double margin) {
+        PageStyle page{width, height};
+        page.setMargins(margin);
+        return page;
+    }
+    bool uniformMargins() const {
+        return marginBottom == marginTop && marginLeft == marginTop && marginRight == marginTop;
+    }
     // Newspaper-style columns: text fills each column top to bottom, left to right.
     std::size_t columns = 1;
     double columnGap = 36;
     PageBand header, footer;
-    bool differentFirstPage = false; // no header or footer on the first page
+    PageBand evenHeader, evenFooter;   // used on even pages when differentOddEven
+    PageBand firstHeader, firstFooter; // used on the first page when differentFirstPage
+    bool differentFirstPage = false;   // Word's "Different first page"
+    bool differentOddEven = false;   // Word's "Different odd and even pages"
     bool operator==(const PageStyle &) const = default;
+    // Copies the header and footer settings (bands and switches) from `from`.
+    void setBands(const PageStyle &from);
+    // The header (or footer) of page `number` (0-based).
+    const PageBand *band(bool header, std::size_t number) const;
+    // Whether any page shows a header or footer.
+    bool anyBand() const {
+        return !header.empty() || !footer.empty() ||
+               (differentOddEven && (!evenHeader.empty() || !evenFooter.empty())) ||
+               (differentFirstPage && (!firstHeader.empty() || !firstFooter.empty()));
+    }
 };
 // The band's text on page `number` (1-based) of `count`, fields substituted.
 std::u16string bandText(const std::u16string &, std::size_t number, std::size_t count);
@@ -185,6 +252,203 @@ struct Paragraph : ParagraphFormat {
     std::vector<std::size_t> boundaries() const;
     bool operator==(const Paragraph &) const = default;
 };
+// The paragraphs of a document, copy-on-write: copying a list shares the paragraphs (and
+// the list itself) until one of the copies changes. Reading (operator[], iteration) never
+// copies; edit(i) gives a paragraph that may be changed, cloning it first if it is shared.
+// A reference from edit(i) is valid until the list is next copied, resized or edited
+// again at another index; never keep one across a copy of the list.
+class ParagraphList {
+    using Node = std::shared_ptr<Paragraph>;
+    using Nodes = std::vector<Node>;
+
+  public:
+    class const_iterator {
+      public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = Paragraph;
+        using difference_type = std::ptrdiff_t;
+        using reference = const Paragraph &;
+        using pointer = const Paragraph *;
+        const_iterator() = default;
+        const_iterator(const ParagraphList *list, std::size_t index) : list_(list), index_(index) {}
+        reference operator*() const {
+            return (*list_)[index_];
+        }
+        pointer operator->() const {
+            return &**this;
+        }
+        reference operator[](difference_type n) const {
+            return *(*this + n);
+        }
+        std::size_t index() const {
+            return index_;
+        }
+        const_iterator &operator++() {
+            ++index_;
+            return *this;
+        }
+        const_iterator operator++(int) {
+            auto old = *this;
+            ++index_;
+            return old;
+        }
+        const_iterator &operator--() {
+            --index_;
+            return *this;
+        }
+        const_iterator operator--(int) {
+            auto old = *this;
+            --index_;
+            return old;
+        }
+        const_iterator &operator+=(difference_type n) {
+            index_ = static_cast<std::size_t>(static_cast<difference_type>(index_) + n);
+            return *this;
+        }
+        const_iterator &operator-=(difference_type n) {
+            return *this += -n;
+        }
+        friend const_iterator operator+(const_iterator i, difference_type n) {
+            return i += n;
+        }
+        friend const_iterator operator+(difference_type n, const_iterator i) {
+            return i += n;
+        }
+        friend const_iterator operator-(const_iterator i, difference_type n) {
+            return i -= n;
+        }
+        friend difference_type operator-(const const_iterator &a, const const_iterator &b) {
+            return static_cast<difference_type>(a.index_) - static_cast<difference_type>(b.index_);
+        }
+        friend bool operator==(const const_iterator &a, const const_iterator &b) {
+            return a.index_ == b.index_;
+        }
+        friend auto operator<=>(const const_iterator &a, const const_iterator &b) {
+            return a.index_ <=> b.index_;
+        }
+
+      private:
+        const ParagraphList *list_ = nullptr;
+        std::size_t index_ = 0;
+    };
+    using iterator = const_iterator;
+    using value_type = Paragraph;
+    using size_type = std::size_t;
+
+    ParagraphList() : nodes_(std::make_shared<Nodes>()) {}
+    ParagraphList(std::initializer_list<Paragraph> paragraphs)
+        : ParagraphList(paragraphs.begin(), paragraphs.end()) {}
+    ParagraphList(std::vector<Paragraph> paragraphs)
+        : ParagraphList(std::make_move_iterator(paragraphs.begin()),
+                        std::make_move_iterator(paragraphs.end())) {}
+    template <std::input_iterator It> ParagraphList(It first, It last) : ParagraphList() {
+        for (; first != last; ++first)
+            nodes_->push_back(std::make_shared<Paragraph>(*first));
+    }
+
+    std::size_t size() const {
+        return nodes_->size();
+    }
+    bool empty() const {
+        return nodes_->empty();
+    }
+    const Paragraph &operator[](std::size_t i) const {
+        return *(*nodes_)[i];
+    }
+    const Paragraph &at(std::size_t i) const {
+        return *nodes_->at(i);
+    }
+    const Paragraph &front() const {
+        return (*this)[0];
+    }
+    const Paragraph &back() const {
+        return (*this)[size() - 1];
+    }
+    const_iterator begin() const {
+        return {this, 0};
+    }
+    const_iterator end() const {
+        return {this, size()};
+    }
+    // Paragraph `i`, to be changed.
+    Paragraph &edit(std::size_t i) {
+        auto &node = own()->at(i);
+        if (node.use_count() > 1)
+            node = std::make_shared<Paragraph>(std::as_const(*node));
+        return *node;
+    }
+    // Calls `change` on every paragraph; only those it changes stop being shared.
+    template <class Change> void editEach(Change change) {
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto copy = (*this)[i];
+            change(copy);
+            if (copy != (*this)[i])
+                edit(i) = std::move(copy);
+        }
+    }
+
+    void reserve(std::size_t n) {
+        own()->reserve(n);
+    }
+    void clear() {
+        own()->clear();
+    }
+    void push_back(Paragraph p) {
+        own()->push_back(std::make_shared<Paragraph>(std::move(p)));
+    }
+    template <class... Args> Paragraph &emplace_back(Args &&...args) {
+        return *own()->emplace_back(std::make_shared<Paragraph>(std::forward<Args>(args)...));
+    }
+    void pop_back() {
+        own()->pop_back();
+    }
+    const_iterator insert(const_iterator at, Paragraph p) {
+        own()->insert(position(at), std::make_shared<Paragraph>(std::move(p)));
+        return at;
+    }
+    template <std::input_iterator It> const_iterator insert(const_iterator at, It first, It last) {
+        Nodes added;
+        for (; first != last; ++first)
+            added.push_back(std::make_shared<Paragraph>(*first));
+        own()->insert(position(at), std::make_move_iterator(added.begin()),
+                      std::make_move_iterator(added.end()));
+        return at;
+    }
+    const_iterator erase(const_iterator at) {
+        return erase(at, at + 1);
+    }
+    const_iterator erase(const_iterator first, const_iterator last) {
+        own()->erase(position(first), position(last));
+        return first;
+    }
+
+    // Whether paragraph `i` here and paragraph `j` of `other` are one shared object, so
+    // they are equal without comparing them.
+    bool shares(std::size_t i, const ParagraphList &other, std::size_t j) const {
+        return (*nodes_)[i] == (*other.nodes_)[j];
+    }
+    bool operator==(const ParagraphList &other) const {
+        if (nodes_ == other.nodes_)
+            return true;
+        if (size() != other.size())
+            return false;
+        for (std::size_t i = 0; i < size(); ++i)
+            if (!shares(i, other, i) && (*this)[i] != other[i])
+                return false;
+        return true;
+    }
+
+  private:
+    std::shared_ptr<Nodes> nodes_;
+    Nodes *own() {
+        if (nodes_.use_count() > 1)
+            nodes_ = std::make_shared<Nodes>(*nodes_);
+        return nodes_.get();
+    }
+    Nodes::iterator position(const_iterator at) {
+        return own()->begin() + static_cast<std::ptrdiff_t>(at.index());
+    }
+};
 struct Position {
     std::size_t paragraph = 0, offset = 0;
     auto operator<=>(const Position &) const = default;
@@ -196,10 +460,13 @@ struct Anchor {
     Affinity affinity = Affinity::After;
     bool operator==(const Anchor &) const = default;
 };
+// A named place in the text, or (with `end`) a named range, as Word's bookmarks are. A
+// range grows when text is typed at its edges, like a comment's.
 struct Bookmark {
     std::uint64_t id = 0;
     std::string name;
-    Anchor anchor;
+    Anchor anchor;              // the place, or the range's start
+    std::optional<Anchor> end;  // the range's end; none for a place
     bool operator==(const Bookmark &) const = default;
 };
 void validateBookmarkName(const std::string &);
@@ -270,7 +537,7 @@ struct Document;
 // document.page).
 PageStyle sectionPage(const Document &, std::size_t index);
 struct Document {
-    std::vector<Paragraph> paragraphs{{1}};
+    ParagraphList paragraphs{Paragraph{1}};
     std::shared_ptr<const PreservedPackage> preserved; // set by DOCX import
     std::vector<Bookmark> bookmarks;
     ImageResources images;
@@ -279,6 +546,8 @@ struct Document {
     std::vector<Field> fields;
     std::vector<Comment> comments;
     std::vector<Revision> revisions; // each used by at least one run
+    ListDefinitions lists;           // numbering that list paragraphs may refer to
+    const ListDefinition *list(std::uint64_t id) const;
     bool trackChanges = false;       // record edits as tracked changes
     StyleSheet styles = builtinStyles();
     PageStyle page;
@@ -287,7 +556,8 @@ struct Document {
     std::uint64_t allocateId();
     Anchor anchorAt(Position, Affinity = Affinity::After) const;
     std::optional<Position> resolve(const Anchor &) const;
-    // Positions of every anchor (bookmarks, then each comment's start and end).
+    // Positions of every anchor (bookmarks with their ends, then each comment's start and
+    // end, then each field's).
     std::vector<Position> bookmarkPositions() const;
     std::vector<Anchor *> anchors();
     std::vector<const Anchor *> anchors() const;
@@ -298,7 +568,9 @@ struct Document {
     const Footnote *footnote(std::uint64_t id) const;
     const Revision *findRevision(std::uint64_t id) const;
 };
-void validateDocument(const Document &);
+// Throws unless `document` is consistent. `validated`, when given, is a document that
+// already passed; paragraphs `document` still shares with it skip their own checks.
+void validateDocument(const Document &, const Document *validated = nullptr);
 // Effective formatting of a paragraph style after following its based-on chain.
 struct ResolvedStyle {
     ParagraphFormat paragraph;
@@ -326,6 +598,18 @@ struct TextCount {
     bool operator==(const TextCount &) const = default;
 };
 TextCount countText(const std::u16string &);
+// countText(document.text()), kept up to date across edits: each call recounts only the
+// paragraphs no longer shared with the document of the previous call. Counts add up
+// paragraph by paragraph because a paragraph break always ends a word and is not counted.
+class DocumentCounter {
+  public:
+    const TextCount &count(const Document &);
+
+  private:
+    ParagraphList previous_;
+    std::vector<TextCount> counts_; // one per paragraph of previous_
+    TextCount total_;
+};
 std::string utf8(const std::u16string &);
 std::u16string utf16(const std::string &);
 std::size_t previousGrapheme(const std::u16string &, std::size_t);

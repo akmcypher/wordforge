@@ -32,12 +32,16 @@ ThemeColor parseThemeColorText(const std::string &, std::uint32_t color); // thr
 
 // Properties a style sets; unset ones come from the style it is based on, then defaults.
 enum class TextBaseline { Normal, Superscript, Subscript };
+// How an underline is drawn; used only while `underline` is on, and Single otherwise.
+enum class UnderlineStyle : std::uint8_t { Single, Double, Thick, Dotted, Dashed, Wavy };
 struct CharacterProperties {
     std::optional<TextBaseline> baseline;
     std::optional<std::string> family;
     std::optional<double> size;
-    std::optional<bool> bold, italic, underline, strike;
+    std::optional<bool> bold, italic, underline, strike, caps, smallCaps;
+    std::optional<UnderlineStyle> underlineStyle; // only with `underline` on, never Single
     std::optional<std::uint32_t> color, highlight;
+    std::optional<double> spacing;
     std::optional<ThemeColor> theme; // only with `color`, and only while it matches
     bool operator==(const CharacterProperties &) const = default;
 };
@@ -55,7 +59,7 @@ struct ParagraphProperties {
     std::optional<ListKind> list;
     std::optional<double> indentLeft, spaceBefore, spaceAfter, lineSpacing;
     std::optional<double> indentFirstLine, indentRight;
-    std::optional<bool> keepWithNext, keepLines, widowControl;
+    std::optional<bool> keepWithNext, keepLines, widowControl, contextualSpacing;
     bool operator==(const ParagraphProperties &) const = default;
 };
 
@@ -115,7 +119,9 @@ enum CharacterField : std::uint16_t {
     ColorField = 1 << 6,
     HighlightField = 1 << 7,
     BaselineField = 1 << 8,
-    AllCharacterFields = 0x1ff,
+    SpacingField = 1 << 9,
+    CapsField = 1 << 10, // all caps and small caps together
+    AllCharacterFields = 0x7ff,
 };
 enum ParagraphField : std::uint16_t {
     AlignmentField = 1 << 0,
@@ -128,7 +134,8 @@ enum ParagraphField : std::uint16_t {
     KeepWithNextField = 1 << 7,
     KeepLinesField = 1 << 8,
     WidowControlField = 1 << 9,
-    AllParagraphFields = 0x3ff,
+    ContextualSpacingField = 1 << 10,
+    AllParagraphFields = 0x7ff,
 };
 using CharacterMask = std::uint16_t;
 using ParagraphMask = std::uint16_t;

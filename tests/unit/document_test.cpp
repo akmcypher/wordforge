@@ -98,7 +98,10 @@ TEST(Anchors, BookmarksFollowEditsReorderingAndUndo) {
     ASSERT_TRUE(editor.undo());
     EXPECT_EQ(editor.document.bookmarks[0].anchor.offset, 3);
     editor.transact([](Editor &candidate) {
-        std::swap(candidate.document.paragraphs.front(), candidate.document.paragraphs.back());
+        auto &list = candidate.document.paragraphs;
+        const auto first = list[0], last = list.back();
+        list.edit(0) = last;
+        list.edit(list.size() - 1) = first;
         candidate.selection = {};
     });
     EXPECT_EQ(editor.document.resolve(editor.document.bookmarks[0].anchor)->paragraph, 0);
@@ -205,7 +208,10 @@ TEST(Transactions, ReportsMovesAndRejectsInvalidTypingState) {
     editor.selection = {};
     const auto oldRevision = editor.document.revision;
     const auto changes = editor.transact([](Editor &candidate) {
-        std::swap(candidate.document.paragraphs[0], candidate.document.paragraphs[1]);
+        auto &list = candidate.document.paragraphs;
+        const auto first = list[0], second = list[1];
+        list.edit(0) = second;
+        list.edit(1) = first;
     });
     EXPECT_GT(changes.afterRevision, oldRevision);
     EXPECT_TRUE(changes.orderChanged);
@@ -494,7 +500,7 @@ TEST(Footnotes, ReferencesAndNotesMustMatch) {
     orphan.footnotes.push_back({orphan.allocateId(), u"orphan"});
     EXPECT_THROW(validateDocument(orphan), std::invalid_argument);
     auto twice = e.document;
-    twice.paragraphs[0].runs.push_back(Run::fromNote({id}));
+    twice.paragraphs.edit(0).runs.push_back(Run::fromNote({id}));
     EXPECT_THROW(validateDocument(twice), std::invalid_argument);
     auto missing = e.document;
     missing.footnotes.clear();
@@ -689,7 +695,7 @@ TEST(TrackedChanges, ParagraphsAndOtherContent) {
     EXPECT_EQ(e.document.paragraphs[0].text(), u"￼");
     // Invalid documents: a mark without a revision, an empty tracked run.
     auto broken = e.document;
-    broken.paragraphs[0].runs[0].inserted = 999999;
+    broken.paragraphs.edit(0).runs[0].inserted = 999999;
     EXPECT_THROW(validateDocument(broken), std::invalid_argument);
     e.reviewer = std::string(300, 'x');
     e.setTrackChanges(true);
@@ -807,7 +813,7 @@ TEST(Links, InsertAtCaretAndRejectUnsafeTargets) {
     EXPECT_FALSE(externalLink("file:///etc/passwd"));
     EXPECT_FALSE(externalLink("#Intro"));
     auto document = editor.document;
-    document.paragraphs[0].runs[0].link = "javascript:void(0)";
+    document.paragraphs.edit(0).runs[0].link = "javascript:void(0)";
     EXPECT_THROW(validateDocument(document), std::invalid_argument);
 }
 TEST(Links, CopyAndPasteKeepTheTarget) {
@@ -925,10 +931,81 @@ TEST(Sections, InsertSetAndRemoveBreaks) {
     EXPECT_FALSE(e.removeSectionBreak());
     // Invalid: a break inside a table, or one that carries its own header.
     auto document = e.document;
-    document.paragraphs[0].sectionBreak = SectionBreak{};
-    document.paragraphs[0].sectionBreak->page.header.left = u"x";
+    document.paragraphs.edit(0).sectionBreak = SectionBreak{};
+    document.paragraphs.edit(0).sectionBreak->page.header.left = u"x";
     EXPECT_THROW(validateDocument(document), std::invalid_argument);
     page = PageStyle{};
     page.columns = 7;
     EXPECT_THROW(validatePage(page), std::invalid_argument);
+}
+TEST(Lists, NumbersLevelsFormatsAndRestartsLikeWord) {
+    EXPECT_EQ(formatListNumber(28, NumberFormat::LowerLetter), u"bb");
+    EXPECT_EQ(formatListNumber(14, NumberFormat::UpperRoman), u"XIV");
+    EXPECT_EQ(formatListNumber(9, NumberFormat::Decimal), u"9");
+    // Wordforge's own lists: 1. a. i. by level; restarted outside a list and per container.
+    ListDefinitions none;
+    ListNumbering own(none);
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 0, 0), u"1.");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 1, 0), u"a.");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 1, 0), u"b.");
+    EXPECT_EQ(own.next(ListKind::Bullet, 0, 2, 0), u"▪");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 0, 0), u"2.");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 1, 0), u"a."); // restarted under a new parent
+    EXPECT_EQ(own.next(ListKind::None, 0, 0, 0), u"");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 0, 0), u"1.");
+    EXPECT_EQ(own.next(ListKind::Decimal, 0, 0, 7), u"1."); // a new table cell
+    // Definitions: labels with several levels, starts, and numbering that continues past
+    // other paragraphs; two definitions count separately.
+    ListDefinition outline{5, {}};
+    outline.levels[0] = {NumberFormat::UpperRoman, u"%1.", 3};
+    outline.levels[1] = {NumberFormat::Decimal, u"%1.%2)", 1};
+    ListDefinition other{6, {}};
+    other.levels[0] = {NumberFormat::LowerLetter, u"(%1)", 1};
+    ListDefinitions lists{outline, other};
+    ListNumbering defined(lists);
+    EXPECT_EQ(defined.next(ListKind::Decimal, 5, 0, 0), u"III.");
+    EXPECT_EQ(defined.next(ListKind::Decimal, 5, 1, 0), u"III.1)");
+    EXPECT_EQ(defined.next(ListKind::Decimal, 6, 0, 0), u"(a)");
+    EXPECT_EQ(defined.next(ListKind::None, 0, 0, 0), u"");
+    EXPECT_EQ(defined.next(ListKind::Decimal, 5, 1, 0), u"III.2)");
+    EXPECT_EQ(defined.next(ListKind::Decimal, 5, 0, 0), u"IV.");
+    EXPECT_EQ(defined.next(ListKind::Decimal, 6, 0, 0), u"(b)");
+}
+TEST(Lists, ValidatesLevelsDefinitionsAndPastedReferences) {
+    Editor e;
+    e.replace(u"item");
+    ListDefinition list{e.document.allocateId(), {}};
+    list.levels[0] = {NumberFormat::Bullet, u"–", 1};
+    e.document.lists.push_back(list);
+    e.formatParagraph([&](auto &p) {
+        p.list = ListKind::Bullet;
+        p.listId = list.id;
+        p.listLevel = 2;
+    });
+    validateDocument(e.document);
+    auto bad = e.document;
+    bad.paragraphs.edit(0).listId = 999;
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    bad = e.document;
+    bad.paragraphs.edit(0).listLevel = 9;
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    bad = e.document;
+    bad.lists[0].levels[3].start = 40000;
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    // Pasted into a document without that list, the paragraph joins its own list.
+    e.selection = {{0, 0}, {0, 4}};
+    const auto fragment = e.copySelection();
+    Editor target;
+    target.replace(u"x\n");
+    target.insertFragment(fragment);
+    validateDocument(target.document);
+    EXPECT_EQ(target.document.paragraphs[1].listId, 0u);
+    EXPECT_EQ(target.document.paragraphs[1].list, ListKind::Bullet);
+    // Enter on an empty list item leaves the list entirely.
+    e.selection = {{0, 0}, {0, 4}};
+    e.replace(u"");
+    e.insertParagraphBreak();
+    EXPECT_EQ(e.document.paragraphs[0].list, ListKind::None);
+    EXPECT_EQ(e.document.paragraphs[0].listId, 0u);
+    EXPECT_EQ(e.document.paragraphs[0].listLevel, 0);
 }

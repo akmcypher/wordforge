@@ -5,6 +5,7 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QColorDialog>
+#include <QComboBox>
 #include <QGridLayout>
 #include <QLabel>
 #include <QDate>
@@ -21,6 +22,7 @@
 #include <QLocale>
 #include <QWidget>
 #include <algorithm>
+#include <array>
 #include <cmath>
 namespace wf {
 namespace {
@@ -89,6 +91,67 @@ void insertTableDialog(PageView *view, QWidget *parent) {
     if (dialog.exec() == QDialog::Accepted)
         view->insertTable(static_cast<std::size_t>(rows->value()),
                           static_cast<std::size_t>(columns->value()));
+}
+// Page margins of the caret's section, each side on its own, in centimetres.
+void marginsDialog(PageView *view, QWidget *parent) {
+    auto page = view->sectionPage();
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Margins");
+    dialog.setObjectName("marginsDialog");
+    auto *form = new QFormLayout(&dialog);
+    constexpr double pointsPerCm = 72 / 2.54;
+    std::array<QDoubleSpinBox *, 4> boxes{};
+    std::array<double, 4> shown{};
+    const std::array<std::pair<const char *, double PageStyle::*>, 4> sides{
+        {{"Top", &PageStyle::marginTop},
+         {"Bottom", &PageStyle::marginBottom},
+         {"Left", &PageStyle::marginLeft},
+         {"Right", &PageStyle::marginRight}}};
+    for (std::size_t n = 0; n < sides.size(); ++n) {
+        auto *box = boxes[n] = new QDoubleSpinBox;
+        box->setObjectName(QString("margin") + sides[n].first);
+        box->setAccessibleName(QString(sides[n].first) + " margin");
+        box->setSuffix(" cm");
+        box->setDecimals(2);
+        box->setSingleStep(0.25);
+        box->setRange(0, 1400 / pointsPerCm);
+        box->setValue(page.*sides[n].second / pointsPerCm);
+        form->addRow(sides[n].first, box);
+        shown[n] = box->value();
+    }
+    auto *problem = new QLabel;
+    problem->setObjectName("marginsProblem");
+    form->addRow(problem);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    // Keep OK off while the margins leave too little room to write.
+    auto chosen = [&] {
+        auto candidate = page;
+        // A side left as shown keeps its exact value, not the rounded centimetres.
+        for (std::size_t n = 0; n < sides.size(); ++n)
+            if (boxes[n]->value() != shown[n])
+                candidate.*sides[n].second = boxes[n]->value() * pointsPerCm;
+        return candidate;
+    };
+    auto check = [&] {
+        const auto candidate = chosen();
+        bool valid = true;
+        try {
+            validatePage(candidate);
+        } catch (const std::invalid_argument &) {
+            valid = false;
+        }
+        problem->setText(valid ? QString() : "The margins leave too little room for text.");
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(valid);
+    };
+    for (auto *box : boxes)
+        QObject::connect(box, &QDoubleSpinBox::valueChanged, &dialog, check);
+    check();
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    view->setPage(chosen());
 }
 // Comment text: one paragraph of plain text. `id` edits an existing comment.
 void commentDialog(PageView *view, QWidget *parent, std::optional<std::uint64_t> id) {
@@ -213,7 +276,7 @@ void columnWidthDialog(PageView *view, QWidget *parent) {
     const auto &document = view->document();
     const auto table = std::find_if(document.tables.begin(), document.tables.end(),
                                     [&](const auto &t) { return t.id == cell->tableId; });
-    const double width = document.page.width - 2 * document.page.margin;
+    const double width = document.page.contentWidth();
     const auto edges = columnEdges(*table, width);
     constexpr double pointsPerCm = 72 / 2.54;
     QDialog dialog(parent);
@@ -247,7 +310,7 @@ const Table *caretTable(PageView *view) {
             return &table;
     return nullptr;
 }
-// Table borders: one width (0 for none) and colour for every line of the table.
+// Table borders: one width (0 for none), style and colour for every line of the table.
 void tableBorderDialog(PageView *view, QWidget *parent) {
     const auto *table = caretTable(view);
     if (!table)
@@ -267,6 +330,12 @@ void tableBorderDialog(PageView *view, QWidget *parent) {
     width->setSpecialValueText("No borders");
     width->setValue(border.width);
     form->addRow("Width", width);
+    auto *style = new QComboBox;
+    style->setObjectName("borderStyle");
+    style->setAccessibleName("Border style");
+    style->addItems({"Single", "Dashed", "Dotted", "Double"});
+    style->setCurrentIndex(static_cast<int>(border.style));
+    form->addRow("Style", style);
     auto *colour = new QPushButton;
     colour->setObjectName("borderColor");
     colour->setAccessibleName("Border colour");
@@ -292,6 +361,7 @@ void tableBorderDialog(PageView *view, QWidget *parent) {
     if (dialog.exec() != QDialog::Accepted)
         return;
     border.width = width->value();
+    border.style = static_cast<BorderStyle>(style->currentIndex());
     view->setTableBorder(border);
 }
 // Cell shading: a colour for the selected cells.
@@ -310,7 +380,8 @@ void cellShadingDialog(PageView *view, QWidget *parent) {
     if (dialog.exec() == QDialog::Accepted && dialog.selectedColor().isValid())
         view->shadeCells(dialog.selectedColor().rgb());
 }
-// Header and footer: left/centre/right text for each, page number fields, first page option.
+// Header and footer: left/centre/right text for each (and for even pages), page number
+// fields, first page and odd/even options.
 void headerFooterDialog(PageView *view, QWidget *parent) {
     QDialog dialog(parent);
     dialog.setWindowTitle("Header and footer");
@@ -321,15 +392,34 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
     for (int column = 0; column < 3; ++column)
         layout->addWidget(new QLabel(columns[column]), 0, column + 1);
     std::vector<QLineEdit *> edits;
+    std::vector<QWidget *> evenRows;  // enabled with different odd and even pages
+    std::vector<QWidget *> firstRows; // enabled with a different first page
     QLineEdit *focused = nullptr;
     int row = 1;
-    for (auto [name, band] : {std::pair{"Header", &page.header}, std::pair{"Footer", &page.footer}}) {
-        layout->addWidget(new QLabel(name), row, 0);
+    struct BandRow {
+        const char *label, *id;
+        PageBand *band;
+    };
+    for (auto [name, id, band] : {BandRow{"Header", "header", &page.header},
+                                  BandRow{"Footer", "footer", &page.footer},
+                                  BandRow{"Even-page header", "evenHeader", &page.evenHeader},
+                                  BandRow{"Even-page footer", "evenFooter", &page.evenFooter},
+                                  BandRow{"First-page header", "firstHeader", &page.firstHeader},
+                                  BandRow{"First-page footer", "firstFooter", &page.firstFooter}}) {
+        auto *label = new QLabel(name);
+        layout->addWidget(label, row, 0);
+        auto &group = band == &page.firstHeader || band == &page.firstFooter ? firstRows
+                                                                             : evenRows;
+        const bool optional = band != &page.header && band != &page.footer;
+        if (optional)
+            group.push_back(label);
         const std::u16string *texts[] = {&band->left, &band->center, &band->right};
         for (int column = 0; column < 3; ++column) {
             auto *edit = new QLineEdit(QString::fromStdU16String(*texts[column]));
-            edit->setObjectName(QString(name).toLower() + columns[column]);
+            edit->setObjectName(QString(id) + columns[column]);
             edit->setAccessibleName(QString(name) + " " + QString(columns[column]).toLower());
+            if (optional)
+                group.push_back(edit);
             edit->setMaxLength(500);
             edit->setMinimumWidth(150);
             layout->addWidget(edit, row, column + 1);
@@ -360,19 +450,40 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
                             "for example \"Page {PAGE} of {NUMPAGES}\".");
     hint->setWordWrap(true);
     layout->addWidget(hint, row++, 1, 1, 3);
-    auto *first = new QCheckBox("No header or footer on the first page");
+    auto *first = new QCheckBox("Different header and footer on the first page");
     first->setObjectName("differentFirstPage");
     first->setChecked(page.differentFirstPage);
     layout->addWidget(first, row++, 1, 1, 3);
+    auto *oddEven = new QCheckBox("Different headers and footers on even pages");
+    oddEven->setObjectName("differentOddEven");
+    oddEven->setChecked(page.differentOddEven);
+    layout->addWidget(oddEven, row++, 1, 1, 3);
+    auto enabler = [](std::vector<QWidget *> rows) {
+        return [rows](bool on) {
+            for (auto *widget : rows)
+                widget->setEnabled(on);
+        };
+    };
+    enabler(evenRows)(page.differentOddEven);
+    enabler(firstRows)(page.differentFirstPage);
+    QObject::connect(oddEven, &QCheckBox::toggled, &dialog, enabler(evenRows));
+    QObject::connect(first, &QCheckBox::toggled, &dialog, enabler(firstRows));
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons, row, 0, 1, 4);
     if (dialog.exec() != QDialog::Accepted)
         return;
-    std::u16string *targets[] = {&page.header.left, &page.header.center, &page.header.right,
-                                 &page.footer.left, &page.footer.center, &page.footer.right};
-    for (std::size_t i = 0; i < 6; ++i) {
+    std::u16string *targets[] = {&page.header.left,     &page.header.center,
+                                 &page.header.right,    &page.footer.left,
+                                 &page.footer.center,   &page.footer.right,
+                                 &page.evenHeader.left, &page.evenHeader.center,
+                                 &page.evenHeader.right, &page.evenFooter.left,
+                                 &page.evenFooter.center, &page.evenFooter.right,
+                                 &page.firstHeader.left, &page.firstHeader.center,
+                                 &page.firstHeader.right, &page.firstFooter.left,
+                                 &page.firstFooter.center, &page.firstFooter.right};
+    for (std::size_t i = 0; i < std::size(targets); ++i) {
         auto text = edits[i]->text().toStdU16String();
         for (auto &character : text)
             if (character < 0x20 || character == 0x7f || character == 0xfffc)
@@ -380,6 +491,7 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
         *targets[i] = text.find_first_not_of(u' ') == std::u16string::npos ? u"" : text;
     }
     page.differentFirstPage = first->isChecked();
+    page.differentOddEven = oddEven->isChecked();
     if (page != view->sectionPage())
         view->setPage(page);
 }
@@ -437,9 +549,32 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     // Text.
     auto *bold = create("bold", "Bold", "Format", toggle(&CharacterStyle::bold), "Ctrl+B");
     auto *italic = create("italic", "Italic", "Format", toggle(&CharacterStyle::italic), "Ctrl+I");
-    auto *underline =
-        create("underline", "Underline", "Format", toggle(&CharacterStyle::underline), "Ctrl+U");
+    auto *underline = create("underline", "Underline", "Format", [view] {
+        const bool value = !view->typingStyle().underline;
+        view->format([value](auto &s) {
+            s.underline = value;
+            s.underlineStyle = UnderlineStyle::Single;
+        });
+    }, "Ctrl+U");
+    // Word's underline styles; each turns the underline on.
+    for (auto [id, text, value] :
+         {std::tuple{"underlineDouble", "Double", UnderlineStyle::Double},
+          std::tuple{"underlineThick", "Thick", UnderlineStyle::Thick},
+          std::tuple{"underlineDotted", "Dotted", UnderlineStyle::Dotted},
+          std::tuple{"underlineDashed", "Dashed", UnderlineStyle::Dashed},
+          std::tuple{"underlineWavy", "Wavy", UnderlineStyle::Wavy}})
+        create(id, QString("Underline: ") + text, "Format", [view, value] {
+            view->format([value](auto &s) {
+                s.underline = true;
+                s.underlineStyle = value;
+            });
+        })->setCheckable(true);
     auto *strike = create("strike", "Strikethrough", "Format", toggle(&CharacterStyle::strike));
+    // Shown in capitals; the text itself is kept as typed. All caps has Word's shortcut;
+    // Word's small caps one (Ctrl+Shift+K) is the link command's here.
+    create("caps", "All caps", "Format", toggle(&CharacterStyle::caps), "Ctrl+Shift+A")
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
+    create("smallCaps", "Small caps", "Format", toggle(&CharacterStyle::smallCaps));
     auto baseline = [view](TextBaseline target) {
         return [view, target] {
             const auto value = view->typingStyle().baseline == target ? TextBaseline::Normal : target;
@@ -472,6 +607,8 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     get("highlight")->setIconText("ab");
     get("superscript")->setIconText(QString::fromUtf8("x²"));
     get("subscript")->setIconText(QString::fromUtf8("x₂"));
+    get("caps")->setIconText("AA");
+    get("smallCaps")->setIconText(QString::fromUtf8("Aᴀ"));
     get("fontColor")->setIconText("A");
     get("clearFormatting")->setIconText("A×");
 
@@ -479,19 +616,29 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     auto list = [view](ListKind kind) {
         return [view, kind] {
             const auto value = selectedList(view, kind) ? ListKind::None : kind;
-            view->formatParagraph([value](auto &f) { f.list = value; });
+            view->formatParagraph([value](auto &f) {
+                f.list = value;
+                f.listId = 0; // Wordforge's own list of that kind
+            });
         };
     };
     create("bullets", "Bulleted list", "Paragraph", list(ListKind::Bullet));
     create("numbering", "Numbered list", "Paragraph", list(ListKind::Decimal));
     create("decreaseIndent", "Decrease indent", "Paragraph", [view] {
         view->formatParagraph([](auto &p) {
+            // A list paragraph moves up a level too, as in Word.
+            if (p.list != ListKind::None && p.indentLeft > 0 && p.listLevel > 0)
+                --p.listLevel;
             p.indentLeft = std::max(0.0, p.indentLeft - 18);
             p.indentFirstLine = std::max(p.indentFirstLine, -p.indentLeft);
         });
     });
     create("increaseIndent", "Increase indent", "Paragraph", [view] {
-        view->formatParagraph([](auto &p) { p.indentLeft += 18; });
+        view->formatParagraph([](auto &p) {
+            p.indentLeft += 18;
+            if (p.list != ListKind::None && p.listLevel + 1 < listLevels)
+                ++p.listLevel;
+        });
     });
     const QStringList alignments{"Left", "Center", "Right", "Justify"};
     for (int index = 0; index < 4; ++index)
@@ -666,7 +813,9 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
                                    std::tuple{"marginsNormal", "Margins: normal (1 in)", 72.0},
                                    std::tuple{"marginsModerate", "Margins: moderate (0.75 in)", 54.0},
                                    std::tuple{"marginsNarrow", "Margins: narrow (0.5 in)", 36.0}})
-        create(id, text, "Page", page([value](auto &p) { p.margin = value; }));
+        create(id, text, "Page", page([value](auto &p) { p.setMargins(value); }));
+    create("marginsCustom", "Margins: custom…", "Page", [this, view] { marginsDialog(view, window_); })
+        ->setIconText("Custom margins");
     for (bool landscape : {false, true})
         create(landscape ? "landscape" : "portrait",
                landscape ? "Orientation: landscape" : "Orientation: portrait", "Page",
@@ -707,7 +856,7 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
         view->setZoom((view->viewport()->width() - 64) / (view->sectionPage().width * 96 / 72));
     });
 
-    for (const auto &id : {"bold", "italic", "underline", "strike", "superscript", "subscript", "highlight", "bullets",
+    for (const auto &id : {"bold", "italic", "underline", "strike", "caps", "smallCaps", "superscript", "subscript", "highlight", "bullets",
                            "numbering", "alignLeft", "alignCenter", "alignRight",
                            "alignJustify", "styleNormal",
                            "styleTitle", "styleHeading1", "styleHeading2", "lineSpacing1",
@@ -735,7 +884,15 @@ void Commands::sync() {
     get("bold")->setChecked(s.bold);
     get("italic")->setChecked(s.italic);
     get("underline")->setChecked(s.underline);
+    for (auto [id, value] : {std::pair{"underlineDouble", UnderlineStyle::Double},
+                             std::pair{"underlineThick", UnderlineStyle::Thick},
+                             std::pair{"underlineDotted", UnderlineStyle::Dotted},
+                             std::pair{"underlineDashed", UnderlineStyle::Dashed},
+                             std::pair{"underlineWavy", UnderlineStyle::Wavy}})
+        get(id)->setChecked(s.underline && s.underlineStyle == value);
     get("strike")->setChecked(s.strike);
+    get("caps")->setChecked(s.caps);
+    get("smallCaps")->setChecked(s.smallCaps);
     get("superscript")->setChecked(s.baseline == TextBaseline::Superscript);
     get("subscript")->setChecked(s.baseline == TextBaseline::Subscript);
     get("highlight")->setChecked(s.highlight != 0);
@@ -767,7 +924,7 @@ void Commands::sync() {
     const auto page = view_->sectionPage();
     get("decreaseIndent")->setEnabled(p.indentLeft > 0);
     get("increaseIndent")
-        ->setEnabled(page.width - 2 * page.margin - p.indentLeft -
+        ->setEnabled(page.contentWidth() - p.indentLeft -
                              std::max(0.0, p.indentFirstLine) - p.indentRight -
                              (p.list == ListKind::None ? 0 : 18) >=
                          54 &&

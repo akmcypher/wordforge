@@ -31,6 +31,12 @@ jobs:
             snapd squashfs-tools xkb-data libx11-data
       - name: Build pinned Skia, application and tests
         run: bash tools/build-linux.sh
+      - name: Word fidelity framework tests and DOCX matrix check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fidelity"
+          "$RUNNER_TEMP/fidelity/bin/pip" install --only-binary=:all: pymupdf==2.2 numpy==2.5.5
+          "$RUNNER_TEMP/fidelity/bin/python" tools/fidelity/matrix.py check
+          "$RUNNER_TEMP/fidelity/bin/python" -m unittest discover -s tools/fidelity -p "test_*.py" -v
       - name: Package unsigned Snap preview
         run: |
           python3 tools/package-snap.py --build-dir "$HOME/wordforge-build" \

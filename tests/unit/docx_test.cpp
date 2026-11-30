@@ -1,4 +1,5 @@
 #include "core/formats/docx.hpp"
+#include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
 #include <filesystem>
@@ -234,26 +235,26 @@ TEST(Tabs, DocxRetainsAlignedStopsAndLeaders) {
 }
 TEST(Docx, ExportsRealRectangularTablesWithMultipleParagraphsAndImages) {
     Document document;
-    document.page = {612, 792, 36};
+    document.page = wf::PageStyle::uniform(612, 792, 36);
     document.tables = {{10, 2, 2}};
     document.paragraphs = {Paragraph{1}, Paragraph{2}, Paragraph{3}, Paragraph{4},
                            Paragraph{5}, Paragraph{6}, Paragraph{7}};
-    document.paragraphs[0].runs = {{u"before", {}}};
+    document.paragraphs.edit(0).runs = {{u"before", {}}};
     for (std::size_t index = 1; index <= 5; ++index) {
         const auto cell = index < 3 ? 0 : index - 2;
-        document.paragraphs[index].cell = TableCell{10, cell / 2, cell % 2};
-        document.paragraphs[index].runs = {{u"cell", {}}};
+        document.paragraphs.edit(index).cell = TableCell{10, cell / 2, cell % 2};
+        document.paragraphs.edit(index).runs = {{u"cell", {}}};
     }
-    document.paragraphs[1].runs[0].style.bold = true;
-    document.paragraphs[2].runs = {{u"second paragraph", {}}};
-    document.paragraphs[6].runs = {{u"after", {}}};
+    document.paragraphs.edit(1).runs[0].style.bold = true;
+    document.paragraphs.edit(2).runs = {{u"second paragraph", {}}};
+    document.paragraphs.edit(6).runs = {{u"after", {}}};
     const auto path =
         std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures/red-blue.png";
     std::ifstream file(path, std::ios::binary);
     ASSERT_TRUE(file.good());
     const std::string png((std::istreambuf_iterator<char>(file)), {});
     document.images.emplace(11, std::make_shared<const ImageResource>(ImageResource{4, 2, png}));
-    document.paragraphs[2].runs.push_back(Run::fromImage({11, 72, 36, "cell picture"}));
+    document.paragraphs.edit(2).runs.push_back(Run::fromImage({11, 72, 36, "cell picture"}));
     document.nextId = 12;
     adoptStyles(document); // hand-built formatting is direct formatting
     const auto parts = opc::read(serializeDocx(document));
@@ -311,7 +312,8 @@ TEST(Docx, ImportsIndependentPythonDocxFixture) {
     EXPECT_TRUE(imported.document.paragraphs[0].runs[1].style.italic);
     EXPECT_EQ(imported.document.paragraphs[0].runs[0].style.family, "DejaVu Serif");
     EXPECT_EQ(imported.document.paragraphs[1].list, ListKind::Decimal);
-    EXPECT_EQ(imported.document.page.margin, 36);
+    EXPECT_TRUE(imported.document.page.uniformMargins());
+    EXPECT_EQ(imported.document.page.marginTop, 36);
 }
 TEST(Docx, RoundTripsUnicodeFormattingListsAndPageGeometry) {
     Editor editor;
@@ -333,8 +335,8 @@ TEST(Docx, RoundTripsUnicodeFormattingListsAndPageGeometry) {
         p.spaceAfter = 10;
         p.lineSpacing = 1.5;
     });
-    editor.document.paragraphs[1].pageBreakBefore = true;
-    editor.document.page = {612, 792, 36};
+    editor.document.paragraphs.edit(1).pageBreakBefore = true;
+    editor.document.page = wf::PageStyle::uniform(612, 792, 36);
     const auto bytes = serializeDocx(editor.document);
     EXPECT_EQ(bytes.substr(0, 2), "PK");
     const auto imported = parseDocx(bytes);
@@ -342,10 +344,15 @@ TEST(Docx, RoundTripsUnicodeFormattingListsAndPageGeometry) {
     EXPECT_TRUE(imported.warnings.empty());
     EXPECT_EQ(document.text(), editor.document.text());
     EXPECT_EQ(document.paragraphs[0].runs[0].style, editor.document.paragraphs[0].runs[0].style);
-    EXPECT_EQ(static_cast<const ParagraphFormat &>(document.paragraphs[1]),
-              static_cast<const ParagraphFormat &>(editor.document.paragraphs[1]));
+    // Wordforge's own list comes back as a Word list with the same levels.
+    auto listed = static_cast<ParagraphFormat>(document.paragraphs[1]);
+    ASSERT_NE(document.list(listed.listId), nullptr);
+    EXPECT_EQ(document.list(listed.listId)->levels[0], builtinListLevel(ListKind::Decimal, 0));
+    listed.listId = 0;
+    EXPECT_EQ(listed, static_cast<const ParagraphFormat &>(editor.document.paragraphs[1]));
     EXPECT_EQ(document.page.width, 612);
-    EXPECT_EQ(document.page.margin, 36);
+    EXPECT_TRUE(document.page.uniformMargins());
+    EXPECT_EQ(document.page.marginTop, 36);
 }
 TEST(Docx, ResolvesRelationshipsNamespacesAndInheritedStyles) {
     opc::Parts parts{
@@ -415,9 +422,14 @@ TEST(Docx, RejectsBrokenPackagesAndReportsUnsupportedContent) {
                                  "main'><w:body><w:p><w:bookmarkStart w:id='1' "
                                  "w:name='chapter'/><w:r><w:t>kept</w:t></w:r><w:bookmarkEnd "
                                  "w:id='1'/></w:p></w:body></w:document>";
-    EXPECT_FALSE(parseDocx(opc::write(parts)).warnings.empty());
+    const auto bookmarked = parseDocx(opc::write(parts));
+    EXPECT_TRUE(bookmarked.warnings.empty());
+    ASSERT_EQ(bookmarked.document.bookmarks.size(), 1u);
+    EXPECT_EQ(bookmarked.document.bookmarks[0].name, "chapter");
+    ASSERT_TRUE(bookmarked.document.bookmarks[0].end);
+    EXPECT_EQ(bookmarked.document.bookmarks[0].end->offset, 4u);
 }
-TEST(Docx, InheritsDefaultTrueStylesAndNumberingAndWarnsForCustomLabels) {
+TEST(Docx, InheritsDefaultTrueStylesAndNumberingWithCustomLabels) {
     auto parts = opc::read(serializeDocx(Document{}));
     parts["word/styles.xml"] =
         "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:style "
@@ -437,7 +449,10 @@ TEST(Docx, InheritsDefaultTrueStylesAndNumberingAndWarnsForCustomLabels) {
     const auto imported = parseDocx(opc::write(parts));
     EXPECT_TRUE(imported.document.paragraphs[0].runs[0].style.bold);
     EXPECT_EQ(imported.document.paragraphs[0].list, ListKind::Decimal);
-    EXPECT_FALSE(imported.warnings.empty());
+    EXPECT_TRUE(imported.warnings.empty()) << imported.warnings.front();
+    const auto *list = imported.document.list(imported.document.paragraphs[0].listId);
+    ASSERT_NE(list, nullptr);
+    EXPECT_EQ(list->levels[0].text, u"Article %1:");
 }
 TEST(Docx, RejectsDuplicateZipNamesOversizeInputAndCyclicStyles) {
     auto duplicate = opc::write({{"a.xml", "first"}, {"b.xml", "second"}});
@@ -494,7 +509,7 @@ TEST(Docx, ExportsInlinePictureMediaRelationshipsAndGeometry) {
     Document document;
     document.images.emplace(2, std::make_shared<const ImageResource>(ImageResource{4, 2, png}));
     document.nextId = 3;
-    document.paragraphs[0].runs = {{u"before", {}},
+    document.paragraphs.edit(0).runs = {{u"before", {}},
                                    Run::fromImage({2, 72, 36, "red & blue"}),
                                    Run::fromImage({2, 36, 18, "second"}),
                                    {u"after", {}}};
@@ -537,12 +552,12 @@ TEST(Docx, OmitsUnreferencedImageMediaAndRelationships) {
     auto resource = std::make_shared<const ImageResource>(ImageResource{4, 2, png});
     document.images = {{2, resource}, {3, resource}};
     document.nextId = 4;
-    document.paragraphs[0].runs = {Run::fromImage({2, 72, 36, "live"})};
+    document.paragraphs.edit(0).runs = {Run::fromImage({2, 72, 36, "live"})};
     auto parts = opc::read(serializeDocx(document));
     EXPECT_TRUE(parts.contains("word/media/image2.png"));
     EXPECT_FALSE(parts.contains("word/media/image3.png"));
     EXPECT_EQ(parts.at("word/_rels/document.xml.rels").find("image3"), std::string::npos);
-    document.paragraphs[0].runs = {{u"deleted picture", {}}};
+    document.paragraphs.edit(0).runs = {{u"deleted picture", {}}};
     parts = opc::read(serializeDocx(document));
     for (const auto &[name, data] : parts)
         EXPECT_FALSE(name.starts_with("word/media/"));
@@ -809,7 +824,7 @@ TEST(Docx, ImportsPicturesConvertingOtherFormatsAndFittingThePage) {
     const auto *picture = runs[1].image();
     ASSERT_NE(picture, nullptr);
     EXPECT_EQ(picture->description, "A photo");
-    const double content = plain.page.width - 2 * plain.page.margin;
+    const double content = plain.page.contentWidth();
     EXPECT_LE(picture->width, content);
     EXPECT_NEAR(picture->width / picture->height, 2.0, 0.01); // aspect ratio kept
     EXPECT_EQ(plain.images.at(picture->resourceId)->png, png);
@@ -913,7 +928,10 @@ TEST(Docx, ImportsWordHeadersAndFootersWithComplexFields) {
             imported.warnings.begin(), imported.warnings.end(),
                            [&](const auto &warning) { return warning.find(text) != std::string::npos; });
     };
-    EXPECT_TRUE(warned("even-page"));
+    // Without Word's even-page switch in the settings, its even-page header isn't used.
+    EXPECT_FALSE(warned("even-page"));
+    EXPECT_FALSE(page.differentOddEven);
+    EXPECT_TRUE(page.evenHeader.empty());
     EXPECT_TRUE(warned("Pictures and tables in headers"));
     EXPECT_FALSE(warned("Section features"));
     EXPECT_NO_THROW(validateDocument(imported.document));
@@ -1053,7 +1071,16 @@ TEST(Docx, KeepsDocumentPropertiesThemeSettingsAndCustomXmlThroughEditsAndSave) 
     // Reopening keeps the same parts.
     const auto again = parseDocx(opc::write(saved));
     ASSERT_TRUE(again.document.preserved);
-    EXPECT_EQ(*again.document.preserved, *document.preserved);
+    // (The kept style properties shrink to the styles Wordforge saved, so they're compared
+    // in their own test.)
+    auto withoutStyleProperties = [](PreservedPackage package) {
+        std::erase_if(package.parts, [](const PreservedPart &part) {
+            return part.path == "wordforge/style-properties.xml";
+        });
+        return package;
+    };
+    EXPECT_EQ(withoutStyleProperties(*again.document.preserved),
+              withoutStyleProperties(*document.preserved));
     EXPECT_EQ(again.document.paragraphs[0].text().substr(0, 8), u"Edited. ");
 }
 TEST(Docx, NamesDroppedPartsAndKeepsOnlyCompleteOnes) {
@@ -1103,7 +1130,9 @@ TEST(Docx, NamesDroppedPartsAndKeepsOnlyCompleteOnes) {
     const auto *settings = keptPart(imported.document, "word/settings.xml");
     ASSERT_NE(settings, nullptr);
     EXPECT_EQ(settings->data.find("footnotePr"), std::string::npos);
-    EXPECT_EQ(settings->data.find("evenAndOddHeaders"), std::string::npos);
+    // The even-page switch is kept, and rewritten on saving from the page settings.
+    EXPECT_NE(settings->data.find("evenAndOddHeaders"), std::string::npos);
+    EXPECT_TRUE(imported.document.page.differentOddEven);
     EXPECT_NE(settings->data.find("defaultTabStop"), std::string::npos);
     EXPECT_FALSE(keptPart(imported.document, "word/theme/theme1.xml"));
     std::string named;
@@ -1365,7 +1394,17 @@ TEST(Docx, TableBordersAndShadingBothWays) {
     const auto fromWord = parseDocx(opc::write(word));
     ASSERT_EQ(fromWord.document.tables.size(), 1u);
     const auto &table = fromWord.document.tables[0];
-    EXPECT_EQ(table.border, (TableBorder{1, 0xff000000}));
+    // Each side as Word draws it: the table's top line and inside lines, and the second
+    // cell's own top line. No sides are set elsewhere, so the table's default is none.
+    EXPECT_EQ(table.border.width, 0);
+    const TableBorder dashed{1, 0xff000000, BorderStyle::Dashed}, single{0.5, 0xff000000};
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Top), dashed);
+    EXPECT_EQ(table.borderAt(1, 0, CellSide::Top), dashed); // the merged cell's
+    EXPECT_EQ(table.borderAt(0, 1, CellSide::Top), single);
+    EXPECT_EQ(table.borderAt(0, 1, CellSide::Bottom), dashed);
+    EXPECT_EQ(table.borderAt(1, 1, CellSide::Top), dashed);
+    EXPECT_EQ(table.borderAt(1, 1, CellSide::Bottom).width, 0);
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Right).width, 0);
     ASSERT_EQ(table.shading.size(), 1u);
     EXPECT_EQ(table.shading[0], (CellShading{0, 0, 0xff00ff00}));
     auto warned = [&](const char *text) {
@@ -1373,9 +1412,67 @@ TEST(Docx, TableBordersAndShadingBothWays) {
             fromWord.warnings.begin(), fromWord.warnings.end(),
                            [&](const auto &warning) { return warning.find(text) != std::string::npos; });
     };
-    EXPECT_TRUE(warned("single lines"));
-    EXPECT_TRUE(warned("single cells"));
+    EXPECT_FALSE(warned("single lines")); // dashed lines are drawn as such
+    EXPECT_FALSE(warned("single cells"));
     EXPECT_FALSE(warned("shading"));
+}
+TEST(CellBorders, WordDiagonalCellBordersRoundTrip) {
+    const auto word = wordDocument(
+        "<w:tbl><w:tblPr><w:tblBorders><w:top w:val='single' w:sz='4'/></w:tblBorders></w:tblPr>"
+        "<w:tr><w:tc><w:tcPr><w:tcBorders><w:tl2br w:val='single' w:sz='8' w:color='FF0000'/>"
+        "</w:tcBorders></w:tcPr><w:p/></w:tc>"
+        "<w:tc><w:tcPr><w:tcBorders><w:tr2bl w:val='dashed' w:sz='4'/><w:tl2br w:val='nil'/>"
+        "</w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>");
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::DiagonalDown), (TableBorder{1, 0xffff0000}));
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::DiagonalUp).width, 0);
+    EXPECT_EQ(table.borderAt(0, 1, CellSide::DiagonalUp),
+              (TableBorder{0.5, 0xff000000, BorderStyle::Dashed}));
+    EXPECT_EQ(table.borderAt(0, 1, CellSide::DiagonalDown).width, 0);
+    // Diagonals don't change the sides.
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Top), (TableBorder{0.5, 0xff000000}));
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Left).width, 0);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/document.xml").find("w:tl2br"), std::string::npos);
+    EXPECT_NE(saved.at("word/document.xml").find("w:tr2bl"), std::string::npos);
+    const auto again = parseDocx(opc::write(saved)).document.tables.at(0);
+    EXPECT_EQ(again.cellBorders, table.cellBorders);
+}
+TEST(CellBorders, WordDashedDottedAndDoubleLinesRoundTrip) {
+    const auto word = wordDocument(
+        "<w:tbl><w:tblPr><w:tblBorders><w:top w:val='double' w:sz='4' w:color='FF0000'/>"
+        "<w:left w:val='dotted' w:sz='8'/><w:bottom w:val='dashSmallGap' w:sz='8'/>"
+        "<w:right w:val='single' w:sz='8'/></w:tblBorders></w:tblPr>"
+        "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>");
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &table = imported.document.tables.at(0);
+    // A double line covers both lines and the gap: three times Word's size.
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Top),
+              (TableBorder{1.5, 0xffff0000, BorderStyle::Double}));
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Left).style, BorderStyle::Dotted);
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Bottom).style, BorderStyle::Dashed);
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Right).style, BorderStyle::Single);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    pugi::xml_document body;
+    ASSERT_TRUE(body.load_string(saved.at("word/document.xml").c_str()));
+    const auto top = body.select_node("//w:tcBorders/w:top|//w:tblBorders/w:top").node();
+    EXPECT_STREQ(top.attribute("w:val").value(), "double");
+    EXPECT_STREQ(top.attribute("w:sz").value(), "4");
+    const auto again = parseDocx(opc::write(saved)).document.tables.at(0);
+    for (const auto side : {CellSide::Top, CellSide::Right, CellSide::Bottom, CellSide::Left})
+        EXPECT_EQ(again.borderAt(0, 0, side), table.borderAt(0, 0, side));
+
+    // Styles Wordforge doesn't draw still warn.
+    const auto wavy = parseDocx(opc::write(wordDocument(
+        "<w:tbl><w:tblPr><w:tblBorders><w:top w:val='wave' w:sz='8'/></w:tblBorders></w:tblPr>"
+        "<w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>")));
+    ASSERT_EQ(wavy.warnings.size(), 1u);
+    EXPECT_NE(wavy.warnings[0].find("single lines"), std::string::npos);
 }
 
 TEST(Docx, WordPageAndSectionBreaksStartNewPages) {
@@ -1571,8 +1668,8 @@ TEST(Docx, WordHeadingStylesAndThemeColoursSurviveARoundTrip) {
 
     // A colour changed in Wordforge drops the theme reference.
     auto changed = document;
-    changed.paragraphs[1].runs.front().style.color = 0xff00aa00;
-    changed.paragraphs[1].runs.front().direct |= ColorField;
+    changed.paragraphs.edit(1).runs.front().style.color = 0xff00aa00;
+    changed.paragraphs.edit(1).runs.front().direct |= ColorField;
     const auto plain = opc::read(serializeDocx(changed)).at("word/document.xml");
     EXPECT_EQ(plain.find("accent2"), std::string::npos);
     EXPECT_NE(plain.find("00AA00"), std::string::npos);
@@ -1746,4 +1843,654 @@ TEST(Docx, SectionsWithOrientationAndColumnsBothWays) {
     EXPECT_GT(imported.document.page.width, imported.document.page.height);
     for (const auto &warning : imported.warnings)
         EXPECT_EQ(warning.find("Section"), std::string::npos) << warning;
+}
+TEST(Docx, AppliesWordTableStylesToCellShadingTextAndSpacing) {
+    // A style like Word's "Grid Table 4": blue header row with white bold text, banded
+    // rows, grey borders and no space after cell paragraphs; based on a style that sets
+    // the space after.
+    const std::string styles =
+        "<w:style w:type='table' w:styleId='Base'><w:name w:val='Base'/>"
+        "<w:pPr><w:spacing w:after='120'/></w:pPr></w:style>"
+        "<w:style w:type='table' w:styleId='GridTable4'><w:name w:val='Grid Table 4'/>"
+        "<w:basedOn w:val='Base'/><w:pPr><w:spacing w:after='0' w:line='240' "
+        "w:lineRule='auto'/></w:pPr>"
+        "<w:tblPr><w:tblStyleRowBandSize w:val='1'/><w:tblBorders>"
+        "<w:top w:val='single' w:sz='4' w:color='8EAADB'/><w:bottom w:val='single' w:sz='4' "
+        "w:color='8EAADB'/><w:insideH w:val='single' w:sz='4' w:color='8EAADB'/></w:tblBorders>"
+        "</w:tblPr>"
+        "<w:tblStylePr w:type='firstRow'><w:rPr><w:b/><w:color w:val='FFFFFF'/></w:rPr>"
+        "<w:tcPr><w:shd w:val='clear' w:color='auto' w:fill='4472C4'/></w:tcPr></w:tblStylePr>"
+        "<w:tblStylePr w:type='band1Horz'><w:tcPr><w:shd w:val='clear' w:color='auto' "
+        "w:fill='D9E2F3'/></w:tcPr></w:tblStylePr>"
+        "<w:tblStylePr w:type='firstCol'><w:rPr><w:i/></w:rPr></w:tblStylePr></w:style>"
+        "<w:style w:type='table' w:default='1' w:styleId='TableNormal'>"
+        "<w:name w:val='Normal Table'/></w:style>";
+    auto row = [](const char *a, const char *b) {
+        return std::string("<w:tr>") + cell(a) + cell(b) + "</w:tr>";
+    };
+    const auto body =
+        "<w:tbl><w:tblPr><w:tblStyle w:val='GridTable4'/><w:tblLook w:firstRow='1' "
+        "w:lastRow='0' w:firstColumn='0' w:lastColumn='0' w:noHBand='0' w:noVBand='1'/>"
+        "</w:tblPr><w:tblGrid><w:gridCol w:w='3000'/><w:gridCol w:w='3000'/></w:tblGrid>" +
+        row("Site", "Value") + row("North", "8") + row("Mill", "7") +
+        "<w:tr>" + cell("Delta", "<w:tcPr><w:shd w:val='clear' w:fill='FFEEDD'/></w:tcPr>") +
+        cell("6") + "</w:tr></w:tbl>"
+        "<w:p/><w:tbl><w:tblPr><w:tblLook w:val='04A0'/></w:tblPr><w:tr>" + cell("plain") +
+        "</w:tr></w:tbl>";
+    auto parts = wordDocument(body);
+    auto &styleXml = parts["word/styles.xml"];
+    styleXml.insert(styleXml.rfind("</w:styles>"), styles);
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty()) << imported.warnings.front();
+    const auto &document = imported.document;
+    ASSERT_EQ(document.tables.size(), 2u);
+    const auto &table = document.tables[0];
+    EXPECT_EQ(table.fillAt(0, 0), 0xff4472c4u); // header row
+    EXPECT_EQ(table.fillAt(0, 1), 0xff4472c4u);
+    EXPECT_EQ(table.fillAt(1, 0), 0xffd9e2f3u); // first band
+    EXPECT_EQ(table.fillAt(2, 1), 0u);          // second band
+    EXPECT_EQ(table.fillAt(3, 0), 0xffffeeddu); // the cell's own shading wins
+    EXPECT_EQ(table.fillAt(3, 1), 0xffd9e2f3u);
+    EXPECT_DOUBLE_EQ(table.border.width, 0.5);
+    EXPECT_EQ(table.border.color, 0xff8eaadbu);
+    // The default table style has no borders, so neither does a table without a style.
+    EXPECT_DOUBLE_EQ(document.tables[1].border.width, 0);
+    auto at = [&](std::size_t row, std::size_t column) -> const Paragraph & {
+        for (const auto &p : document.paragraphs)
+            if (p.cell && p.cell->tableId == table.id && p.cell->row == row &&
+                p.cell->column == column)
+                return p;
+        throw std::runtime_error("missing cell");
+    };
+    EXPECT_TRUE(at(0, 0).runs[0].style.bold);
+    EXPECT_EQ(at(0, 0).runs[0].style.color, 0xffffffffu);
+    EXPECT_FALSE(at(1, 0).runs[0].style.bold);
+    EXPECT_FALSE(at(1, 0).runs[0].style.italic); // firstColumn is off in tblLook
+    EXPECT_DOUBLE_EQ(at(1, 0).spaceAfter, 0);
+    // Saved as direct formatting, it survives a round trip.
+    const auto again = parseDocx(serializeDocx(document)).document;
+    EXPECT_EQ(again.tables[0].fillAt(0, 0), 0xff4472c4u);
+    EXPECT_EQ(again.tables[0].fillAt(1, 1), 0xffd9e2f3u);
+    for (const auto &p : again.paragraphs)
+        if (p.cell && p.cell->tableId == again.tables[0].id && p.cell->row == 0) {
+            EXPECT_TRUE(p.runs[0].style.bold);
+            EXPECT_EQ(p.runs[0].style.color, 0xffffffffu);
+        }
+}
+TEST(Docx, KeepsWordStyleDefaultsWithoutWarningAndSavesThemBack) {
+    // What Word writes into every document: kerning and ligatures in the defaults, outline
+    // levels on headings, a document grid without a type, and in some styles spacing
+    // options Wordforge doesn't show yet.
+    auto parts = wordDocument(
+        "<w:p><w:pPr><w:pStyle w:val='Chapter'/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Body</w:t></w:r></w:p>"
+        "<w:sectPr><w:pgSz w:w='11906' w:h='16838'/><w:pgMar w:top='1440' w:right='1440' "
+        "w:bottom='1440' w:left='1440'/><w:docGrid w:linePitch='360'/></w:sectPr>");
+    auto &styles = parts["word/styles.xml"];
+    const auto open = styles.find('>', styles.find("<w:styles")) ;
+    styles.insert(open, " xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' "
+                        "xmlns:w14='http://schemas.microsoft.com/office/word/2010/wordml' "
+                        "mc:Ignorable='w14'");
+    const auto defaults = styles.find("</w:rPr>", styles.find("<w:rPrDefault>"));
+    ASSERT_NE(defaults, std::string::npos);
+    styles.insert(defaults, "<w:kern w:val='2'/><w14:ligatures w14:val='standardContextual'/>");
+    styles.insert(styles.rfind("</w:styles>"),
+                  "<w:style w:type='paragraph' w:styleId='Chapter'><w:name w:val='Chapter'/>"
+                  "<w:pPr><w:keepNext/><w:spacing w:before='240'/><w:outlineLvl w:val='0'/>"
+                  "</w:pPr><w:rPr><w:b/><w:kern w:val='32'/><w:sz w:val='32'/></w:rPr></w:style>"
+                  "<w:style w:type='paragraph' w:styleId='ListParagraph'><w:name w:val='List "
+                  "Paragraph'/><w:pPr><w:ind w:left='720'/><w:contextualSpacing/></w:pPr></w:style>");
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty()) << imported.warnings.front();
+    // Saved back into the same styles, in schema order and with their namespaces.
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_FALSE(saved.contains("wordforge/style-properties.xml"));
+    pugi::xml_document out;
+    ASSERT_TRUE(out.load_string(saved.at("word/styles.xml").c_str()));
+    const auto root = out.document_element();
+    EXPECT_STREQ(root.attribute("mc:Ignorable").value(), "w14");
+    EXPECT_STREQ(root.attribute("xmlns:w14").value(),
+                 "http://schemas.microsoft.com/office/word/2010/wordml");
+    const auto rPrDefault = root.child("w:docDefaults").child("w:rPrDefault").child("w:rPr");
+    EXPECT_STREQ(rPrDefault.child("w:kern").attribute("w:val").value(), "2");
+    EXPECT_STREQ(rPrDefault.child("w14:ligatures").attribute("w14:val").value(),
+                 "standardContextual");
+    EXPECT_STREQ(rPrDefault.last_child().name(), "w14:ligatures");
+    auto style = [&](const char *id) {
+        for (auto node : root.children("w:style"))
+            if (std::string_view(node.attribute("w:styleId").value()) == id)
+                return node;
+        return pugi::xml_node{};
+    };
+    const auto heading = style("Chapter");
+    ASSERT_TRUE(heading);
+    EXPECT_STREQ(heading.child("w:pPr").child("w:outlineLvl").attribute("w:val").value(), "0");
+    // kern comes before sz in a run's properties.
+    const auto headingRun = heading.child("w:rPr");
+    EXPECT_TRUE(headingRun.child("w:kern"));
+    bool kernFirst = false;
+    for (auto node : headingRun.children()) {
+        if (std::string_view(node.name()) == "w:kern")
+            kernFirst = true;
+        if (std::string_view(node.name()) == "w:sz") {
+            EXPECT_TRUE(kernFirst);
+            break;
+        }
+    }
+    // A style that wasn't saved (List Paragraph is unused) takes its properties with it;
+    // the rest survive a second round trip.
+    const auto again = parseDocx(opc::write(saved));
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    const auto twice = opc::read(serializeDocx(again.document));
+    EXPECT_NE(twice.at("word/styles.xml").find("w:outlineLvl"), std::string::npos);
+    EXPECT_NE(twice.at("word/styles.xml").find("w14:ligatures"), std::string::npos);
+}
+TEST(Docx, WarnsAboutKeptStyleOptionsThatAreNotShown) {
+    auto parts = wordDocument("<w:p><w:pPr><w:pStyle w:val='ListParagraph'/></w:pPr><w:r>"
+                              "<w:t>item</w:t></w:r></w:p>");
+    auto &styles = parts["word/styles.xml"];
+    styles.insert(styles.rfind("</w:styles>"),
+                  "<w:style w:type='paragraph' w:styleId='ListParagraph'><w:name w:val='List "
+                  "Paragraph'/><w:pPr><w:mirrorIndents/></w:pPr><w:rPr><w:emboss/>"
+                  "</w:rPr></w:style>");
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_EQ(imported.warnings,
+              (std::vector<std::string>{
+                  "Some paragraph options are kept but not shown: mirrorIndents",
+                  "Some character options are kept but not shown: emboss"}));
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/styles.xml").find("<w:mirrorIndents"), std::string::npos);
+    // A direct (not style) option is still dropped with the old warning.
+    const auto direct = parseDocx(opc::write(wordDocument(
+        "<w:p><w:pPr><w:mirrorIndents/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>")));
+    EXPECT_EQ(direct.warnings, (std::vector<std::string>{
+                                   "Some paragraph options are not supported: mirrorIndents"}));
+}
+TEST(Docx, ReadsShowsAndSavesContextualAndCharacterSpacing) {
+    auto parts = wordDocument(
+        "<w:p><w:pPr><w:pStyle w:val='ListParagraph'/></w:pPr><w:r><w:t>one</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:pStyle w:val='ListParagraph'/></w:pPr><w:r><w:t>two</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:contextualSpacing w:val='0'/></w:pPr><w:r><w:rPr><w:spacing "
+        "w:val='-10'/></w:rPr><w:t>three</w:t></w:r></w:p>");
+    auto &styles = parts["word/styles.xml"];
+    styles.insert(styles.rfind("</w:styles>"),
+                  "<w:style w:type='paragraph' w:styleId='ListParagraph'><w:name w:val='List "
+                  "Paragraph'/><w:pPr><w:spacing w:after='200'/><w:ind w:left='720'/>"
+                  "<w:contextualSpacing/></w:pPr><w:rPr><w:spacing w:val='40'/></w:rPr></w:style>");
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty()) << imported.warnings.front();
+    auto check = [](const Document &d) {
+        ASSERT_EQ(d.paragraphs.size(), 3u);
+        EXPECT_TRUE(d.paragraphs[0].contextualSpacing);
+        EXPECT_EQ(d.paragraphs[0].direct & ContextualSpacingField, 0);
+        EXPECT_DOUBLE_EQ(d.paragraphs[0].runs[0].style.spacing, 2);
+        EXPECT_FALSE(d.paragraphs[2].contextualSpacing);
+        EXPECT_NE(d.paragraphs[2].direct & ContextualSpacingField, 0);
+        EXPECT_DOUBLE_EQ(d.paragraphs[2].runs[0].style.spacing, -0.5);
+        const auto style = resolveStyle(d.styles, "ListParagraph");
+        EXPECT_TRUE(style.paragraph.contextualSpacing);
+        EXPECT_DOUBLE_EQ(style.character.spacing, 2);
+    };
+    check(imported.document);
+    const auto saved = opc::read(serializeDocx(imported.document));
+    pugi::xml_document body, out;
+    ASSERT_TRUE(body.load_string(saved.at("word/document.xml").c_str()));
+    ASSERT_TRUE(out.load_string(saved.at("word/styles.xml").c_str()));
+    // Schema order: w:contextualSpacing after w:ind, w:spacing (in a run) before w:sz.
+    auto before = [](pugi::xml_node parent, const char *first, const char *second) {
+        int a = -1, b = -1, n = 0;
+        for (auto node : parent.children()) {
+            if (std::string_view(node.name()) == first) a = n;
+            if (std::string_view(node.name()) == second) b = n;
+            ++n;
+        }
+        return a >= 0 && b >= 0 && a < b;
+    };
+    const auto ppr = body.select_node("//w:body/w:p[3]/w:pPr").node();
+    EXPECT_STREQ(ppr.child("w:contextualSpacing").attribute("w:val").value(), "0");
+    EXPECT_TRUE(before(ppr, "w:ind", "w:contextualSpacing"));
+    EXPECT_TRUE(before(ppr, "w:contextualSpacing", "w:jc"));
+    EXPECT_FALSE(body.select_node("//w:body/w:p[1]/w:pPr/w:contextualSpacing"));
+    const auto rpr = body.select_node("//w:body/w:p[3]/w:r/w:rPr").node();
+    EXPECT_STREQ(rpr.child("w:spacing").attribute("w:val").value(), "-10");
+    EXPECT_TRUE(before(rpr, "w:spacing", "w:sz"));
+    const auto list = out.select_node("//w:style[@w:styleId='ListParagraph']").node();
+    EXPECT_STREQ(list.child("w:pPr").child("w:contextualSpacing").attribute("w:val").value(), "1");
+    EXPECT_TRUE(before(list.child("w:pPr"), "w:ind", "w:contextualSpacing"));
+    EXPECT_STREQ(list.child("w:rPr").child("w:spacing").attribute("w:val").value(), "40");
+    check(parseDocx(opc::write(saved)).document);
+}
+TEST(Docx, ReadsWordListLevelsLabelsBulletsAndRestarts) {
+    auto item = [](const char *num, const char *level, const char *text) {
+        return std::string("<w:p><w:pPr><w:numPr><w:ilvl w:val='") + level +
+               "'/><w:numId w:val='" + num + "'/></w:numPr></w:pPr><w:r><w:t>" + text +
+               "</w:t></w:r></w:p>";
+    };
+    auto parts = wordDocument(item("1", "0", "one") + item("1", "1", "sub") +
+                              item("1", "1", "sub2") + item("1", "0", "two") +
+                              item("2", "0", "restart") + item("3", "0", "bullet") +
+                              "<w:p><w:r><w:t>body</w:t></w:r></w:p>" + item("1", "0", "three"));
+    parts["word/numbering.xml"] =
+        "<w:numbering xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:abstractNum w:abstractNumId='0'><w:multiLevelType w:val='hybridMultilevel'/>"
+        "<w:lvl w:ilvl='0'><w:start w:val='1'/><w:numFmt w:val='decimal'/>"
+        "<w:lvlText w:val='%1)'/><w:lvlJc w:val='left'/><w:pPr><w:ind w:left='720' "
+        "w:hanging='360'/></w:pPr></w:lvl>"
+        "<w:lvl w:ilvl='1'><w:start w:val='1'/><w:numFmt w:val='lowerLetter'/>"
+        "<w:lvlText w:val='%2)'/><w:lvlJc w:val='left'/><w:pPr><w:ind w:left='1440' "
+        "w:hanging='360'/></w:pPr></w:lvl></w:abstractNum>"
+        "<w:abstractNum w:abstractNumId='1'><w:lvl w:ilvl='0'><w:start w:val='1'/>"
+        "<w:numFmt w:val='bullet'/><w:lvlText w:val='\xef\x82\xb7'/><w:lvlJc w:val='left'/>"
+        "<w:pPr><w:ind w:left='720' w:hanging='360'/></w:pPr><w:rPr><w:rFonts "
+        "w:ascii='Symbol' w:hAnsi='Symbol' w:hint='default'/></w:rPr></w:lvl></w:abstractNum>"
+        "<w:num w:numId='1'><w:abstractNumId w:val='0'/></w:num>"
+        "<w:num w:numId='2'><w:abstractNumId w:val='0'/><w:lvlOverride w:ilvl='0'>"
+        "<w:startOverride w:val='5'/></w:lvlOverride></w:num>"
+        "<w:num w:numId='3'><w:abstractNumId w:val='1'/></w:num></w:numbering>";
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty()) << imported.warnings.front();
+    auto labels = [](const Document &d) {
+        ListNumbering numbering(d.lists);
+        std::vector<std::u16string> result;
+        for (const auto &p : d.paragraphs)
+            result.push_back(numbering.next(p.list, p.listId, p.listLevel, 0));
+        return result;
+    };
+    const std::vector<std::u16string> expected{u"1)", u"a)", u"b)", u"2)", u"5)",
+                                               u"•", u"", u"3)"};
+    EXPECT_EQ(labels(imported.document), expected);
+    EXPECT_EQ(imported.document.paragraphs[1].listLevel, 1);
+    EXPECT_EQ(imported.document.paragraphs[5].list, ListKind::Bullet);
+    // Saved and opened again: the same lists, levels and labels.
+    const auto saved = opc::read(serializeDocx(imported.document));
+    pugi::xml_document numbering;
+    ASSERT_TRUE(numbering.load_string(saved.at("word/numbering.xml").c_str()));
+    // Every abstract list comes before the first instance.
+    bool instance = false;
+    for (auto node : numbering.document_element().children()) {
+        if (std::string_view(node.name()) == "w:num")
+            instance = true;
+        else
+            EXPECT_FALSE(instance) << node.name();
+    }
+    const auto again = parseDocx(opc::write(saved));
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    EXPECT_EQ(labels(again.document), expected);
+}
+TEST(Docx, WarnsOnlyForListOptionsThatAreApproximated) {
+    auto parts = wordDocument(
+        "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr>"
+        "<w:r><w:t>x</w:t></w:r></w:p>");
+    parts["word/numbering.xml"] =
+        "<w:numbering xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:abstractNum w:abstractNumId='0'><w:lvl w:ilvl='0'><w:start w:val='1'/>"
+        "<w:numFmt w:val='ordinal'/><w:lvlText w:val='%1'/><w:lvlJc w:val='right'/>"
+        "<w:suff w:val='space'/></w:lvl></w:abstractNum>"
+        "<w:num w:numId='1'><w:abstractNumId w:val='0'/></w:num></w:numbering>";
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_EQ(imported.warnings,
+              (std::vector<std::string>{"Some list options are approximated: number style ordinal",
+                                        "Some list options are approximated: number alignment",
+                                        "Some list options are approximated: number spacing"}));
+}
+
+TEST(Bookmarks, WordRangesAndPlacesRoundTripWithWordNames) {
+    // A range inside one paragraph, a place, a range across paragraphs whose start and end
+    // sit between blocks, a repeated name and an unnamed start.
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:p><w:r><w:t xml:space='preserve'>The </w:t></w:r><w:bookmarkStart w:id='1' "
+        "w:name='_Toc1'/><w:r><w:t>heading</w:t></w:r><w:bookmarkEnd w:id='1'/>"
+        "<w:bookmarkStart w:id='2' w:name='_GoBack'/><w:bookmarkEnd w:id='2'/></w:p>"
+        "<w:bookmarkStart w:id='3' w:name='span'/>"
+        "<w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p>"
+        "<w:bookmarkEnd w:id='3'/>"
+        "<w:p><w:bookmarkStart w:id='4' w:name='span'/><w:r><w:t>x</w:t></w:r>"
+        "<w:bookmarkEnd w:id='4'/><w:bookmarkStart w:id='5'/><w:bookmarkEnd w:id='5'/></w:p>")));
+    const auto &document = imported.document;
+    ASSERT_EQ(document.bookmarks.size(), 3u);
+    auto position = [&](const Anchor &anchor) { return *document.resolve(anchor); };
+    EXPECT_EQ(document.bookmarks[0].name, "_Toc1");
+    EXPECT_EQ(position(document.bookmarks[0].anchor), (Position{0, 4}));
+    ASSERT_TRUE(document.bookmarks[0].end);
+    EXPECT_EQ(position(*document.bookmarks[0].end), (Position{0, 11}));
+    EXPECT_EQ(document.bookmarks[1].name, "_GoBack");
+    EXPECT_FALSE(document.bookmarks[1].end);
+    EXPECT_EQ(position(document.bookmarks[1].anchor), (Position{0, 11}));
+    EXPECT_EQ(document.bookmarks[2].name, "span");
+    EXPECT_EQ(position(document.bookmarks[2].anchor), (Position{1, 0}));
+    ASSERT_TRUE(document.bookmarks[2].end);
+    EXPECT_EQ(position(*document.bookmarks[2].end), (Position{2, 3}));
+    EXPECT_EQ(imported.warnings, (std::vector<std::string>{
+                                     "Bookmarks without a name or a place in the text were left out."}));
+
+    // Saved and read again: the same names, places and ranges.
+    const auto again = parseDocx(serializeDocx(document));
+    EXPECT_TRUE(again.warnings.empty());
+    ASSERT_EQ(again.document.bookmarks.size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto &a = document.bookmarks[i], &b = again.document.bookmarks[i];
+        EXPECT_EQ(a.name, b.name);
+        EXPECT_EQ(position(a.anchor), *again.document.resolve(b.anchor));
+        ASSERT_EQ(a.end.has_value(), b.end.has_value());
+        if (a.end)
+            EXPECT_EQ(position(*a.end), *again.document.resolve(*b.end));
+    }
+
+    // Typing inside a range grows it; the range is kept in WFG19.
+    Editor editor;
+    editor.document = document;
+    editor.selection = {{0, 6}, {0, 6}};
+    editor.replace(u"--");
+    EXPECT_EQ(editor.document.resolve(*editor.document.bookmarks[0].end), (Position{0, 13}));
+    const auto native = serializeNative(editor.document);
+    EXPECT_NE(native.find("version=\"19\""), std::string::npos);
+    EXPECT_EQ(parseNative(native).bookmarks, editor.document.bookmarks);
+    // Going to a range selects it.
+    ASSERT_TRUE(editor.goToBookmark(editor.document.bookmarks[0].id));
+    EXPECT_EQ(editor.selection.anchor, (Position{0, 4}));
+    EXPECT_EQ(editor.selection.focus, (Position{0, 13}));
+}
+TEST(Bookmarks, NamesWordWouldRejectAreRenamedWithTheirLinks) {
+    Editor editor;
+    editor.replace(u"first\nsecond");
+    editor.addBookmark("my chapter");
+    editor.selection = {{0, 0}, {0, 0}};
+    editor.addBookmark("2nd");
+    editor.addBookmark("my_chapter");
+    // A link to the renamed bookmark follows it.
+    editor.selection = {{0, 0}, {0, 5}};
+    editor.setLink("#2nd");
+    const auto saved = serializeDocx(editor.document);
+    const auto parts = opc::read(saved);
+    const auto &xml = parts.at("word/document.xml");
+    EXPECT_NE(xml.find("w:name=\"my_chapter_2\""), std::string::npos);
+    EXPECT_NE(xml.find("w:name=\"B2nd\""), std::string::npos);
+    EXPECT_NE(xml.find("w:anchor=\"B2nd\""), std::string::npos);
+    const auto imported = parseDocx(saved);
+    ASSERT_EQ(imported.document.bookmarks.size(), 3u);
+    EXPECT_TRUE(imported.warnings.empty());
+    // Without ranges, the file keeps its earlier version.
+    EXPECT_EQ(serializeNative(editor.document).find("version=\"19\""), std::string::npos);
+}
+TEST(FirstPage, WordFirstPageHeadersRoundTrip) {
+    const std::string rels =
+        "<Relationship Id='rH' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/header' Target='header1.xml'/>"
+        "<Relationship Id='rF' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/header' Target='header2.xml'/>"
+        "<Relationship Id='rG' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/footer' Target='footer1.xml'/>";
+    auto section = [](bool titlePage) {
+        return std::string("<w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr>"
+                           "<w:headerReference w:type='default' r:id='rH'/>"
+                           "<w:headerReference w:type='first' r:id='rF'/>"
+                           "<w:footerReference w:type='first' r:id='rG'/>") +
+               (titlePage ? "<w:titlePg/>" : "") + "</w:sectPr>";
+    };
+    const std::string ns =
+        " xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'";
+    auto parts = wordDocument(section(true), rels);
+    parts["word/header1.xml"] = "<w:hdr" + ns + "><w:p><w:r><w:t>Running</w:t></w:r></w:p></w:hdr>";
+    parts["word/header2.xml"] = "<w:hdr" + ns + "><w:p><w:r><w:t>Title</w:t></w:r></w:p></w:hdr>";
+    parts["word/footer1.xml"] = "<w:ftr" + ns +
+                                "><w:p><w:pPr><w:jc w:val='center'/></w:pPr><w:r><w:t>Cover"
+                                "</w:t></w:r></w:p></w:ftr>";
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &page = imported.document.page;
+    EXPECT_TRUE(page.differentFirstPage);
+    EXPECT_EQ(page.header.left, u"Running");
+    EXPECT_EQ(page.firstHeader.left, u"Title");
+    EXPECT_EQ(page.firstFooter.center, u"Cover");
+    EXPECT_EQ(page.band(true, 0), &page.firstHeader);
+    EXPECT_EQ(page.band(false, 0), &page.firstFooter);
+    EXPECT_EQ(page.band(true, 1), &page.header);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/headerFirst.xml").find("Title"), std::string::npos);
+    EXPECT_NE(saved.at("word/footerFirst.xml").find("Cover"), std::string::npos);
+    const auto again = parseDocx(opc::write(saved)).document.page;
+    EXPECT_EQ(again.firstHeader, page.firstHeader);
+    EXPECT_EQ(again.firstFooter, page.firstFooter);
+    EXPECT_TRUE(again.differentFirstPage);
+
+    // Without a title page, Word ignores the first-page parts.
+    auto plain = wordDocument(section(false), rels);
+    for (auto name : {"word/header1.xml", "word/header2.xml", "word/footer1.xml"})
+        plain[name] = parts[name];
+    const auto ignored = parseDocx(opc::write(plain));
+    EXPECT_TRUE(ignored.warnings.empty());
+    EXPECT_FALSE(ignored.document.page.differentFirstPage);
+    EXPECT_TRUE(ignored.document.page.firstHeader.empty());
+    EXPECT_TRUE(ignored.document.page.firstFooter.empty());
+}
+TEST(EvenPages, WordEvenPageHeadersAndTheSwitchRoundTrip) {
+    const std::string rels =
+        "<Relationship Id='rH' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/header' Target='header1.xml'/>"
+        "<Relationship Id='rE' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/header' Target='header2.xml'/>"
+        "<Relationship Id='rS' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/settings' Target='settings.xml'/>";
+    auto parts = wordDocument("<w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr>"
+                              "<w:headerReference w:type='default' r:id='rH'/>"
+                              "<w:headerReference w:type='even' r:id='rE'/></w:sectPr>",
+                              rels);
+    const std::string ns =
+        " xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'";
+    parts["word/header1.xml"] = "<w:hdr" + ns + "><w:p><w:r><w:t>Odd</w:t></w:r></w:p></w:hdr>";
+    parts["word/header2.xml"] = "<w:hdr" + ns + "><w:p><w:r><w:t>Even</w:t></w:r></w:p></w:hdr>";
+    parts["word/settings.xml"] = "<w:settings" + ns +
+                                 "><w:zoom w:percent='100'/><w:evenAndOddHeaders/>"
+                                 "<w:defaultTabStop w:val='720'/></w:settings>";
+    auto &types = parts["[Content_Types].xml"];
+    types.insert(types.rfind("</Types>"),
+                 "<Override PartName='/word/settings.xml' ContentType='application/"
+                 "vnd.openxmlformats-officedocument.wordprocessingml.settings+xml'/>");
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &page = imported.document.page;
+    EXPECT_TRUE(page.differentOddEven);
+    EXPECT_EQ(page.header.left, u"Odd");
+    EXPECT_EQ(page.evenHeader.left, u"Even");
+    EXPECT_TRUE(page.evenFooter.empty());
+    EXPECT_EQ(page.band(true, 0), &page.header);
+    EXPECT_EQ(page.band(true, 1), &page.evenHeader);
+    EXPECT_EQ(page.band(false, 1), &page.evenFooter);
+
+    auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/document.xml").find("w:type=\"even\""), std::string::npos);
+    EXPECT_NE(saved.at("word/settings.xml").find("evenAndOddHeaders"), std::string::npos);
+    const auto again = parseDocx(opc::write(saved));
+    EXPECT_EQ(again.document.page.evenHeader.left, u"Even");
+    EXPECT_TRUE(again.document.page.differentOddEven);
+
+    // Turning the switch off removes it from the kept settings.
+    Editor editor;
+    editor.document = imported.document;
+    auto off = editor.sectionPage();
+    off.differentOddEven = false;
+    editor.setPage(off);
+    saved = opc::read(serializeDocx(editor.document));
+    EXPECT_EQ(saved.at("word/settings.xml").find("evenAndOddHeaders"), std::string::npos);
+    EXPECT_EQ(saved.at("word/document.xml").find("w:type=\"even\""), std::string::npos);
+    EXPECT_NE(saved.at("word/settings.xml").find("defaultTabStop"), std::string::npos);
+
+    // A new document with even-page headers gets its own settings part; WFG19 keeps them.
+    Document fresh;
+    fresh.page.differentOddEven = true;
+    fresh.page.evenFooter.center = u"{PAGE}";
+    saved = opc::read(serializeDocx(fresh));
+    ASSERT_TRUE(saved.contains("word/settings.xml"));
+    EXPECT_NE(saved.at("word/settings.xml").find("evenAndOddHeaders"), std::string::npos);
+    EXPECT_EQ(parseDocx(opc::write(saved)).document.page.evenFooter.center, u"{PAGE}");
+    const auto native = serializeNative(fresh);
+    EXPECT_NE(native.find("version=\"19\""), std::string::npos);
+    EXPECT_EQ(parseNative(native).page, fresh.page);
+    EXPECT_EQ(serializeNative(Document{}).find("version=\"19\""), std::string::npos);
+}
+
+TEST(CellBorders, WordCellAndStyleBordersShowSideBySideAndRoundTrip) {
+    // A style with a top and bottom rule and a line under its header row, plus a cell
+    // with its own thick left side.
+    auto parts = wordDocument(
+        "<w:tbl><w:tblPr><w:tblStyle w:val='Rules'/><w:tblLook w:firstRow='1'/></w:tblPr>"
+        "<w:tblGrid><w:gridCol w:w='2000'/><w:gridCol w:w='2000'/></w:tblGrid>"
+        "<w:tr><w:tc><w:p><w:r><w:t>h1</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>h2</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:tcPr><w:tcBorders><w:left w:val='single' w:sz='24' w:color='FF0000'/>"
+        "</w:tcBorders></w:tcPr><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>d</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>");
+    auto &styles = parts["word/styles.xml"];
+    styles.insert(styles.rfind("</w:styles>"),
+                  "<w:style w:type='table' w:styleId='Rules'><w:name w:val='Rules'/>"
+                  "<w:tblPr><w:tblBorders><w:top w:val='single' w:sz='12' w:color='000000'/>"
+                  "<w:bottom w:val='single' w:sz='12' w:color='000000'/></w:tblBorders></w:tblPr>"
+                  "<w:tblStylePr w:type='firstRow'><w:tcPr><w:tcBorders><w:bottom w:val='single' "
+                  "w:sz='4' w:color='000000'/></w:tcBorders></w:tcPr></w:tblStylePr></w:style>");
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty());
+    ASSERT_EQ(imported.document.tables.size(), 1u);
+    const auto &table = imported.document.tables[0];
+    const TableBorder rule{1.5, 0xff000000}, thin{0.5, 0xff000000}, red{3, 0xffff0000};
+    EXPECT_EQ(table.border.width, 0); // most sides have no line
+    for (std::size_t c = 0; c < 2; ++c) {
+        EXPECT_EQ(table.borderAt(0, c, CellSide::Top), rule);
+        EXPECT_EQ(table.borderAt(0, c, CellSide::Bottom), thin);
+        EXPECT_EQ(table.borderAt(1, c, CellSide::Top), thin); // the same line, shared
+        EXPECT_EQ(table.borderAt(1, c, CellSide::Bottom).width, 0);
+        EXPECT_EQ(table.borderAt(2, c, CellSide::Bottom), rule);
+    }
+    EXPECT_EQ(table.borderAt(1, 1, CellSide::Left), red);
+    EXPECT_EQ(table.borderAt(1, 0, CellSide::Right), red); // shared with its neighbour
+    EXPECT_EQ(table.borderAt(0, 0, CellSide::Right).width, 0);
+
+    // Saved: the table has no lines, each cell's own sides are tcBorders; read again alike.
+    const auto saved = serializeDocx(imported.document);
+    const auto again = parseDocx(saved);
+    EXPECT_TRUE(again.warnings.empty());
+    ASSERT_EQ(again.document.tables.size(), 1u);
+    for (std::size_t r = 0; r < 3; ++r)
+        for (std::size_t c = 0; c < 2; ++c)
+            for (int side = 0; side < 4; ++side)
+                EXPECT_EQ(again.document.tables[0].borderAt(r, c, static_cast<CellSide>(side)),
+                          table.borderAt(r, c, static_cast<CellSide>(side)))
+                    << r << "," << c << "," << side;
+    pugi::xml_document body;
+    ASSERT_TRUE(body.load_string(opc::read(saved).at("word/document.xml").c_str()));
+    // Cells with sides of their own: both header cells, the red one, both last-row cells.
+    EXPECT_EQ(body.select_nodes("//w:tcBorders").size(), 5u);
+
+    // WFG19 keeps them.
+    const auto native = serializeNative(imported.document);
+    EXPECT_NE(opc::read(native).at("document.xml").find("version=\"19\""), std::string::npos);
+    EXPECT_EQ(parseNative(native).tables, imported.document.tables);
+}
+
+TEST(PageMargins, WordUnequalMarginsRoundTrip) {
+    // Word 2003's default: 1 in top and bottom, 1.25 in left and right; a negative top
+    // margin keeps its distance.
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:pgSz w:w='12240' w:h='15840'/>"
+        "<w:pgMar w:top='-1440' w:bottom='1080' w:left='1800' w:right='1700' w:header='720' "
+        "w:footer='720' w:gutter='0'/></w:sectPr>")));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &page = imported.document.page;
+    EXPECT_DOUBLE_EQ(page.marginTop, 72);
+    EXPECT_DOUBLE_EQ(page.marginBottom, 54);
+    EXPECT_DOUBLE_EQ(page.marginLeft, 90);
+    EXPECT_DOUBLE_EQ(page.marginRight, 85);
+    EXPECT_DOUBLE_EQ(page.contentWidth(), 612 - 175);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    const auto &xml = saved.at("word/document.xml");
+    EXPECT_NE(xml.find("w:top=\"1440\""), std::string::npos);
+    EXPECT_NE(xml.find("w:left=\"1800\""), std::string::npos);
+    EXPECT_NE(xml.find("w:right=\"1700\""), std::string::npos);
+    EXPECT_NE(xml.find("w:footer=\"540\""), std::string::npos);
+    const auto again = parseDocx(opc::write(saved)).document.page;
+    EXPECT_EQ(again, page);
+}
+
+TEST(Capitals, WordCapsAndSmallCapsRoundTrip) {
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:p><w:r><w:rPr><w:caps/></w:rPr><w:t>a</w:t></w:r>"
+        "<w:r><w:rPr><w:smallCaps/></w:rPr><w:t>b</w:t></w:r>"
+        "<w:r><w:rPr><w:caps w:val='0'/></w:rPr><w:t>c</w:t></w:r></w:p>")));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &runs = imported.document.paragraphs[0].runs;
+    ASSERT_EQ(runs.size(), 3u);
+    EXPECT_TRUE(runs[0].style.caps);
+    EXPECT_FALSE(runs[0].style.smallCaps);
+    EXPECT_TRUE(runs[1].style.smallCaps);
+    EXPECT_FALSE(runs[2].style.caps);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    const auto &xml = saved.at("word/document.xml");
+    EXPECT_NE(xml.find("<w:caps w:val=\"1\""), std::string::npos);
+    EXPECT_NE(xml.find("<w:smallCaps w:val=\"1\""), std::string::npos);
+    // Written in schema order: after italic, before strikethrough.
+    EXPECT_LT(xml.find("<w:iCs"), xml.find("<w:caps"));
+    EXPECT_LT(xml.find("<w:caps"), xml.find("<w:strike"));
+    const auto again = parseDocx(opc::write(saved)).document.paragraphs[0].runs;
+    ASSERT_EQ(again.size(), runs.size());
+    for (std::size_t i = 0; i < runs.size(); ++i)
+        EXPECT_EQ(again[i].style, runs[i].style) << i;
+}
+TEST(Capitals, StylesWithCapsAreReadNotKept) {
+    auto parts = wordDocument(
+        "<w:p><w:pPr><w:pStyle w:val='Shout'/></w:pPr><w:r><w:t>loud</w:t></w:r></w:p>");
+    parts["word/styles.xml"] =
+        "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:style w:type='paragraph' w:styleId='Shout'><w:name w:val='Shout'/>"
+        "<w:rPr><w:caps/></w:rPr></w:style></w:styles>";
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_TRUE(imported.warnings.empty());
+    EXPECT_TRUE(imported.document.paragraphs[0].runs[0].style.caps);
+    const auto saved = opc::read(serializeDocx(imported.document));
+    const auto &styles = saved.at("word/styles.xml");
+    const auto shout = styles.find("w:styleId=\"Shout\"");
+    ASSERT_NE(shout, std::string::npos);
+    EXPECT_NE(styles.find("<w:caps", shout), std::string::npos);
+    EXPECT_TRUE(parseDocx(opc::write(saved)).document.paragraphs[0].runs[0].style.caps);
+}
+TEST(Underlines, WordUnderlineStylesRoundTrip) {
+    auto run = [](const char *value, const char *text) {
+        return std::string("<w:r><w:rPr><w:u w:val='") + value + "'/></w:rPr><w:t>" + text +
+               "</w:t></w:r>";
+    };
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:p>" + run("double", "a") + run("thick", "b") + run("dotted", "c") +
+        run("dashLongHeavy", "d") + run("wave", "e") + run("single", "f") + run("none", "g") +
+        "</w:p>")));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &runs = imported.document.paragraphs[0].runs;
+    ASSERT_EQ(runs.size(), 7u);
+    const UnderlineStyle expected[] = {UnderlineStyle::Double, UnderlineStyle::Thick,
+                                       UnderlineStyle::Dotted, UnderlineStyle::Dashed,
+                                       UnderlineStyle::Wavy,   UnderlineStyle::Single};
+    for (std::size_t i = 0; i < 6; ++i) {
+        EXPECT_TRUE(runs[i].style.underline) << i;
+        EXPECT_EQ(runs[i].style.underlineStyle, expected[i]) << i;
+    }
+    EXPECT_FALSE(runs[6].style.underline);
+    EXPECT_EQ(runs[6].style.underlineStyle, UnderlineStyle::Single);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    const auto &xml = saved.at("word/document.xml");
+    for (const char *name : {"double", "thick", "dotted", "dash", "wave"})
+        EXPECT_NE(xml.find(std::string("w:val=\"") + name + "\""), std::string::npos) << name;
+    const auto again = parseDocx(opc::write(saved)).document.paragraphs[0].runs;
+    ASSERT_EQ(again.size(), runs.size());
+    for (std::size_t i = 0; i < runs.size(); ++i)
+        EXPECT_EQ(again[i].style, runs[i].style) << i;
+
+    // Patterns Wordforge doesn't draw are approximated, with a warning.
+    const auto dotDash = parseDocx(opc::write(wordDocument("<w:p>" + run("dotDash", "x") +
+                                                           run("words", "y") + "</w:p>")));
+    EXPECT_FALSE(dotDash.warnings.empty());
+    EXPECT_EQ(dotDash.document.paragraphs[0].runs[0].style.underlineStyle, UnderlineStyle::Dashed);
+    EXPECT_EQ(dotDash.document.paragraphs[0].runs[1].style.underlineStyle, UnderlineStyle::Single);
 }
