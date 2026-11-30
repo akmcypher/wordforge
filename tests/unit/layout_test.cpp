@@ -1114,11 +1114,11 @@ TEST(Spacing, ContextualSpacingDropsSpaceOnlyNextToTheSameStyle) {
         return (second.baseline - second.shaped.ascent) -
                (first.baseline - first.shaped.ascent + first.height);
     };
-    EXPECT_NEAR(gap(0), 30, 0.01);
+    EXPECT_NEAR(gap(0), 20, 0.01);
     e.selection = {{0, 0}, {0, 0}};
     e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
     EXPECT_NEAR(gap(0), 10, 0.01); // only the first paragraph drops its space after
-    EXPECT_NEAR(gap(1), 30, 0.01);
+    EXPECT_NEAR(gap(1), 20, 0.01);
     e.selection = {{0, 0}, {2, 1}};
     e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
     EXPECT_NEAR(gap(0), 0, 0.01);
@@ -1128,7 +1128,8 @@ TEST(Spacing, ContextualSpacingDropsSpaceOnlyNextToTheSameStyle) {
     EXPECT_NEAR(gap(0), 0, 0.01);
     // Different styles keep their spacing (Heading 1 brings its own space before).
     EXPECT_GT(e.document.paragraphs[2].spaceBefore, 0);
-    EXPECT_NEAR(gap(1), e.document.paragraphs[1].spaceAfter + e.document.paragraphs[2].spaceBefore, 0.01);
+    EXPECT_NEAR(gap(1), std::max(e.document.paragraphs[1].spaceAfter,
+                               e.document.paragraphs[2].spaceBefore), 0.01);
 }
 TEST(Spacing, CharacterSpacingFollowsEachCharacterWithoutLigatures) {
     Shaper shaper(systemFontFiles());
@@ -1384,4 +1385,60 @@ TEST(WordFidelity, GlyphRunsCarryTheTextTheyShow) {
         shown += run.text;
     }
     EXPECT_EQ(shown, u"office FILES"); // as shown: all caps applied
+}
+
+TEST(Spacing, AdjacentBodyParagraphsUseTheLargerGap) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"first\nsecond\nthird");
+    e.selection = {{0, 0}, {2, 5}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; p.lineSpacing = 1; });
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.lines.size(), 3u);
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                e.document.page.marginTop + 12, 0.01);
+    for (std::size_t i = 1; i < layout.lines.size(); ++i) {
+        const auto &a = layout.lines[i - 1], &b = layout.lines[i];
+        EXPECT_NEAR(b.baseline - b.shaped.ascent -
+                    (a.baseline - a.shaped.ascent + a.height), 12, 0.01);
+    }
+}
+TEST(Spacing, AfterSpacingCanDominateAndPageBreakDropsBefore) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"first\nsecond\nthird");
+    e.selection = {{0, 0}, {2, 5}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 20; p.lineSpacing = 1; });
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    for (std::size_t i = 1; i < layout.lines.size(); ++i) {
+        const auto &a = layout.lines[i - 1], &b = layout.lines[i];
+        EXPECT_NEAR(b.baseline - b.shaped.ascent -
+                    (a.baseline - a.shaped.ascent + a.height), 20, 0.01);
+    }
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.pageBreakBefore = true; });
+    const auto broken = engine.compose(e.document);
+    EXPECT_EQ(broken.lines[1].page, 1u);
+    EXPECT_NEAR(broken.lines[1].baseline - broken.lines[1].shaped.ascent,
+                e.document.page.marginTop, 0.01);
+}
+TEST(Spacing, KeepReservationUsesTheSameOverlappedSpacingAsPlacement) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"filler\nheading\nbody");
+    e.selection = {{0, 0}, {2, 4}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; p.keepWithNext = true; });
+    e.selection = {{2, 0}, {2, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = 12; });
+    LayoutEngine engine(shaper);
+    const auto natural = engine.compose(e.document);
+    const double h = natural.lines[0].height;
+    e.document.page = PageStyle::uniform(300, 40 + h * 3 + 25, 20);
+    const auto fitted = engine.compose(e.document);
+    ASSERT_EQ(fitted.lines.size(), 3u);
+    EXPECT_EQ(fitted.pageCount, 1u);
 }

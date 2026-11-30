@@ -72,7 +72,7 @@ directive's production-grade model, layout, interoperability or feature scope.
 | `char.kerning-ligatures` | partial | — | — | — | partial | ? | — | kept in style properties and written back; HarfBuzz always applies the font's default kerning and ligatures whatever the document asks |
 | `para.alignment` | yes | yes | yes | yes | yes | ? | — |  |
 | `para.indents` | yes | yes | yes | yes | yes | partial | — | 020/021-indents measured: same line starts as Word |
-| `para.spacing` | yes | yes | yes | yes | yes | partial | — | 022-024-spacing measured; remaining vertical offsets are open (see evidence) |
+| `para.spacing` | yes | yes | yes | yes | yes | partial | — | Body before/after spacing overlaps (larger wins); the first paragraph keeps before spacing. Word-measured with Arial fixtures and 114-document geometry comparison for 0.6.18. Table cell spacing and remaining vertical offsets are open |
 | `para.contextual-spacing` | yes | yes | yes | yes | yes | ? | — |  |
 | `para.tabs` | partial | partial | partial | partial | partial | ? | — | left, centre and right stops with dot leaders; decimal and bar tabs and other leaders unsupported |
 | `para.keeps-widows` | yes | yes | yes | yes | yes | ? | — |  |

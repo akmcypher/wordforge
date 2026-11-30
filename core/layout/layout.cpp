@@ -274,6 +274,14 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     auto spaceAfter = [&](std::size_t i) {
         return dropAfter[i] ? 0.0 : document.paragraphs[i].spaceAfter;
     };
+    // y already includes the preceding paragraph's space after. Word overlaps the
+    // two margins, so only the excess of space before remains to be added.
+    auto bodySpaceBefore = [&](std::size_t i) {
+        if (!i || document.paragraphs[i - 1].cell ||
+            document.paragraphs[i - 1].sectionBreak || document.paragraphs[i].pageBreakBefore)
+            return spaceBefore(i);
+        return std::max(0.0, spaceBefore(i) - spaceAfter(i - 1));
+    };
     // List labels depend only on the paragraphs before, never on pagination.
     std::vector<std::u16string> labels(count);
     if (std::any_of(locals_.begin(), locals_.end(),
@@ -298,7 +306,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             const auto &local = locals_[i];
             Key key;
             key.add(local.key).add(sectionKeys[sectionOf[i]]).add(dropBefore[i] != 0)
-                .add(dropAfter[i] != 0);
+                .add(dropAfter[i] != 0).add(bodySpaceBefore(i));
             if (!labels[i].empty())
                 key.add(labels[i]);
             if (local.cell) {
@@ -973,7 +981,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     p.widowControl ? std::min(lines.size(), std::size_t{lines.size() == 3 ? 3u : 2u}) : 1u;
                 const auto end = lines[minimum - 1].end;
                 if (k != index)
-                    bodyHeight += spaceBefore(k);
+                    bodyHeight += bodySpaceBefore(k);
                 for (std::size_t n = 0; n < minimum; ++n)
                     bodyHeight += lines[n].height;
                 for (const auto &block : notesIn(p, noteNumber, 0, end))
@@ -997,7 +1005,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             }
             const double freshNeed = bodyHeight + noteHeight + (noteHeight > 0 ? noteGap : 0);
             auto fitsHere = [&] {
-                const double before = y > sectionTop ? spaceBefore(index) : 0;
+                const double before = y > sectionTop ? bodySpaceBefore(index) : 0;
                 return fitsWritingArea(bodyHeight, noteHeight, before);
             };
             const bool startsChain = chainHasLink &&
@@ -1011,8 +1019,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     newPage();
             }
         }
-        if (y > sectionTop)
-            y += spaceBefore(index);
+        if (y > sectionTop || index == 0)
+            y += bodySpaceBefore(index);
         const auto firstNote = notesSoFar + 1;
         notesSoFar += countNotes(paragraph);
         const auto firstEndnote = endnoteIds.size() + 1;

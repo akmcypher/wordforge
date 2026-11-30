@@ -390,3 +390,17 @@ TEST(IncrementalLayout, ForeignOrStaleLayoutFallsBackToFullComposition) {
     LayoutEngine oracle(sharedShaper());
     expectSame(layout, oracle.compose(s.editor.document));
 }
+TEST(IncrementalLayout, OverlappedSpacingChangesMatchFreshComposition) {
+    Session s(longDocument(60));
+    s.edit([&](Editor &e) {
+        e.selection = {{0, 0}, {59, 0}};
+        e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; });
+    });
+    for (const auto at : {0u, 10u, 30u}) {
+        s.edit([&](Editor &e) {
+            caret(e, at);
+            e.formatParagraph([](auto &p) { p.spaceAfter = 20; });
+        });
+        s.edit([&](Editor &e) { e.undo(); });
+    }
+}

@@ -8,13 +8,22 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.16 | e122fba | Released 2026-11-29, checksums verified |
-| Snap stable (amd64 107 / arm64 106) | 0.6.16-preview | e122fba | Promotion run 46256256751 |
+| GitHub release (Windows x64/ARM64) | 0.6.17 | a749b5e | Released 2026-11-29 |
+| Snap stable (amd64 111 / arm64 112) | 0.6.17-preview | a749b5e | Verified promotion run 46361007441 (2026-11-30) |
 
-Both channels read WFG1–21. Previous release: 0.6.15 (a452901). Release notes:
-`docs/releases/v0.6.16.md`.
+Both channels read WFG1–21. Previous release: 0.6.16 (e122fba). Release notes:
+`docs/releases/v0.6.17.md`.
 
-## In 0.6.17 (since 0.6.16; prepared, not yet published)
+## Prepared for 0.6.18 (not published)
+
+- Body paragraph spacing overlaps as in Word: the larger of the preceding after
+  and following before spacing wins. The first paragraph retains its before
+  spacing. Keep groups reserve the same gap; incremental pagination keys include
+  it. Contextual spacing applies before overlap. Table cell spacing is unchanged.
+- Native format remains WFG21. Evidence and limits:
+  `docs/evidence/2026-11-30-body-paragraph-spacing.md`.
+
+## In 0.6.17 (since 0.6.16)
 
 Release notes: `docs/releases/v0.6.17.md`. Version 0.6.17 / `0.6.17-preview`.
 

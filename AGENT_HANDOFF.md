@@ -7,7 +7,7 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 ## Current state
 
 - `main` holds everything through PR #80 (release 0.6.16, then the Word fidelity framework
-  and its first fixes, prepared as 0.6.17 but not yet published):
+  and its first fixes, published as 0.6.17):
   - features: sections/columns, tab stops and TOC dot leaders, keep-with-next and
     keep-lines, widow/orphan control, superscript/subscript, and in 0.6.13 Word table
     styles (PR #59), Word's style defaults kept (PR #61), contextual and character
@@ -25,10 +25,10 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
-- Last published release: **v0.6.16** (tag at e122fba, 2026-11-29).
+- Last published release: **v0.6.17** (tag at a749b5e, 2026-11-29).
   - Windows installers and ZIPs are checksum-verified.
-  - Snap stable is `0.6.16-preview`, amd64 rev 107 / arm64 rev 106, promoted by verified
-    run 46256256751.
+  - Snap stable is `0.6.17-preview`, amd64 rev 111 / arm64 rev 112, promoted by verified
+    run 46361007441 on 2026-11-30.
   - Both channels read WFG1–21.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
@@ -45,6 +45,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   - No new Word automation result exists for WFG16/17 features; the last attempt stalled.
 
 ## Next work (in order)
+
+0. The 0.6.18 branch overlaps body paragraph spacing (max of after/before), retains
+   the first paragraph's before spacing and uses the same rule in keep reservations.
+   Pagination keys include the resulting gap. Tables and section boundaries need
+   separate Word measurements. No WFG change. See
+   `docs/evidence/2026-11-30-body-paragraph-spacing.md` for measured acceptance.
 
 1. **Rest of M2 performance.** The first slice of 2A, incremental pagination, is done.
    See `docs/superpowers/plans/2026-11-23-incremental-pagination.md`. Next:
