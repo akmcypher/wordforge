@@ -4,6 +4,24 @@ Condensed 2026-11-23. Dated entries before this, with their evidence, are in
 `docs/history/status-to-2026-11-23.md`. `COMPATIBILITY_MATRIX.md` holds the
 per-feature support table.
 
+## Repository reconciliation (2026-11-30)
+
+- Reconciled the two branches with commits outside main into existing PR #43,
+  preserving their history and bringing the branch onto main through 0.6.18.
+  Current handoff/status win over the old documents; the 2026-11-23 handoff is
+  explicitly historical. No application code differs from the main baseline.
+- Five worktrees were inventoried. Historical fidelity changes were backed up;
+  the inspection/export/round-trip files match main by Git blob ID. Active
+  0.6.19 cell-spacing changes and their running build were left untouched.
+- The live PR inventory contained one open documentation PR, not seven pending
+  feature PRs. Public GitHub-hosted CI is configured; no private billing blocker
+  or GCP multi-tenant deployment is established for this native application.
+- Fresh Windows ARM64 Release build and all six CTest suites passed; 13 fidelity
+  tests and 39 matrix entries passed. Local Ubuntu verification was blocked by
+  `Wsl/Service/WSAETIMEDOUT`; hosted native CI passed on the exact main baseline.
+- Merge and deletion remain subject to owner approval. Verification results and
+  retained worktrees: `docs/evidence/2026-11-30-worktree-consolidation.md`.
+
 ## Release state
 
 | Channel | Version | Source | Notes |

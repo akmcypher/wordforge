@@ -33,8 +33,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
   again; nothing is promoted until both archives verify.
-- PR #43 (0.6.9 publication evidence) is open on `codex/release-0.6.9-handoff`.
-  Preserve it, and don't delete other branches or worktrees without asking.
+- PR #43 (historical 0.6.9 publication evidence) is reconciled with main through
+  0.6.18 on `codex/release-0.6.9-handoff`; it still requires green current CI and
+  owner approval before merging. It contains documentation only relative to main.
+  The old final handoff is archived in `docs/history/2026-11-23-final-handoff.md`.
+  See `docs/evidence/2026-11-30-worktree-consolidation.md` for the worktree inventory.
+  Preserve active 0.6.19 work; do not delete branches or worktrees without asking.
 - Latest verification (2026-11-29):
   - Main e122fba (0.6.16) passed CI on PR #77, including both Windows installer builds and
     both strict-confinement Snap builds, and all six CTest suites locally on Windows ARM64.
@@ -84,8 +88,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
    See `docs/evidence/2026-11-28-word-fidelity-harness.md`.
 4. Rerun the Word fidelity harness for widow/orphan and superscript/subscript once Word
    COM works.
-5. Housekeeping: about 35 local / 48 remote stale branches and old `build/` folders.
-   Ask before deleting.
+5. Housekeeping: the 2026-11-30 audit found five worktrees, including an active
+   0.6.19 checkout and a historical fidelity baseline. The baseline inspection,
+   export and round-trip files match main by Git blob ID; preserve its experiment
+   rather than importing duplicate code. Dirty files and pending branch history
+   were archived locally and verified. See the consolidation evidence before
+   cleanup; ask before deleting worktrees, branches or build folders.
 
 Known debt:
 - `layout.cpp` `compose()` keeps collecting pagination rules.
