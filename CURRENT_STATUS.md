@@ -28,9 +28,9 @@ per-feature support table.
 |---|---|---|---|
 | GitHub release (Windows x64/ARM64) | 0.6.19 | d057599 | Published 2026-12-01; tag v0.6.19 |
 | Snap edge (amd64 116 / arm64 115) | 0.6.19-preview | d057599 | Publication run 46485712755 passed |
-| Snap stable (amd64 114 / arm64 113) | 0.6.18-preview | 49a2c23 | Verified promotion run 46415981119 (2026-11-30) |
+| Snap stable (amd64 116 / arm64 115) | 0.6.19-preview | d057599 | Verified promotion run 46582748720 (2026-12-01) |
 
-Published channels read WFG1–21. Stable remains 0.6.18. Release notes:
+Published channels read WFG1–21. Release notes:
 `docs/releases/v0.6.19.md`.
 
 ## Prepared for 0.6.20 (not published)

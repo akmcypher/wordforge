@@ -27,11 +27,11 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   brace-initialise a `PageStyle` with a third value.
 - Last published release: **v0.6.19** (tag at d057599, 2026-12-01).
   - Windows installers and ZIPs are checksum-verified.
-  - Snap stable is `0.6.18-preview`, amd64 rev 114 / arm64 rev 113, promoted by verified
-    run 46415981119 on 2026-11-30. Windows publication run 46411873353 succeeded.
+  - Snap stable is `0.6.19-preview`, amd64 rev 116 / arm64 rev 115, promoted by verified
+    run 46582748720 on 2026-12-01. Both immutable archives and final stable pointers verified.
   - Both channels read WFG1–21.
   - Snap edge is 0.6.19-preview, amd64 116 / arm64 115, publication run
-    46485712755. Stable remains 0.6.18; no stable promotion of 0.6.19 is claimed.
+    46485712755; the same revisions are verified on stable.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
   again; nothing is promoted until both archives verify.
