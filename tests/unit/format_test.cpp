@@ -860,3 +860,110 @@ TEST(NativeFormat, CharacterStylesKeepTheirUnderlineStyle) {
     EXPECT_TRUE(shown.underline);
     EXPECT_EQ(shown.underlineStyle, UnderlineStyle::Double);
 }
+
+TEST(NativeFormat, RoundTripsWfg22TableGeometry) {
+    Editor editor;
+    editor.insertTable(3, 2);
+    editor.replace(u"cell");
+    editor.selection = {{0, 0}, {0, 4}};
+    editor.format([](CharacterStyle &style) { style.bold = true; });
+    editor.formatParagraph([](ParagraphFormat &format) { format.spaceBefore = 7; });
+    auto &table = editor.document.tables[0];
+    table.padding = {1.25, 2.5, 3.75, 5};
+    table.minimumRowHeight = 0;
+    table.rowHeights = {{RowHeightRule::Auto, 0}, {RowHeightRule::AtLeast, 32.5},
+                        {RowHeightRule::Exact, 18.25}};
+    table.cellFormats = {{0, 0, {0, 1, 2, 3}, CellVerticalAlignment::Center},
+                         {1, 1, {4, 3, 2, 1}, CellVerticalAlignment::Bottom},
+                         {2, 0, {2, 2, 2, 2}, CellVerticalAlignment::Top}};
+    const auto bytes = serializeNative(editor.document);
+    EXPECT_NE(opc::read(bytes).at("document.xml").find("version=\"22\""), std::string::npos);
+    const auto restored = parseNative(bytes);
+    EXPECT_EQ(restored.styles, editor.document.styles);
+    EXPECT_EQ(restored.tables, editor.document.tables);
+    ASSERT_EQ(restored.paragraphs.size(), editor.document.paragraphs.size());
+    for (std::size_t i = 0; i < restored.paragraphs.size(); ++i) {
+        auto expected = editor.document.paragraphs[i];
+        expected.revision = 0; // transient layout-cache generation is not file content
+        EXPECT_EQ(restored.paragraphs[i], expected) << i;
+    }
+    EXPECT_EQ(parseNative(serializeNative(restored)).tables, restored.tables);
+}
+
+TEST(NativeFormat, DefaultTableGeometryKeepsWfg21Readable) {
+    Editor editor;
+    editor.insertTable(1, 1);
+    editor.document.page.marginLeft += 1;
+    const auto bytes = serializeNative(editor.document);
+    EXPECT_NE(opc::read(bytes).at("document.xml").find("version=\"21\""), std::string::npos);
+    const auto restored = parseNative(bytes);
+    EXPECT_EQ(restored.tables, editor.document.tables);
+    EXPECT_EQ(restored.tables[0].padding, CellPadding{});
+    EXPECT_EQ(restored.tables[0].minimumRowHeight, 24);
+    EXPECT_TRUE(restored.tables[0].rowHeights.empty());
+    EXPECT_TRUE(restored.tables[0].cellFormats.empty());
+    for (int feature = 0; feature < 4; ++feature) {
+        auto document = editor.document;
+        auto &table = document.tables[0];
+        if (feature == 0) table.padding.left = 6;
+        if (feature == 1) table.minimumRowHeight = 12;
+        if (feature == 2) table.rowHeights = {{RowHeightRule::Exact, 20}};
+        if (feature == 3) table.cellFormats = {{0, 0, {}, CellVerticalAlignment::Center}};
+        EXPECT_NE(opc::read(serializeNative(document)).at("document.xml").find("version=\"22\""),
+                  std::string::npos);
+    }
+}
+
+TEST(NativeFormat, RejectsMalformedWfg22TableGeometry) {
+    // Keep the surrounding WFG22 document valid so rejection exercises geometry.
+    Editor seed;
+    seed.insertTable(1, 1);
+    seed.document.tables[0].minimumRowHeight = 0;
+    const auto seedXml = opc::read(serializeNative(seed.document)).at("document.xml");
+    const auto stylesBegin = seedXml.find("<style ");
+    const auto stylesEnd = seedXml.find("<table ");
+    ASSERT_NE(stylesBegin, std::string::npos);
+    ASSERT_NE(stylesEnd, std::string::npos);
+    ASSERT_LT(stylesBegin, stylesEnd);
+    const auto stylesXml = seedXml.substr(stylesBegin, stylesEnd - stylesBegin);
+    const auto package = [&stylesXml](const std::string &attrs, const std::string &children,
+                            const std::string &version = "22", int rows = 1) {
+        return opc::write({{"document.xml", "<wordforge version='" + version +
+            "' nextId='99'>" + stylesXml + "<table id='10' rows='" + std::to_string(rows) +
+            "' columns='1' " + attrs + ">" + children +
+            "</table><p id='1' table='10' row='0' column='0'/>" +
+            (rows == 2 ? "<p id='3' table='10' row='1' column='0'/>" : "") +
+            "<p id='2'/></wordforge>"}});
+    };
+    EXPECT_NO_THROW(parseNative(package("", "")));
+    for (const auto *attrs : {"paddingTop='-1'", "paddingRight='nan'", "paddingBottom='inf'",
+                              "paddingLeft='145'", "minimumRowHeight='-1'",
+                              "minimumRowHeight='2881'", "paddingTop='1' paddingTop='2'",
+                              "future='1'"})
+        EXPECT_THROW(parseNative(package(attrs, "")), std::exception) << attrs;
+    const std::string cell = "<cellFormat row='0' column='0' paddingTop='1' paddingRight='2' "
+                             "paddingBottom='3' paddingLeft='4' alignment='center'/>";
+    const std::string row = "<rowHeight rule='exact' points='20'/>";
+    EXPECT_NO_THROW(parseNative(package("", cell + row)));
+    EXPECT_THROW(parseNative(package("", cell + cell)), std::exception);
+    EXPECT_THROW(parseNative(package("", row + row)), std::exception);
+    EXPECT_THROW(parseNative(package("", row, "22", 2)), std::exception);
+    for (const auto *child : {
+             "<cellFormat row='1' column='0'/>", "<cellFormat row='0' column='1'/>",
+             "<cellFormat row='0.0' column='0'/>", "<cellFormat row='0'/>",
+             "<cellFormat row='0' column='0' alignment='middle'/>",
+             "<cellFormat row='0' column='0' paddingLeft='-1'/>",
+             "<cellFormat row='0' column='0' future='1'/>",
+             "<cellFormat row='0' column='0'><future/></cellFormat>",
+             "<rowHeight rule='unknown' points='1'/>", "<rowHeight rule='exact'/>",
+             "<rowHeight rule='auto' points='1'/>", "<rowHeight rule='exact' points='0'/>",
+             "<rowHeight rule='atLeast' points='0'/>",
+             "<rowHeight rule='exact' points='-1'/>", "<rowHeight rule='exact' points='nan'/>",
+             "<rowHeight rule='exact' points='2881'/>", "<rowHeight points='20'/>",
+             "<rowHeight rule='auto' points='0' future='1'/>",
+             "<rowHeight rule='auto' points='0'><future/></rowHeight>"})
+        EXPECT_THROW(parseNative(package("", child)), std::exception) << child;
+    EXPECT_THROW(parseNative(package("paddingLeft='1'", "", "21")), std::exception);
+    EXPECT_THROW(parseNative(package("", cell, "21")), std::exception);
+    EXPECT_THROW(parseNative(package("", row, "21")), std::exception);
+}

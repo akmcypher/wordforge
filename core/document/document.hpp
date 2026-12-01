@@ -156,6 +156,23 @@ struct CellShading {
     std::uint32_t color = 0; // opaque ARGB
     bool operator==(const CellShading &) const = default;
 };
+struct CellPadding {
+    double top = 4, right = 4, bottom = 4, left = 4;
+    bool operator==(const CellPadding &) const = default;
+};
+enum class CellVerticalAlignment : std::uint8_t { Top, Center, Bottom };
+enum class RowHeightRule : std::uint8_t { Auto, AtLeast, Exact };
+struct RowHeight {
+    RowHeightRule rule = RowHeightRule::Auto;
+    double points = 0;
+    bool operator==(const RowHeight &) const = default;
+};
+struct CellFormat {
+    std::size_t row = 0, column = 0;
+    CellPadding padding;
+    CellVerticalAlignment alignment = CellVerticalAlignment::Top;
+    bool operator==(const CellFormat &) const = default;
+};
 struct Table {
     std::uint64_t id = 0;
     std::size_t rows = 0, columns = 0;
@@ -176,6 +193,12 @@ struct Table {
     TableBorder borderAt(std::size_t row, std::size_t column, CellSide) const;
     // The merge covering (row, column), if any.
     const CellMerge *mergeAt(std::size_t row, std::size_t column) const;
+    CellPadding padding;
+    double minimumRowHeight = 24; // legacy native minimum; DOCX resolves its own defaults
+    std::vector<RowHeight> rowHeights; // empty or one per row
+    std::vector<CellFormat> cellFormats; // resolved overrides, at most one per cell
+    CellPadding paddingAt(std::size_t row, std::size_t column) const;
+    CellVerticalAlignment alignmentAt(std::size_t row, std::size_t column) const;
     bool operator==(const Table &) const = default;
 };
 // Smallest column width that leaves a cell 36 pt of text after its 4 pt paddings.
@@ -749,6 +772,10 @@ class Editor {
     void splitCell();
     // Set the caret column's width in points; the others shrink or grow to fit the page.
     void setColumnWidth(double points);
+    void setCellPadding(CellPadding);
+    void setCellPaddingSide(CellSide, double points);
+    void setCellVerticalAlignment(CellVerticalAlignment);
+    void setRowHeight(RowHeight);
     void distributeColumns();
     // Borders of the caret's table.
     void setTableBorder(TableBorder);

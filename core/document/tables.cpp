@@ -6,6 +6,35 @@
 #include <tuple>
 #include <unordered_set>
 namespace wf {
+CellPadding Table::paddingAt(std::size_t row, std::size_t column) const {
+    if (const auto *merge = mergeAt(row, column))
+        row = merge->row, column = merge->column;
+    for (const auto &format : cellFormats)
+        if (format.row == row && format.column == column)
+            return format.padding;
+    return padding;
+}
+CellVerticalAlignment Table::alignmentAt(std::size_t row, std::size_t column) const {
+    if (const auto *merge = mergeAt(row, column))
+        row = merge->row, column = merge->column;
+    for (const auto &format : cellFormats)
+        if (format.row == row && format.column == column)
+            return format.alignment;
+    return CellVerticalAlignment::Top;
+}
+namespace {
+void validatePadding(CellPadding padding) {
+    for (double value : {padding.top, padding.right, padding.bottom, padding.left})
+        if (!std::isfinite(value) || value < 0 || value > 144)
+            throw std::invalid_argument("Cell padding must be between 0 and 144 pt");
+}
+void validateRowHeight(RowHeight height) {
+    if (static_cast<unsigned>(height.rule) > 2 || !std::isfinite(height.points) ||
+        height.points < 0 || height.points > 2880 ||
+        (height.rule == RowHeightRule::Auto ? height.points != 0 : height.points == 0))
+        throw std::invalid_argument("Choose automatic height or a height above 0 and at most 2880 pt");
+}
+} // namespace
 const CellMerge *Table::mergeAt(std::size_t row, std::size_t column) const {
     for (const auto &merge : merges)
         if (merge.contains(row, column))
@@ -108,6 +137,25 @@ void validateTables(const Document &document) {
     for (const auto &table : document.tables) {
         if (!table.id || !table.rows || table.rows > 1000 || !table.columns || table.columns > 10)
             throw std::invalid_argument("Table requires 1–1000 rows and 1–10 columns");
+        validatePadding(table.padding);
+        if (!std::isfinite(table.minimumRowHeight) || table.minimumRowHeight < 0 ||
+            table.minimumRowHeight > 2880)
+            throw std::invalid_argument("Invalid table minimum row height");
+        if (!table.rowHeights.empty() && table.rowHeights.size() != table.rows)
+            throw std::invalid_argument("Row heights must cover every table row");
+        for (auto height : table.rowHeights)
+            validateRowHeight(height);
+        std::vector<bool> formatted(table.rows * table.columns);
+        if (table.cellFormats.size() > formatted.size())
+            throw std::invalid_argument("Too many cell formats");
+        for (const auto &format : table.cellFormats) {
+            validatePadding(format.padding);
+            if (format.row >= table.rows || format.column >= table.columns ||
+                static_cast<unsigned>(format.alignment) > 2 ||
+                formatted[format.row * table.columns + format.column])
+                throw std::invalid_argument("Invalid or repeated cell format");
+            formatted[format.row * table.columns + format.column] = true;
+        }
         if (!table.widths.empty() &&
             (table.widths.size() != table.columns ||
              std::any_of(table.widths.begin(), table.widths.end(),
@@ -296,6 +344,21 @@ void reshape(Editor &editor, bool row, bool insert, bool before) {
         cellBorders.push_back(item);
     }
     table.cellBorders = std::move(cellBorders);
+    std::erase_if(table.cellFormats, [&](CellFormat &format) {
+        auto &at = row ? format.row : format.column;
+        if (insert) {
+            if (at >= pivot) ++at;
+        } else if (at == pivot) {
+            return true;
+        } else if (at > pivot) --at;
+        return false;
+    });
+    if (row && !table.rowHeights.empty()) {
+        if (insert)
+            table.rowHeights.insert(table.rowHeights.begin() + pivot, RowHeight{});
+        else
+            table.rowHeights.erase(table.rowHeights.begin() + pivot);
+    }
     if (!row && !table.widths.empty()) {
         if (insert)
             table.widths.insert(table.widths.begin() + static_cast<std::ptrdiff_t>(pivot),
@@ -635,6 +698,87 @@ void Editor::distributeColumns() {
         if (!cell)
             throw std::invalid_argument("Place the caret in a table first");
         grid(e.document, cell->tableId).table->widths.clear();
+    });
+}
+
+namespace {
+struct CellSelection {
+    Table &table;
+    std::size_t firstRow, lastRow, firstColumn, lastColumn;
+};
+CellSelection selectedCells(Editor &editor) {
+    const auto focus = editor.selectedCell();
+    if (!focus)
+        throw std::invalid_argument("Place the caret in a table first");
+    auto anchor = editor.document.paragraphs[editor.selection.anchor.paragraph].cell;
+    if (!anchor || anchor->tableId != focus->tableId)
+        anchor = focus;
+    auto &table = *grid(editor.document, focus->tableId).table;
+    auto r0 = std::min(anchor->row, focus->row), r1 = std::max(anchor->row, focus->row);
+    auto c0 = std::min(anchor->column, focus->column), c1 = std::max(anchor->column, focus->column);
+    for (const auto cell : {*anchor, *focus})
+        if (const auto *merge = table.mergeAt(cell.row, cell.column)) {
+            r0 = std::min(r0, merge->row);
+            r1 = std::max(r1, merge->row + merge->rows - 1);
+            c0 = std::min(c0, merge->column);
+            c1 = std::max(c1, merge->column + merge->columns - 1);
+        }
+    return {table, r0, r1, c0, c1};
+}
+template <class Change> void formatSelectedCells(Editor &editor, Change change) {
+    auto selection = selectedCells(editor);
+    auto &table = selection.table;
+    for (auto r = selection.firstRow; r <= selection.lastRow; ++r)
+        for (auto c = selection.firstColumn; c <= selection.lastColumn; ++c) {
+            const auto *merge = table.mergeAt(r, c);
+            const auto row = merge ? merge->row : r, column = merge ? merge->column : c;
+            auto found = std::find_if(table.cellFormats.begin(), table.cellFormats.end(),
+                                      [&](const auto &f) { return f.row == row && f.column == column; });
+            if (found == table.cellFormats.end()) {
+                table.cellFormats.push_back({row, column, table.paddingAt(row, column),
+                                             table.alignmentAt(row, column)});
+                found = std::prev(table.cellFormats.end());
+            }
+            change(*found);
+        }
+}
+} // namespace
+void Editor::setCellPadding(CellPadding padding) {
+    validatePadding(padding);
+    run(*this, inTransaction_, [padding](Editor &editor) {
+        formatSelectedCells(editor, [&](auto &format) { format.padding = padding; });
+    });
+}
+void Editor::setCellPaddingSide(CellSide side, double points) {
+    if (static_cast<unsigned>(side) > 3 || !std::isfinite(points) || points < 0 || points > 144)
+        throw std::invalid_argument("Choose a cell padding side and 0–144 pt");
+    run(*this, inTransaction_, [side, points](Editor &editor) {
+        formatSelectedCells(editor, [&](auto &format) {
+            switch (side) {
+            case CellSide::Top: format.padding.top = points; break;
+            case CellSide::Right: format.padding.right = points; break;
+            case CellSide::Bottom: format.padding.bottom = points; break;
+            case CellSide::Left: format.padding.left = points; break;
+            default: break; // validated above; diagonals are borders, not padding sides
+            }
+        });
+    });
+}
+void Editor::setCellVerticalAlignment(CellVerticalAlignment alignment) {
+    if (static_cast<unsigned>(alignment) > 2)
+        throw std::invalid_argument("Invalid cell vertical alignment");
+    run(*this, inTransaction_, [alignment](Editor &editor) {
+        formatSelectedCells(editor, [&](auto &format) { format.alignment = alignment; });
+    });
+}
+void Editor::setRowHeight(RowHeight height) {
+    validateRowHeight(height);
+    run(*this, inTransaction_, [height](Editor &editor) {
+        auto selection = selectedCells(editor);
+        if (selection.table.rowHeights.empty())
+            selection.table.rowHeights.resize(selection.table.rows);
+        for (auto row = selection.firstRow; row <= selection.lastRow; ++row)
+            selection.table.rowHeights[row] = height;
     });
 }
 

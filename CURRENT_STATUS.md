@@ -26,13 +26,31 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.18 | 49a2c23 | Released 2026-11-30; run 46411873353 |
+| GitHub release (Windows x64/ARM64) | 0.6.19 | d057599 | Published 2026-12-01; tag v0.6.19 |
+| Snap edge (amd64 116 / arm64 115) | 0.6.19-preview | d057599 | Publication run 46485712755 passed |
 | Snap stable (amd64 114 / arm64 113) | 0.6.18-preview | 49a2c23 | Verified promotion run 46415981119 (2026-11-30) |
 
-Both channels read WFG1–21. Previous release: 0.6.17 (a749b5e). Release notes:
-`docs/releases/v0.6.18.md`.
+Published channels read WFG1–21. Stable remains 0.6.18. Release notes:
+`docs/releases/v0.6.19.md`.
 
-## Prepared for 0.6.19 (not published)
+## Prepared for 0.6.20 (not published)
+
+- Cell padding (four sides), top/centre/bottom vertical alignment, and automatic,
+  minimum/exact row heights in Table → Cell and row properties, with grouped undo.
+  DOCX resolves inherited geometry; WFG22 stores the additions. Old native files
+  retain their legacy defaults and remain readable.
+- Word-measured fixes: imported table defaults, row-shared vertical insets, the
+  synthetic 8 pt gap after tables, and an over-reserved three-line widow tail
+  that prevented Word's valid 3+2 split of five-line paragraphs. Exact row
+  overflow is clipped while the text remains editable. Narrow padded cells wrap.
+- Evidence and limits: `docs/evidence/2026-12-01-table-geometry.md`. Rows remain
+  unsplit, and full Word visual parity is not certified.
+- All six suites pass on Windows and Ubuntu ARM64; 114 corpus round-trips have
+  zero warnings. Matching Word page counts rise 111→112/114; median document
+  baseline p95 falls 3.3005→1.8355 pt. One note/table document worsens and remains
+  explicitly recorded in the evidence.
+
+## In 0.6.19
 
 - Paragraph spacing now overlaps inside each visible table cell, extending the
   body fix from 0.6.18. Row measurement uses the same gap as text placement.

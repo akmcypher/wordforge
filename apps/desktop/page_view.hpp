@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QTimer>
 #include <unordered_map>
+#include <array>
 class QPrinter;
 namespace wf {
 class PageView : public QAbstractScrollArea {
@@ -132,6 +133,12 @@ class PageView : public QAbstractScrollArea {
     bool setColumnWidth(double points);
     bool distributeColumns();
     bool setTableBorder(TableBorder);
+    bool setCellPadding(CellPadding);
+    bool setCellVerticalAlignment(CellVerticalAlignment);
+    bool setRowHeight(RowHeight);
+    // Padding order: top, right, bottom, left. Empty fields retain mixed values.
+    bool setCellAndRowProperties(const std::array<std::optional<double>, 4> &,
+                                 std::optional<CellVerticalAlignment>, std::optional<RowHeight>);
     bool shadeCells(std::uint32_t color); // 0 removes the fill
     // Width available for content at the caret: the page body or the table cell,
     // less the paragraph's indent and list marker.

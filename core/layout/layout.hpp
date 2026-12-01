@@ -21,6 +21,7 @@ struct CellRectangle {
     // The lines on each side and diagonal, indexed by CellSide (top, right, bottom, left,
     // down, up).
     std::array<TableBorder, 6> borders;
+    bool clipContent = false; // exact row heights can be shorter than their text
 };
 struct Layout {
     std::vector<Line> lines;

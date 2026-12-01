@@ -470,6 +470,35 @@ bool PageView::distributeColumns() {
 bool PageView::setTableBorder(TableBorder border) {
     return change([border](Editor &candidate) { candidate.setTableBorder(border); });
 }
+bool PageView::setCellPadding(CellPadding padding) {
+    return change([&](Editor &candidate) { candidate.setCellPadding(padding); });
+}
+bool PageView::setCellVerticalAlignment(CellVerticalAlignment alignment) {
+    return change([&](Editor &candidate) { candidate.setCellVerticalAlignment(alignment); });
+}
+bool PageView::setRowHeight(RowHeight height) {
+    return change([&](Editor &candidate) { candidate.setRowHeight(height); });
+}
+bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4> &padding,
+                                      std::optional<CellVerticalAlignment> alignment,
+                                      std::optional<RowHeight> height) {
+    if (!alignment && !height &&
+        std::none_of(padding.begin(), padding.end(), [](const auto &side) { return side.has_value(); }))
+        return false;
+    return change([&](Editor &candidate) {
+        candidate.transact([&](Editor &e) {
+            constexpr std::array sides{CellSide::Top, CellSide::Right,
+                                       CellSide::Bottom, CellSide::Left};
+            for (std::size_t n = 0; n < sides.size(); ++n)
+                if (padding[n])
+                    e.setCellPaddingSide(sides[n], *padding[n]);
+            if (alignment)
+                e.setCellVerticalAlignment(*alignment);
+            if (height)
+                e.setRowHeight(*height);
+        });
+    });
+}
 bool PageView::shadeCells(std::uint32_t color) {
     return change([color](Editor &candidate) { candidate.shadeCells(color); });
 }
@@ -482,8 +511,16 @@ double PageView::writingWidth() const {
     if (paragraph.cell) {
         const auto table = std::find_if(document().tables.begin(), document().tables.end(),
                                         [&](const auto &t) { return t.id == paragraph.cell->tableId; });
-        if (table != document().tables.end())
-            width = width / static_cast<double>(table->columns) - 8; // 4 pt cell padding
+        if (table != document().tables.end()) {
+            const auto &cell = *paragraph.cell;
+            const auto *merge = table->mergeAt(cell.row, cell.column);
+            const auto row = merge ? merge->row : cell.row;
+            const auto column = merge ? merge->column : cell.column;
+            const auto edges = columnEdges(*table, width);
+            const auto padding = table->paddingAt(row, column);
+            width = edges[column + (merge ? merge->columns : 1)] - edges[column] -
+                    padding.left - padding.right;
+        }
     }
     return width - paragraph.indentLeft - std::max(0.0, paragraph.indentFirstLine) -
            paragraph.indentRight - (paragraph.list == ListKind::None ? 0 : 36);

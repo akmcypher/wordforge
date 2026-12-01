@@ -253,6 +253,31 @@ TEST(Tables, ColumnWidthsFitThePageAndFollowColumnEdits) {
     EXPECT_NEAR(edges[2] - edges[1], minimumColumnWidth, 1e-9);
     EXPECT_THROW(columnEdges(Table{1, 1, 10, {}, {}}, 400), std::runtime_error);
 }
+TEST(Tables, GeometryEditsUndoAndRejectInvalidValues) {
+    Editor e;
+    e.insertTable(2, 2);
+    const CellPadding padding{6, 8, 10, 12};
+    e.setCellPadding(padding);
+    e.setCellVerticalAlignment(CellVerticalAlignment::Bottom);
+    e.setRowHeight({RowHeightRule::Exact, 60});
+    EXPECT_EQ(e.document.tables[0].paddingAt(0, 0), padding);
+    EXPECT_EQ(e.document.tables[0].alignmentAt(0, 0), CellVerticalAlignment::Bottom);
+    e.undo();
+    EXPECT_TRUE(e.document.tables[0].rowHeights.empty());
+    e.redo();
+    EXPECT_EQ(e.document.tables[0].rowHeights[0], (RowHeight{RowHeightRule::Exact, 60}));
+    e.tableRow(true, true);
+    EXPECT_EQ(e.document.tables[0].paddingAt(1, 0), padding);
+    EXPECT_EQ(e.document.tables[0].rowHeights[1], (RowHeight{RowHeightRule::Exact, 60}));
+    EXPECT_EQ(e.document.tables[0].rowHeights[0], RowHeight{});
+    e.tableColumn(true, true);
+    EXPECT_EQ(e.document.tables[0].paddingAt(1, 1), padding);
+    validateDocument(e.document);
+    EXPECT_THROW(e.setCellPadding({-1, 0, 0, 0}), std::invalid_argument);
+    EXPECT_THROW(e.setRowHeight({RowHeightRule::Exact, 0}), std::invalid_argument);
+    EXPECT_THROW(e.setRowHeight({RowHeightRule::Auto, 20}), std::invalid_argument);
+}
+
 TEST(Tables, InvalidWidthsAndMergesAreRejected) {
     auto e = grid3();
     auto document = e.document;

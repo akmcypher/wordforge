@@ -1501,6 +1501,127 @@ TEST(Spacing, CellOverlapControlsRowFittingAndContextualSpacing) {
                 height - 24, 0.01); // two contextual gaps removed
 }
 
+TEST(WordFidelity, WidowControlAllowsThreePlusTwoFromAFiveLineParagraph) {
+    Editor e;
+    e.replace(u"Filler\nAlphabet Broadcast Chocolate Dangerous Elephant");
+    e.selection = {{0, 0}, {1, e.document.paragraphs[1].text().size()}};
+    e.formatParagraph([](auto &p) {
+        p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; p.widowControl = true;
+    });
+    e.selection = {{0, 0}, {0, 0}};
+    e.formatParagraph([](auto &p) { p.spaceAfter = 80; });
+    e.setPage(PageStyle::uniform(110, 200, 20));
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.lines.size(), 6u);
+    EXPECT_EQ(layout.lines[1].page, 0u);
+    EXPECT_EQ(layout.lines[2].page, 0u);
+    EXPECT_EQ(layout.lines[3].page, 0u); // Word leaves three here, then two
+    EXPECT_EQ(layout.lines[4].page, 1u);
+    EXPECT_EQ(layout.lines[5].page, 1u);
+}
+
+TEST(TableGeometry, PaddingRowRulesAndVerticalAlignmentUseOneBox) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.insertTable(2, 2);
+    e.replace(u"Alpha");
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.setCellPadding({6, 18, 10, 12});
+    e.setRowHeight({RowHeightRule::Exact, 80});
+    e.setCellVerticalAlignment(CellVerticalAlignment::Center);
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto &cell = layout.cells[0];
+    const auto &line = layout.lines[0];
+    EXPECT_NEAR(cell.height, 80, 0.01);
+    EXPECT_NEAR(line.x, cell.x + 12, 0.01);
+    EXPECT_NEAR(line.baseline - line.shaped.ascent,
+                cell.y + 6 + (80 - 6 - 10 - line.height) / 2, 0.01);
+    e.setCellVerticalAlignment(CellVerticalAlignment::Bottom);
+    layout = engine.compose(e.document, std::move(layout));
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                layout.cells[0].y + 80 - 10 - layout.lines[0].height, 0.01);
+    e.setRowHeight({RowHeightRule::AtLeast, 100});
+    layout = engine.compose(e.document, std::move(layout));
+    EXPECT_NEAR(layout.cells[0].height, 100, 0.01);
+    e.setRowHeight({});
+    layout = engine.compose(e.document, std::move(layout));
+    EXPECT_LT(layout.cells[0].height, 80);
+}
+
+TEST(TableGeometry, ImportedDefaultsDoNotImposeNativePaddingOrMinimumHeight) {
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.insertTable(2, 1);
+    auto &table = e.document.tables[0];
+    table.padding = {0, 5.4, 0, 5.4};
+    table.minimumRowHeight = 0;
+    e.selection = {{0, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                layout.cells[0].y, 0.01);
+    EXPECT_NEAR(layout.cells[0].height, layout.lines[0].height, 0.01);
+    EXPECT_NEAR(layout.cells[1].y, layout.cells[0].y + layout.lines[0].height, 0.01);
+}
+
+TEST(TableGeometry, VerticalInsetsAlignTheRowAndFollowingBodyHasNoSyntheticGap) {
+    Editor e;
+    e.insertTable(1, 2);
+    e.replace(u"Alpha");
+    e.setCellPadding({6, 4, 10, 4});
+    e.nextCell();
+    e.replace(u"Bravo");
+    e.setCellPadding({15, 4, 2, 4});
+    e.selection = {{0, 0}, {2, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    EXPECT_NEAR(layout.lines[0].baseline, layout.lines[1].baseline, 0.01);
+    EXPECT_NEAR(layout.lines[0].baseline - layout.lines[0].shaped.ascent,
+                layout.cells[0].y + 15, 0.01);
+    EXPECT_NEAR(layout.lines[2].baseline - layout.lines[2].shaped.ascent,
+                layout.cells[0].y + layout.cells[0].height, 0.01);
+}
+
+TEST(TableGeometry, NarrowPaddedCellsWrapInsteadOfRejectingTheDocument) {
+    Editor e;
+    e.insertTable(1, 2);
+    e.replace(u"Alpha Bravo Charlie");
+    e.setColumnWidth(44);
+    e.setCellPadding({0, 5.4, 0, 5.4});
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    EXPECT_GT(layout.cells[0].height, layout.lines[0].height);
+    for (const auto &line : layout.lines)
+        if (line.box == 0)
+            EXPECT_LE(line.shaped.width, 44 - 10.8 + 8); // trailing spaces can hang
+}
+
+TEST(TableGeometry, FullyClippedCellStillTargetsItsOwnText) {
+    Editor e;
+    e.replace(u"Before\nAfter");
+    e.selection = {{1, 0}, {1, 0}};
+    e.insertTable(1, 1);
+    e.replace(u"Hidden text");
+    e.setCellPadding({6, 4, 4, 4});
+    e.setRowHeight({RowHeightRule::Exact, 5});
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    const auto &cell = layout.cells[0];
+    ASSERT_GT(cell.firstParagraph, 0u);
+    EXPECT_EQ(layout.hitTest(cell.x + 2, cell.y + 2, cell.page).paragraph, cell.firstParagraph);
+    const auto caret = layout.caret({cell.firstParagraph, 5});
+    EXPECT_GE(caret.y, cell.y);
+    EXPECT_LE(caret.y + caret.height, cell.y + cell.height);
+}
+
 TEST(Spacing, MergedCellKeepsOverlappedGapsAndIgnoresCoveredEmptyCells) {
     Shaper shaper(systemFontFiles());
     Editor e;

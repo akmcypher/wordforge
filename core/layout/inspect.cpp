@@ -287,6 +287,8 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
         json.key("height");
         json.number(cell.height);
         json.out << ',';
+        json.key("clipContent");
+        json.out << (cell.clipContent ? "true" : "false") << ',';
         json.key("firstParagraph");
         json.out << cell.firstParagraph << ',';
         json.key("lastParagraph");

@@ -1042,6 +1042,164 @@ class DesktopTest : public QObject {
         QVERIFY(window.findChild<QAction *>("printAction"));
         QCOMPARE(window.findChild<QAction *>("printAction")->shortcut(), QKeySequence(QKeySequence::Print));
     }
+    void cellAndRowPropertiesDialogUndo() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        auto *action = window.findChild<QAction *>("tableCellPropertiesAction");
+        QVERIFY(action);
+        QVERIFY(!action->isEnabled());
+        QVERIFY(view->insertTable(2, 2));
+        QVERIFY(action->isEnabled());
+        const auto cell = *view->selectedCell();
+        const auto originalWidth = view->writingWidth();
+        bool controlsFound = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *top = dialog->findChild<QDoubleSpinBox *>("cellPaddingTop");
+            auto *right = dialog->findChild<QDoubleSpinBox *>("cellPaddingRight");
+            auto *bottom = dialog->findChild<QDoubleSpinBox *>("cellPaddingBottom");
+            auto *left = dialog->findChild<QDoubleSpinBox *>("cellPaddingLeft");
+            auto *alignment = dialog->findChild<QComboBox *>("cellVerticalAlignment");
+            auto *rule = dialog->findChild<QComboBox *>("rowHeightRule");
+            auto *height = dialog->findChild<QDoubleSpinBox *>("rowHeightValue");
+            controlsFound = top && right && bottom && left && alignment && rule && height;
+            if (!controlsFound) {
+                dialog->reject();
+                return;
+            }
+            controlsFound = !height->isEnabled();
+            top->setValue(0.1);
+            right->setValue(0.2);
+            bottom->setValue(0.3);
+            left->setValue(0.4);
+            alignment->setCurrentIndex(2);
+            rule->setCurrentIndex(1);
+            controlsFound = controlsFound && height->isEnabled();
+            rule->setCurrentIndex(2);
+            height->setValue(1.5);
+            dialog->accept();
+        });
+        action->trigger();
+        QVERIFY(controlsFound);
+        constexpr double pointsPerCm = 72 / 2.54;
+        const auto &table = view->document().tables[0];
+        const auto padding = table.paddingAt(cell.row, cell.column);
+        QVERIFY(qAbs(padding.top - 0.1 * pointsPerCm) < 0.0001);
+        QVERIFY(qAbs(padding.right - 0.2 * pointsPerCm) < 0.0001);
+        QVERIFY(qAbs(padding.bottom - 0.3 * pointsPerCm) < 0.0001);
+        QVERIFY(qAbs(padding.left - 0.4 * pointsPerCm) < 0.0001);
+        QVERIFY(table.alignmentAt(cell.row, cell.column) == wf::CellVerticalAlignment::Bottom);
+        QVERIFY(table.rowHeights[cell.row].rule == wf::RowHeightRule::Exact);
+        QVERIFY(qAbs(table.rowHeights[cell.row].points - 1.5 * pointsPerCm) < 0.0001);
+        QVERIFY(qAbs(view->writingWidth() - (originalWidth + 8 - 0.6 * pointsPerCm)) < 0.0001);
+        view->undo();
+        const auto &restored = view->document().tables[0];
+        QVERIFY(restored.paddingAt(cell.row, cell.column) == wf::CellPadding{});
+        QVERIFY(restored.alignmentAt(cell.row, cell.column) == wf::CellVerticalAlignment::Top);
+        QVERIFY(restored.rowHeights.empty());
+        QCOMPARE(view->writingWidth(), originalWidth);
+        view->redo();
+        QVERIFY(view->document().tables[0].paddingAt(cell.row, cell.column) == padding);
+        // Cancelling must discard edits, including a different row-height rule.
+        QTimer::singleShot(0, &window, [] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            dialog->findChild<QComboBox *>("rowHeightRule")->setCurrentIndex(0);
+            dialog->findChild<QDoubleSpinBox *>("cellPaddingTop")->setValue(2);
+            dialog->reject();
+        });
+        action->trigger();
+        QVERIFY(view->document().tables[0].paddingAt(cell.row, cell.column) == padding);
+        QVERIFY(view->document().tables[0].rowHeights[cell.row].rule == wf::RowHeightRule::Exact);
+    }
+    void cellAndRowPropertiesPreserveMixedSelection() {
+        wf::Editor seed;
+        seed.insertTable(2, 1);
+        seed.setCellPadding({2, 3, 4, 5});
+        seed.setRowHeight({wf::RowHeightRule::AtLeast, 30});
+        seed.selection = {{1, 0}, {1, 0}};
+        seed.setCellPadding({6, 7, 8, 9});
+        seed.setCellVerticalAlignment(wf::CellVerticalAlignment::Bottom);
+        seed.setRowHeight({wf::RowHeightRule::Exact, 60});
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument(seed.document);
+        view->selectRange({{0, 0}, {1, 0}});
+        auto *action = window.findChild<QAction *>("tableCellPropertiesAction");
+        QVERIFY(action && action->isEnabled());
+        const auto initial = view->document().tables[0];
+        const auto selection = view->selection();
+        auto showDialog = [&](const std::function<void(QDialog *)> &edit) {
+            QTimer::singleShot(0, &window, [edit] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                edit(dialog);
+                dialog->accept();
+            });
+            action->trigger();
+        };
+        auto verifyGeometry = [&] {
+            const auto &table = view->document().tables[0];
+            return table.paddingAt(0, 0) == initial.paddingAt(0, 0) &&
+                   table.paddingAt(1, 0) == initial.paddingAt(1, 0) &&
+                   table.rowHeights == initial.rowHeights;
+        };
+        // Accepting focus values unchanged must not normalize the mixed selection.
+        showDialog([](QDialog *) {});
+        QVERIFY(verifyGeometry());
+        QVERIFY(view->document().tables[0].cellFormats == initial.cellFormats);
+        showDialog([](QDialog *dialog) {
+            dialog->findChild<QComboBox *>("cellVerticalAlignment")->setCurrentIndex(1);
+        });
+        QVERIFY(verifyGeometry());
+        for (std::size_t row = 0; row < 2; ++row)
+            QVERIFY(view->document().tables[0].alignmentAt(row, 0) == wf::CellVerticalAlignment::Center);
+        view->undo();
+        QVERIFY(view->document().tables[0].cellFormats == initial.cellFormats);
+        // Unchanged OK must preserve the redo branch as well as the document.
+        showDialog([](QDialog *) {});
+        view->redo();
+        for (std::size_t row = 0; row < 2; ++row)
+            QVERIFY(view->document().tables[0].alignmentAt(row, 0) == wf::CellVerticalAlignment::Center);
+        view->undo();
+        // A single side and alignment share one undo without copying the other sides.
+        showDialog([](QDialog *dialog) {
+            dialog->findChild<QDoubleSpinBox *>("cellPaddingLeft")->setValue(0.5);
+            dialog->findChild<QComboBox *>("cellVerticalAlignment")->setCurrentIndex(0);
+        });
+        constexpr double pointsPerCm = 72 / 2.54;
+        for (std::size_t row = 0; row < 2; ++row) {
+            auto expected = initial.paddingAt(row, 0);
+            expected.left = 0.5 * pointsPerCm;
+            QVERIFY(view->document().tables[0].paddingAt(row, 0) == expected);
+            QVERIFY(view->document().tables[0].alignmentAt(row, 0) == wf::CellVerticalAlignment::Top);
+        }
+        QVERIFY(view->document().tables[0].rowHeights == initial.rowHeights);
+        QCOMPARE(view->selection().anchor.paragraph, selection.anchor.paragraph);
+        QCOMPARE(view->selection().focus.paragraph, selection.focus.paragraph);
+        view->undo();
+        QVERIFY(verifyGeometry());
+        QVERIFY(view->document().tables[0].cellFormats == initial.cellFormats);
+        view->redo();
+        QVERIFY(qAbs(view->document().tables[0].paddingAt(0, 0).left - 0.5 * pointsPerCm) < 0.0001);
+        view->undo();
+        // Height-only edits must retain each cell's distinct formatting.
+        showDialog([](QDialog *dialog) {
+            dialog->findChild<QComboBox *>("rowHeightRule")->setCurrentIndex(0);
+        });
+        QVERIFY(view->document().tables[0].cellFormats == initial.cellFormats);
+        for (const auto &height : view->document().tables[0].rowHeights)
+            QVERIFY(height == wf::RowHeight{});
+        view->undo();
+        QVERIFY(verifyGeometry());
+    }
     void tableBordersAndShadingDialogs() {
         wf::MainWindow window;
         window.show();

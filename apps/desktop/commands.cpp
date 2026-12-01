@@ -310,6 +310,88 @@ const Table *caretTable(PageView *view) {
             return &table;
     return nullptr;
 }
+void cellAndRowPropertiesDialog(PageView *view, QWidget *parent) {
+    const auto *table = caretTable(view);
+    const auto cell = view->selectedCell();
+    if (!table || !cell)
+        return;
+    const auto *merge = table->mergeAt(cell->row, cell->column);
+    const auto row = merge ? merge->row : cell->row;
+    const auto column = merge ? merge->column : cell->column;
+    auto padding = table->paddingAt(row, column);
+    auto height = table->rowHeights.empty() ? RowHeight{} : table->rowHeights[cell->row];
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Cell and row properties");
+    dialog.setObjectName("cellAndRowPropertiesDialog");
+    auto *form = new QFormLayout(&dialog);
+    constexpr double pointsPerCm = 72 / 2.54;
+    const std::array<std::pair<const char *, double CellPadding::*>, 4> sides{{
+        {"Top", &CellPadding::top}, {"Right", &CellPadding::right},
+        {"Bottom", &CellPadding::bottom}, {"Left", &CellPadding::left}}};
+    std::array<QDoubleSpinBox *, 4> boxes{};
+    std::array<double, 4> shown{};
+    for (std::size_t n = 0; n < sides.size(); ++n) {
+        auto *box = boxes[n] = new QDoubleSpinBox;
+        box->setObjectName(QString("cellPadding%1").arg(sides[n].first));
+        box->setDecimals(3);
+        box->setRange(0, 5.08);
+        box->setSuffix(" cm");
+        box->setSingleStep(0.1);
+        box->setValue(padding.*sides[n].second / pointsPerCm);
+        shown[n] = box->value();
+        form->addRow(QString("%1 padding").arg(sides[n].first), box);
+    }
+    auto *vertical = new QComboBox;
+    vertical->setObjectName("cellVerticalAlignment");
+    vertical->addItems({"Top", "Centre", "Bottom"});
+    vertical->setCurrentIndex(static_cast<int>(table->alignmentAt(row, column)));
+    const auto shownAlignment = vertical->currentIndex();
+    form->addRow("Vertical alignment", vertical);
+    auto *rule = new QComboBox;
+    rule->setObjectName("rowHeightRule");
+    rule->addItems({"Automatic", "At least", "Exact"});
+    rule->setCurrentIndex(static_cast<int>(height.rule));
+    const auto shownRule = rule->currentIndex();
+    form->addRow("Row height", rule);
+    auto *value = new QDoubleSpinBox;
+    value->setObjectName("rowHeightValue");
+    value->setDecimals(3);
+    value->setRange(0.001, 100);
+    value->setSuffix(" cm");
+    value->setSingleStep(0.1);
+    value->setValue((height.points > 0 ? height.points : 24) / pointsPerCm);
+    const auto shownHeight = value->value();
+    value->setEnabled(rule->currentIndex() != 0);
+    QObject::connect(rule, &QComboBox::currentIndexChanged, value,
+                     [value](int index) { value->setEnabled(index != 0); });
+    form->addRow("Height", value);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    // Apply only fields whose displayed values changed; the selection may contain
+    // different padding, alignments and row heights from the focus cell.
+    std::array<std::optional<double>, 4> changedPadding{};
+    for (std::size_t n = 0; n < sides.size(); ++n)
+        if (boxes[n]->value() != shown[n])
+            changedPadding[n] = boxes[n]->value() * pointsPerCm;
+    std::optional<CellVerticalAlignment> changedAlignment;
+    if (vertical->currentIndex() != shownAlignment)
+        changedAlignment = static_cast<CellVerticalAlignment>(vertical->currentIndex());
+    std::optional<RowHeight> changedHeight;
+    if (rule->currentIndex() != shownRule ||
+        (rule->currentIndex() != 0 && value->value() != shownHeight)) {
+        height.rule = static_cast<RowHeightRule>(rule->currentIndex());
+        if (height.rule == RowHeightRule::Auto)
+            height.points = 0;
+        else if (value->value() != shownHeight || height.points == 0)
+            height.points = value->value() * pointsPerCm;
+        changedHeight = height;
+    }
+    view->setCellAndRowProperties(changedPadding, changedAlignment, changedHeight);
+}
 // Table borders: one width (0 for none), style and colour for every line of the table.
 void tableBorderDialog(PageView *view, QWidget *parent) {
     const auto *table = caretTable(view);
@@ -726,6 +808,8 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     create("tableColumnWidth", "Column width…", "Table",
            [this, view] { columnWidthDialog(view, window_); })
         ->setIconText("Width");
+    create("tableCellProperties", "Cell and row properties\u2026", "Table",
+           [this, view] { cellAndRowPropertiesDialog(view, window_); });
     create("tableBorders", "Borders…", "Table", [this, view] { tableBorderDialog(view, window_); })
         ->setIconText("Borders");
     create("tableShading", "Cell shading…", "Table",
@@ -971,6 +1055,7 @@ void Commands::sync() {
     get("tableSplit")->setEnabled(table && table->mergeAt(cell->row, cell->column));
     get("tableColumnWidth")->setEnabled(table && table->columns > 1);
     get("tableDistribute")->setEnabled(table && table->columns > 1 && !table->widths.empty());
+    get("tableCellProperties")->setEnabled(table != nullptr);
     get("tableBorders")->setEnabled(table != nullptr);
     get("tableShading")->setEnabled(table != nullptr);
     get("tableNoShading")->setEnabled(table && !table->shading.empty());

@@ -155,6 +155,16 @@ std::uint64_t tableKey(const Table &table) {
         key.add(static_cast<std::uint64_t>(item.row)).add(static_cast<std::uint64_t>(item.column))
             .add(static_cast<std::uint64_t>(item.side)).add(item.border.width)
             .add(static_cast<std::uint64_t>(item.border.color));
+    auto padding = [&](CellPadding p) { key.add(p.top).add(p.right).add(p.bottom).add(p.left); };
+    padding(table.padding);
+    key.add(table.minimumRowHeight);
+    for (const auto &height : table.rowHeights)
+        key.add(static_cast<std::uint64_t>(height.rule)).add(height.points);
+    for (const auto &format : table.cellFormats) {
+        key.add(static_cast<std::uint64_t>(format.row)).add(static_cast<std::uint64_t>(format.column))
+            .add(static_cast<std::uint64_t>(format.alignment));
+        padding(format.padding);
+    }
     return key.value;
 }
 // Header and footer lines are marked so incremental composition can tell them apart from
@@ -491,7 +501,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             for (const auto &run : paragraph.runs)
                 if (run.image() && run.image()->width > textWidth)
                     throw std::runtime_error("Picture is wider than this paragraph's writing area");
-            if (textWidth < 36)
+            // Cells can legitimately have less than half an inch after their
+            // padding and paragraph indents; Word wraps inside that remaining width.
+            if (textWidth < (paragraph.cell ? 1 : 36))
                 throw std::runtime_error("Paragraph indent leaves insufficient writing space");
             UErrorCode error = U_ZERO_ERROR;
             std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> breaks(
@@ -839,12 +851,26 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                         grown = true;
                     }
             }
+            // Word shares the largest vertical insets across a row. Spanning cells
+            // contribute at their opening and closing row only.
+            std::vector<double> rowTop(groupEnd - cell.row), rowBottom(groupEnd - cell.row);
+            for (auto r = cell.row; r < groupEnd; ++r)
+                for (std::size_t c = 0; c < table.columns; ++c) {
+                    const auto *merge = table.mergeAt(r, c);
+                    if (merge && (merge->row != r || merge->column != c))
+                        continue;
+                    const auto padding = table.paddingAt(r, c);
+                    rowTop[r - cell.row] = std::max(rowTop[r - cell.row], padding.top);
+                    const auto last = merge ? r + merge->rows - 1 : r;
+                    rowBottom[last - cell.row] = std::max(rowBottom[last - cell.row], padding.bottom);
+                }
             // One box per visible cell; covered cells' paragraphs go into their merged cell,
             // and empty ones overlay its last line so they add no height.
             struct Box {
                 std::size_t row, column, rows = 1, columns = 1;
                 std::vector<Line> lines;
-                double height = 4;
+                double height = 0;
+                CellPadding padding;
                 std::size_t first = 0, last = 0;
                 bool seen = false;
                 std::optional<double> previousAfter;
@@ -866,6 +892,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     box.rows = merge ? merge->rows : 1;
                     box.columns = merge ? merge->columns : 1;
                     box.first = end;
+                    box.padding = table.paddingAt(row, column);
+                    box.padding.top = rowTop[row - cell.row];
+                    box.padding.bottom = rowBottom[row + box.rows - 1 - cell.row];
+                    box.height = box.padding.top;
                     box.seen = true;
                 }
                 box.first = std::min(box.first, end);
@@ -885,13 +915,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 notesSoFar += countNotes(p);
                 const auto firstEndnote = endnoteIds.size() + 1;
                 collectEndnotes(p);
-                for (auto line : measure(p, boxWidth - 8, labels[end], firstNote, firstEndnote)) {
+                const double writingWidth = boxWidth - box.padding.left - box.padding.right;
+                if (writingWidth < 1)
+                    throw std::runtime_error("Cell padding leaves no writing space");
+                for (auto line : measure(p, writingWidth, labels[end], firstNote, firstEndnote)) {
                     line.paragraph = end;
-                    line.x += 4 + edges[column];
-                    line.markerX += 4 + edges[column];
+                    line.x += box.padding.left + edges[column];
+                    line.markerX += box.padding.left + edges[column];
                     if (ghost) {
                         line.baseline =
-                            std::max(4.0, box.height - line.height) + line.shaped.ascent;
+                            std::max(box.padding.top, box.height - line.height) + line.shaped.ascent;
                     } else {
                         line.baseline = box.height + line.shaped.ascent;
                         box.height += line.height;
@@ -904,19 +937,34 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 }
             }
             // Row heights: single-row cells first, then spanning cells stretch their last row.
-            std::vector<double> heights(groupEnd - cell.row, 24);
+            const auto rowHeight = [&](std::size_t row) {
+                return table.rowHeights.empty() ? RowHeight{} : table.rowHeights[row];
+            };
+            std::vector<double> heights(groupEnd - cell.row, table.minimumRowHeight);
+            for (auto r = cell.row; r < groupEnd; ++r) {
+                const auto rule = rowHeight(r);
+                if (rule.rule == RowHeightRule::Exact)
+                    heights[r - cell.row] = rule.points;
+                else if (rule.rule == RowHeightRule::AtLeast)
+                    heights[r - cell.row] = std::max(heights[r - cell.row], rule.points);
+            }
             for (const auto &[key, box] : boxes)
-                if (box.rows == 1)
+                if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
                     heights[box.row - cell.row] =
-                        std::max(heights[box.row - cell.row], box.height + 4);
+                        std::max(heights[box.row - cell.row], box.height + box.padding.bottom);
             for (const auto &[key, box] : boxes) {
                 if (box.rows == 1)
                     continue;
                 double spanned = 0;
                 for (auto r = box.row; r < box.row + box.rows; ++r)
                     spanned += heights[r - cell.row];
-                if (box.height + 4 > spanned)
-                    heights[box.row + box.rows - 1 - cell.row] += box.height + 4 - spanned;
+                // Exact rows never grow. A spanning cell stretches the last flexible row.
+                if (box.height + box.padding.bottom > spanned)
+                    for (auto r = box.row + box.rows; r-- > box.row;)
+                        if (rowHeight(r).rule != RowHeightRule::Exact) {
+                            heights[r - cell.row] += box.height + box.padding.bottom - spanned;
+                            break;
+                        }
             }
             double groupHeight = 0;
             for (auto h : heights)
@@ -947,18 +995,22 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                                          table.borderAt(box.row, box.column, CellSide::Left),
                                          table.borderAt(box.row, box.column, CellSide::DiagonalDown),
                                          table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
+                auto &rectangle = result.cells.back();
+                rectangle.clipContent = box.height + box.padding.bottom > height;
+                const double spare = std::max(0.0, height - box.height - box.padding.bottom);
+                const auto alignment = table.alignmentAt(box.row, box.column);
+                const double offset = alignment == CellVerticalAlignment::Bottom ? spare
+                                      : alignment == CellVerticalAlignment::Center ? spare / 2 : 0;
                 for (auto &line : box.lines) {
                     line.page = pageIndex;
                     line.box = result.cells.size() - 1;
                     line.x += columnLeft();
                     line.markerX += columnLeft();
-                    line.baseline += top;
+                    line.baseline += top + offset;
                     result.lines.push_back(std::move(line));
                 }
             }
             y += groupHeight;
-            if (groupEnd == table.rows)
-                y += 8;
             sectionBottom = std::max(sectionBottom, y);
             // No checkpoints inside the row group (the reused vector may hold old ones).
             for (auto k = index + 1; k < end; ++k)
@@ -1052,7 +1104,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             if (paragraph.widowControl && paragraphLines.size() > 1) {
                 if (n == segmentStart)
                     reserve = std::min(paragraphLines.size() - n, std::size_t{2});
-                if (n + 3 == paragraphLines.size() && n != segmentStart + 1)
+                // Only a three-line segment itself must stay whole. After two
+                // lines are already placed, a three-line tail may split as 1+2.
+                if (n + 3 == paragraphLines.size() && n == segmentStart)
                     reserve = 3;
                 if (n + 2 == paragraphLines.size() && n > segmentStart + 1)
                     reserve = 2;
@@ -1258,6 +1312,10 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
         if (targetCell != noBox && line.box != targetCell)
             continue;
         const double top = line.baseline - line.shaped.ascent;
+        if (line.box != noBox && cells[line.box].clipContent &&
+            (top >= cells[line.box].y + cells[line.box].height ||
+             top + line.height <= cells[line.box].y))
+            continue;
         const double vertical = y < top                 ? top - y
                                 : y > top + line.height ? y - top - line.height
                                                         : 0;
@@ -1273,7 +1331,7 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
         }
     }
     if (!closest)
-        return {};
+        return targetCell == noBox ? Position{} : Position{cells[targetCell].firstParagraph, 0};
     std::size_t offset = closest->start;
     distance = std::numeric_limits<double>::max();
     for (auto [position, caretX] : closest->caretStops) {
@@ -1302,6 +1360,12 @@ Layout::Caret Layout::caret(Position position) const {
             x = caretX;
             break;
         }
-    return {match->x + x, match->baseline - match->shaped.ascent, match->height, match->page};
+    double top = match->baseline - match->shaped.ascent, height = match->height;
+    if (match->box != noBox && cells[match->box].clipContent) {
+        const auto &cell = cells[match->box];
+        height = std::min(height, cell.height);
+        top = std::clamp(top, cell.y, cell.y + cell.height - height);
+    }
+    return {match->x + x, top, height, match->page};
 }
 } // namespace wf

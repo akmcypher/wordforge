@@ -1,5 +1,28 @@
 # Native WFG schema and migration
 
+**WFG22 (table geometry; 0.6.20)** adds:
+- Table attributes `paddingTop`, `paddingRight`, `paddingBottom`, `paddingLeft`
+  (points, finite, 0-144; omitted sides default to 4) and `minimumRowHeight`
+  (points, finite, 0-2880; omitted defaults to 24).
+- Sparse `<cellFormat row column paddingTop paddingRight paddingBottom paddingLeft
+  alignment>` children. Row/column are exact zero-based indices inside the table,
+  unique per cell. Padding is fully resolved when written; omitted sides on input
+  take the table's defaults. `alignment` is `top`, `center` or `bottom`, default `top`.
+  Cells without a format use table padding and top alignment.
+- Ordered `<rowHeight rule points>` children: either none (all automatic), or exactly
+  one per row in row order. Both attributes are required. `rule` is `auto`, `atLeast`
+  or `exact`; `points` is finite, 0-2880. Automatic heights require 0; minimum
+  and exact heights require a positive value. Automatic rows use content height and the table minimum; minimum rows
+  also respect their specified height; exact rows use their height and clip overflow.
+
+WFG22 is selected only when table padding or minimum row height differs from the
+native defaults, or a row-height array or sparse cell-format array is present.
+It includes WFG21. Unknown/duplicate attributes, unknown children, duplicate cell
+formats, out-of-range indices and incomplete row-height arrays are rejected.
+WFG1-21 remain readable with their original 4 pt padding, 24 pt minimum rows and
+top alignment; those versions reject the new geometry attributes and children.
+Tables continue to use ZIP transport. No DOCX preservation claim is implied.
+
 **WFG21 (unequal page margins, underline styles, capitals; 0.6.16)** adds:
 - **Page margins:** the root attributes `marginBottom`, `marginLeft` and `marginRight`
   (points, 0–1400) beside `margin`, which is now the top margin. Each section break

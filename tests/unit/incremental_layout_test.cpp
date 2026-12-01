@@ -46,6 +46,7 @@ void expectSame(const Layout &a, const Layout &b) {
         EXPECT_EQ(a.cells[i].firstParagraph, b.cells[i].firstParagraph);
         EXPECT_EQ(a.cells[i].lastParagraph, b.cells[i].lastParagraph);
         EXPECT_EQ(a.cells[i].fill, b.cells[i].fill);
+        EXPECT_EQ(a.cells[i].clipContent, b.cells[i].clipContent);
     }
     EXPECT_EQ(a.noteSeparators, b.noteSeparators);
 }
@@ -417,4 +418,16 @@ TEST(IncrementalLayout, CellSpacingChangesAndUndoMatchFreshComposition) {
         });
         s.edit([&](Editor &editor) { editor.undo(); });
     }
+}
+
+TEST(IncrementalLayout, TableGeometryChangesMatchFreshComposition) {
+    Editor e;
+    e.insertTable(20, 2);
+    e.replace(u"Alpha\nBravo\nCharlie");
+    Session s(std::move(e));
+    s.edit([](Editor &editor) { editor.setCellPadding({0, 12, 8, 18}); });
+    s.edit([](Editor &editor) { editor.setRowHeight({RowHeightRule::Exact, 25}); });
+    s.edit([](Editor &editor) { editor.setCellVerticalAlignment(CellVerticalAlignment::Bottom); });
+    for (int i = 0; i < 3; ++i)
+        s.edit([](Editor &editor) { editor.undo(); });
 }

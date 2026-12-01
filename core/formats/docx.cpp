@@ -2436,6 +2436,105 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 conditional(parts, "seCell");
             return parts;
         };
+        // Resolve each margin independently: omitted sides inherit, including explicit zero.
+        auto readMargins = [&](pugi::xml_node margins, CellPadding &padding) {
+            for (auto side : margins.children()) {
+                double *target = nullptr;
+                if (is(side, "top")) target = &padding.top;
+                else if (is(side, "bottom")) target = &padding.bottom;
+                else if (is(side, "left") || is(side, "start")) target = &padding.left;
+                else if (is(side, "right") || is(side, "end")) target = &padding.right;
+                else {
+                    if (side.type() == pugi::node_element)
+                        warn(warnings, "An unsupported table cell margin was omitted.");
+                    continue;
+                }
+                const auto type = attr(side, "type");
+                if (type == "nil") {
+                    *target = 0;
+                    continue;
+                }
+                if (!type.empty() && type != "dxa") {
+                    warn(warnings, "An unsupported table cell margin type was omitted.");
+                    continue;
+                }
+                const auto value = attr(side, "w");
+                if (value.empty()) {
+                    warn(warnings, "A table cell margin without a width was omitted.");
+                    continue;
+                }
+                const auto points = measure(value, 20) / 20;
+                if (!std::isfinite(points) || points < 0 || points > 144) {
+                    warn(warnings, "An out-of-range table cell margin was omitted.");
+                    continue;
+                }
+                *target = points;
+            }
+        };
+        auto readAlignment = [&](pugi::xml_node properties, CellVerticalAlignment &alignment) {
+            if (const auto node = child(properties, "vAlign")) {
+                const auto value = val(node);
+                if (value == "top") alignment = CellVerticalAlignment::Top;
+                else if (value == "center") alignment = CellVerticalAlignment::Center;
+                else if (value == "bottom") alignment = CellVerticalAlignment::Bottom;
+                else warn(warnings, "An unsupported table cell vertical alignment was omitted.");
+            }
+        };
+        auto readHeight = [&](pugi::xml_node properties, RowHeight &height) {
+            if (const auto node = child(properties, "trHeight")) {
+                const auto rule = attr(node, "hRule");
+                RowHeightRule resolved;
+                if (rule == "auto") resolved = RowHeightRule::Auto;
+                else if (rule.empty() || rule == "atLeast") resolved = RowHeightRule::AtLeast;
+                else if (rule == "exact") resolved = RowHeightRule::Exact;
+                else {
+                    warn(warnings, "An unsupported table row height rule was omitted.");
+                    return;
+                }
+                const auto value = val(node);
+                const auto points = resolved == RowHeightRule::Auto ? 0 :
+                    value.empty() ? 0 : measure(value, 20) / 20;
+                if (!std::isfinite(points) || points < 0 || points > 2880 ||
+                    (resolved != RowHeightRule::Auto && points == 0)) {
+                    warn(warnings, "An out-of-range table row height was omitted.");
+                    return;
+                }
+                height = {resolved, points};
+            }
+        };
+        created.padding = {0, 5.4, 0, 5.4};
+        created.minimumRowHeight = 0;
+        for (auto part : styleChain)
+            readMargins(child(child(part, "tblPr"), "tblCellMar"), created.padding);
+        const auto stylePadding = created.padding;
+        readMargins(child(child(table, "tblPr"), "tblCellMar"), created.padding);
+        created.rowHeights.resize(rows.size());
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            for (auto part : partsFor(r, 0))
+                readHeight(child(part, "trPr"), created.rowHeights[r]);
+            // The source row is available even if its first cell spans grid columns.
+            if (!rows[r].empty() && rows[r][0])
+                readHeight(child(rows[r][0].parent(), "trPr"), created.rowHeights[r]);
+            for (std::size_t c = 0; c < columns; ++c) {
+                auto padding = stylePadding;
+                auto alignment = CellVerticalAlignment::Top;
+                for (auto part : partsFor(r, c)) {
+                    readMargins(child(child(part, "tblPr"), "tblCellMar"), padding);
+                    readMargins(child(child(part, "tcPr"), "tcMar"), padding);
+                    readAlignment(child(part, "tcPr"), alignment);
+                }
+                readMargins(child(child(table, "tblPr"), "tblCellMar"), padding);
+                if (c < rows[r].size() && rows[r][c]) {
+                    const auto properties = child(rows[r][c], "tcPr");
+                    readMargins(child(properties, "tcMar"), padding);
+                    readAlignment(properties, alignment);
+                }
+                const auto *merge = created.mergeAt(r, c);
+                if ((!merge || (merge->row == r && merge->column == c)) &&
+                    (padding != created.padding || alignment != CellVerticalAlignment::Top))
+                    created.cellFormats.push_back({r, c, padding, alignment});
+            }
+        }
         // Cell fills from the style, under the cell's own.
         for (std::size_t r = 0; r < rows.size(); ++r)
             for (std::size_t c = 0; c < columns; ++c) {
@@ -3328,6 +3427,15 @@ std::string serializeDocx(const Document &document) {
             element(section, "titlePg");
         wroteSection = true;
     };
+    auto writeMargins = [&](pugi::xml_node margins, const CellPadding &padding) {
+        for (const auto &[name, points] :
+             {std::pair{"top", padding.top}, {"left", padding.left},
+              {"bottom", padding.bottom}, {"right", padding.right}}) {
+            auto margin = element(margins, name);
+            set(margin, "w", points * 20);
+            set(margin, "type", std::string("dxa"));
+        }
+    };
     std::optional<TableCell> previousCell;
     pugi::xml_node tableNode, rowNode, cellNode;
     std::vector<double> edges;
@@ -3352,12 +3460,7 @@ std::string serializeDocx(const Document &document) {
                 for (const auto *side : {"top", "left", "bottom", "right", "insideH", "insideV"})
                     writeBorder(element(borders, side), table.border);
                 set(element(properties, "tblLayout"), "type", std::string("fixed"));
-                auto margins = element(properties, "tblCellMar");
-                for (const auto *side : {"top", "left", "bottom", "right"}) {
-                    auto margin = element(margins, side);
-                    set(margin, "w", 80);
-                    set(margin, "type", std::string("dxa"));
-                }
+                writeMargins(element(properties, "tblCellMar"), table.padding);
                 auto grid = element(tableNode, "tblGrid");
                 for (std::size_t column = 0; column < table.columns; ++column)
                     set(element(grid, "gridCol"), "w", (edges[column + 1] - edges[column]) * 20);
@@ -3368,7 +3471,16 @@ std::string serializeDocx(const Document &document) {
             if (previousCell != paragraph.cell) {
                 if (!cell.column) {
                     rowNode = element(tableNode, "tr");
-                    element(element(rowNode, "trPr"), "cantSplit");
+                    auto rowProperties = element(rowNode, "trPr");
+                    element(rowProperties, "cantSplit");
+                    auto height = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[cell.row];
+                    if (height.rule != RowHeightRule::Exact && table.minimumRowHeight > 0 &&
+                        (height.rule == RowHeightRule::Auto || height.points < table.minimumRowHeight))
+                        height = {RowHeightRule::AtLeast, table.minimumRowHeight};
+                    auto heightNode = element(rowProperties, "trHeight");
+                    set(heightNode, "val", height.points * 20);
+                    set(heightNode, "hRule", std::string(height.rule == RowHeightRule::Exact ? "exact" :
+                        height.rule == RowHeightRule::AtLeast ? "atLeast" : "auto"));
                 }
                 // A tc for each anchor and for the first column of a merge's later rows
                 // (a vMerge continuation); cells covered across are spanned by gridSpan.
@@ -3409,6 +3521,12 @@ std::string serializeDocx(const Document &document) {
                         set(shading, "color", std::string("auto"));
                         set(shading, "fill", hex(fill));
                     }
+                    const auto padding = table.paddingAt(ownRow, ownColumn);
+                    if (padding != table.padding)
+                        writeMargins(element(properties, "tcMar"), padding);
+                    const auto alignment = table.alignmentAt(ownRow, ownColumn);
+                    property(properties, "vAlign", std::string(alignment == CellVerticalAlignment::Center ?
+                        "center" : alignment == CellVerticalAlignment::Bottom ? "bottom" : "top"));
                     if (anchor)
                         anchors[{cell.row, cell.column}] = cellNode;
                     else

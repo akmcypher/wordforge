@@ -151,6 +151,7 @@ std::string pageKey(const Layout &layout, std::size_t page) {
         keyValue(key, cell.y);
         keyValue(key, cell.width);
         keyValue(key, cell.height);
+        keyValue(key, cell.clipContent);
         keyValue(key, cell.fill);
         for (const auto &border : cell.borders) {
             keyValue(key, border.width);
@@ -358,6 +359,12 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
             }
         for (const auto *source : {&layout.lines, &layout.furniture})
         for (const auto &line : pageLines(*source, page)) {
+            const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
+            SkAutoCanvasRestore restore(canvas, clip);
+            if (clip) {
+                const auto &cell = layout.cells[line.box];
+                canvas->clipRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height));
+            }
             paintRuns(line, [&](const GlyphRun &run, double x) {
                 if (run.style.highlight) {
                     SkPaint background;
@@ -431,6 +438,12 @@ void PageRenderer::drawSelection(SkCanvas &canvas, const Layout &layout, Selecti
     for (const auto &line : layout.lines)
         if (line.page == page && line.paragraph >= start.paragraph &&
             line.paragraph <= end.paragraph) {
+            const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
+            SkAutoCanvasRestore restore(&canvas, clip);
+            if (clip) {
+                const auto &cell = layout.cells[line.box];
+                canvas.clipRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height));
+            }
             const auto a = line.paragraph == start.paragraph ? start.offset : line.start;
             const auto b = line.paragraph == end.paragraph ? end.offset : line.end;
             for (std::size_t i = 1; i < line.caretStops.size(); ++i) {

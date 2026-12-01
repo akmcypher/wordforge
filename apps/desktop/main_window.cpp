@@ -457,7 +457,7 @@ void MainWindow::buildUi() {
                                     "tableColumnRight", "", "tableDeleteRow",
                                     "tableDeleteColumn", "tableDelete", "", "tableMerge",
                                     "tableSplit", "tableColumnWidth", "tableDistribute", "",
-                                    "tableBorders", "tableShading", "tableNoShading"});
+                                    "tableCellProperties", "tableBorders", "tableShading", "tableNoShading"});
     fill(format->addMenu("Page setup"), {"marginsDefault", "marginsNormal", "marginsModerate",
                                          "marginsNarrow", "marginsCustom", "",
                                          "portrait", "landscape", "", "paperA4", "paperLetter", "",

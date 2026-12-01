@@ -119,6 +119,20 @@ std::vector<TabStop> readTabs(pugi::xml_node node) {
     validateParagraphFormat(format);
     return tabs;
 }
+constexpr const char *alignmentNames[] = {"top", "center", "bottom"};
+constexpr const char *heightRuleNames[] = {"auto", "atLeast", "exact"};
+void writePadding(pugi::xml_node node, const CellPadding &padding) {
+    node.append_attribute("paddingTop").set_value(padding.top, 17);
+    node.append_attribute("paddingRight").set_value(padding.right, 17);
+    node.append_attribute("paddingBottom").set_value(padding.bottom, 17);
+    node.append_attribute("paddingLeft").set_value(padding.left, 17);
+}
+CellPadding readPadding(pugi::xml_node node, const CellPadding &fallback) {
+    return {number(node, "paddingTop", fallback.top, 0, 144),
+            number(node, "paddingRight", fallback.right, 0, 144),
+            number(node, "paddingBottom", fallback.bottom, 0, 144),
+            number(node, "paddingLeft", fallback.left, 0, 144)};
+}
 void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c);
 void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
     auto node = root.append_child("style");
@@ -473,10 +487,15 @@ std::string serializeNative(const Document &document) {
                     [&](const ParagraphStyle &s) { return styledLine(s.character); }) ||
         std::any_of(document.styles.characterStyles.begin(), document.styles.characterStyles.end(),
                     [&](const NamedCharacterStyle &s) { return styledLine(s.character); });
+    const bool tableGeometry = std::any_of(document.tables.begin(), document.tables.end(),
+        [](const Table &table) {
+            return table.padding != CellPadding{} || table.minimumRowHeight != 24 ||
+                   !table.rowHeights.empty() || !table.cellFormats.empty();
+        });
     const bool semantic = styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
-                          paired || titled || margined;
-    root.append_attribute("version") = margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+                          paired || titled || margined || tableGeometry;
+    root.append_attribute("version") = tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -618,6 +637,10 @@ std::string serializeNative(const Document &document) {
         node.append_attribute("id") = static_cast<unsigned long long>(table.id);
         node.append_attribute("rows") = static_cast<unsigned long long>(table.rows);
         node.append_attribute("columns") = static_cast<unsigned long long>(table.columns);
+        if (table.padding != CellPadding{})
+            writePadding(node, table.padding);
+        if (table.minimumRowHeight != 24)
+            node.append_attribute("minimumRowHeight").set_value(table.minimumRowHeight, 17);
         if (table.border != TableBorder{}) {
             node.append_attribute("borderWidth") = table.border.width;
             node.append_attribute("borderColor") =
@@ -640,6 +663,18 @@ std::string serializeNative(const Document &document) {
             item.append_attribute("column") = static_cast<unsigned long long>(merge.column);
             item.append_attribute("rows") = static_cast<unsigned long long>(merge.rows);
             item.append_attribute("columns") = static_cast<unsigned long long>(merge.columns);
+        }
+        for (const auto &format : table.cellFormats) {
+            auto item = node.append_child("cellFormat");
+            item.append_attribute("row") = static_cast<unsigned long long>(format.row);
+            item.append_attribute("column") = static_cast<unsigned long long>(format.column);
+            writePadding(item, format.padding);
+            item.append_attribute("alignment") = alignmentNames[static_cast<int>(format.alignment)];
+        }
+        for (const auto &height : table.rowHeights) {
+            auto item = node.append_child("rowHeight");
+            item.append_attribute("rule") = heightRuleNames[static_cast<int>(height.rule)];
+            item.append_attribute("points").set_value(height.points, 17);
         }
         static constexpr const char *sides[] = {"top",  "right",        "bottom",
                                                 "left", "diagonalDown", "diagonalUp"};
@@ -824,13 +859,14 @@ Document parseNative(const std::string &input) {
          version != "6" && version != "7" && version != "8" && version != "9" && version != "10" &&
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
-         version != "19" && version != "20" && version != "21"))
+         version != "19" && version != "20" && version != "21" && version != "22"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
-    const bool v21 = version == "21";
+    const bool v22 = version == "22";
+    const bool v21 = version == "21" || v22;
     const bool v20 = version == "20" || v21;
     const bool v19 = version == "19" || v20;
     const bool v18 = version == "18" || v19;
@@ -1044,7 +1080,11 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if ((version == "5" || v6) && std::string_view(p.name()) == "table") {
-            if (v20)
+            if (v22)
+                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
+                               "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+                               "minimumRowHeight"});
+            else if (v20)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle"});
             else if (v11)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor"});
@@ -1057,11 +1097,43 @@ Document parseNative(const std::string &input) {
                     number(p, "borderColor", 0xff805a3b, 0, 4294967295.0));
                 table.border.style = borderStyle(p, "borderStyle");
             }
+            if (v22) {
+                table.padding = readPadding(p, table.padding);
+                table.minimumRowHeight = number(p, "minimumRowHeight", 24, 0, 2880);
+            }
+            std::set<std::pair<std::size_t, std::size_t>> formattedCells;
             for (auto nested : p.children()) {
                 if (indentation(nested))
                     continue;
                 const std::string_view name = nested.name();
-                if (v19 && name == "cellBorder") {
+                if (v22 && name == "cellFormat") {
+                    attributes(nested, {"row", "column", "paddingTop", "paddingRight",
+                                        "paddingBottom", "paddingLeft", "alignment"});
+                    const auto row = index(nested, "row", true);
+                    const auto column = index(nested, "column", true);
+                    if (nested.first_child() || row >= table.rows || column >= table.columns ||
+                        table.cellFormats.size() >= 10000 ||
+                        !formattedCells.emplace(row, column).second)
+                        throw std::runtime_error("Invalid native cell format");
+                    const std::string_view alignment = nested.attribute("alignment").value();
+                    const auto which = !nested.attribute("alignment") || alignment == "top"
+                        ? CellVerticalAlignment::Top
+                        : alignment == "center" ? CellVerticalAlignment::Center
+                        : alignment == "bottom" ? CellVerticalAlignment::Bottom
+                        : throw std::runtime_error("Invalid native cell alignment");
+                    table.cellFormats.push_back({row, column, readPadding(nested, table.padding), which});
+                } else if (v22 && name == "rowHeight") {
+                    attributes(nested, {"rule", "points"});
+                    if (nested.first_child() || !nested.attribute("points") ||
+                        table.rowHeights.size() >= table.rows || table.rowHeights.size() >= 1000)
+                        throw std::runtime_error("Invalid native row height");
+                    const std::string_view rule = nested.attribute("rule").value();
+                    const auto which = rule == "auto" ? RowHeightRule::Auto
+                        : rule == "atLeast" ? RowHeightRule::AtLeast
+                        : rule == "exact" ? RowHeightRule::Exact
+                        : throw std::runtime_error("Invalid native row height rule");
+                    table.rowHeights.push_back({which, number(nested, "points", 0, 0, 2880)});
+                } else if (v19 && name == "cellBorder") {
                     if (v20)
                         attributes(nested, {"row", "column", "side", "width", "color", "style"});
                     else
@@ -1106,6 +1178,8 @@ Document parseNative(const std::string &input) {
                 } else
                     throw std::runtime_error("Unexpected native table metadata content");
             }
+            if (!table.rowHeights.empty() && table.rowHeights.size() != table.rows)
+                throw std::runtime_error("Incomplete native row heights");
             document.tables.push_back(std::move(table));
             continue;
         }

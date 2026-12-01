@@ -2383,9 +2383,12 @@ TEST(CellBorders, WordCellAndStyleBordersShowSideBySideAndRoundTrip) {
     // Cells with sides of their own: both header cells, the red one, both last-row cells.
     EXPECT_EQ(body.select_nodes("//w:tcBorders").size(), 5u);
 
-    // WFG19 keeps them.
+    // Cell borders need WFG19, but imported Word geometry also needs WFG22:
+    // zero vertical padding, 5.4 pt horizontal padding and no native 24 pt minimum.
+    EXPECT_EQ(table.padding, (CellPadding{0, 5.4, 0, 5.4}));
+    EXPECT_DOUBLE_EQ(table.minimumRowHeight, 0);
     const auto native = serializeNative(imported.document);
-    EXPECT_NE(opc::read(native).at("document.xml").find("version=\"19\""), std::string::npos);
+    EXPECT_NE(opc::read(native).at("document.xml").find("version=\"22\""), std::string::npos);
     EXPECT_EQ(parseNative(native).tables, imported.document.tables);
 }
 
@@ -2493,4 +2496,106 @@ TEST(Underlines, WordUnderlineStylesRoundTrip) {
     EXPECT_FALSE(dotDash.warnings.empty());
     EXPECT_EQ(dotDash.document.paragraphs[0].runs[0].style.underlineStyle, UnderlineStyle::Dashed);
     EXPECT_EQ(dotDash.document.paragraphs[0].runs[1].style.underlineStyle, UnderlineStyle::Single);
+}
+
+
+TEST(Docx, TableGeometryInheritanceAndRoundTrip) {
+    auto parts = opc::read(serializeDocx(Document{}));
+    auto &styles = parts["word/styles.xml"];
+    styles.insert(styles.rfind("</w:styles>"),
+        "<w:style w:type='table' w:styleId='BaseGeometry'><w:tblPr><w:tblCellMar>"
+        "<w:left w:w='160' w:type='dxa'/><w:right w:w='180' w:type='dxa'/>"
+        "</w:tblCellMar></w:tblPr><w:tcPr><w:vAlign w:val='center'/></w:tcPr></w:style>"
+        "<w:style w:type='table' w:styleId='Geometry'><w:basedOn w:val='BaseGeometry'/>"
+        "<w:tblPr><w:tblCellMar><w:top w:w='40' w:type='dxa'/></w:tblCellMar></w:tblPr>"
+        "<w:tblStylePr w:type='firstRow'><w:tcPr><w:tcMar>"
+        "<w:top w:w='100' w:type='dxa'/><w:bottom w:w='60' w:type='dxa'/>"
+        "</w:tcMar><w:vAlign w:val='bottom'/></w:tcPr>"
+        "</w:tblStylePr></w:style>");
+    parts["word/document.xml"] =
+        "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body>"
+        "<w:tbl><w:tblPr><w:tblStyle w:val='Geometry'/><w:tblLook w:firstRow='1'/>"
+        "<w:tblCellMar><w:top w:w='0' w:type='dxa'/></w:tblCellMar></w:tblPr>"
+        "<w:tr><w:trPr><w:trHeight w:val='600' w:hRule='exact'/></w:trPr>"
+        "<w:tc><w:tcPr><w:tcMar><w:left w:w='0' w:type='dxa'/></w:tcMar>"
+        "<w:vAlign w:val='top'/></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:trPr><w:trHeight w:val='400'/></w:trPr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:trPr><w:trHeight w:val='0' w:hRule='auto'/></w:trPr>"
+        "<w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>";
+    const auto imported = parseDocx(opc::write(parts));
+    ASSERT_TRUE(imported.warnings.empty());
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.padding, (CellPadding{0, 9, 0, 8}));
+    EXPECT_DOUBLE_EQ(table.minimumRowHeight, 0);
+    EXPECT_EQ(table.paddingAt(0, 0), (CellPadding{0, 9, 3, 0}));
+    EXPECT_EQ(table.paddingAt(0, 1), (CellPadding{0, 9, 3, 8}));
+    EXPECT_EQ(table.alignmentAt(0, 0), CellVerticalAlignment::Top);
+    EXPECT_EQ(table.alignmentAt(0, 1), CellVerticalAlignment::Bottom);
+    EXPECT_EQ(table.alignmentAt(1, 0), CellVerticalAlignment::Center);
+    ASSERT_EQ(table.rowHeights.size(), 3u);
+    EXPECT_EQ(table.rowHeights[0], (RowHeight{RowHeightRule::Exact, 30}));
+    EXPECT_EQ(table.rowHeights[1], (RowHeight{RowHeightRule::AtLeast, 20}));
+    EXPECT_EQ(table.rowHeights[2], (RowHeight{RowHeightRule::Auto, 0}));
+    const auto again = parseDocx(serializeDocx(imported.document));
+    EXPECT_TRUE(again.warnings.empty());
+    const auto &back = again.document.tables.at(0);
+    EXPECT_EQ(back.padding, table.padding);
+    EXPECT_EQ(back.rowHeights, table.rowHeights);
+    for (std::size_t r = 0; r < table.rows; ++r)
+        for (std::size_t c = 0; c < table.columns; ++c) {
+            EXPECT_EQ(back.paddingAt(r, c), table.paddingAt(r, c));
+            EXPECT_EQ(back.alignmentAt(r, c), table.alignmentAt(r, c));
+        }
+}
+
+TEST(Docx, TableGeometryWordDefaultsAndUnsupportedValues) {
+    auto parts = opc::read(serializeDocx(Document{}));
+    parts["word/document.xml"] =
+        "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body>"
+        "<w:tbl><w:tblPr><w:tblCellMar><w:left w:w='100' w:type='pct'/></w:tblCellMar></w:tblPr>"
+        "<w:tr><w:trPr><w:trHeight w:val='100' w:hRule='unknown'/></w:trPr>"
+        "<w:tc><w:tcPr><w:vAlign w:val='both'/></w:tcPr><w:p/></w:tc></w:tr>"
+        "</w:tbl></w:body></w:document>";
+    const auto imported = parseDocx(opc::write(parts));
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.paddingAt(0, 0), (CellPadding{0, 5.4, 0, 5.4}));
+    EXPECT_EQ(table.alignmentAt(0, 0), CellVerticalAlignment::Top);
+    EXPECT_DOUBLE_EQ(table.minimumRowHeight, 0);
+    EXPECT_GE(imported.warnings.size(), 3u);
+}
+
+TEST(Docx, NativeTableGeometryDefaultsExportExplicitly) {
+    Editor editor;
+    editor.insertTable(1, 1);
+    const auto imported = parseDocx(serializeDocx(editor.document));
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.paddingAt(0, 0), CellPadding{});
+    ASSERT_EQ(table.rowHeights.size(), 1u);
+    EXPECT_EQ(table.rowHeights[0], (RowHeight{RowHeightRule::AtLeast, 24}));
+}
+
+
+TEST(Docx, CustomPaddingKeepsCellTopOverrideSeparateFromRowPlacement) {
+    // Geometry from the Word-created custom-padding fixture. Word's rendered row
+    // placement must not be encoded by replacing the other cell's stored padding.
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:tbl><w:tblPr><w:tblCellMar>"
+        "<w:top w:w='120' w:type='dxa'/><w:left w:w='240' w:type='dxa'/>"
+        "<w:bottom w:w='200' w:type='dxa'/><w:right w:w='360' w:type='dxa'/>"
+        "</w:tblCellMar></w:tblPr><w:tr><w:tc><w:p/></w:tc>"
+        "<w:tc><w:tcPr><w:tcMar><w:top w:w='300' w:type='dxa'/></w:tcMar>"
+        "</w:tcPr><w:p/></w:tc></w:tr><w:tr><w:tc><w:p/></w:tc>"
+        "<w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>")));
+    ASSERT_TRUE(imported.warnings.empty());
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.padding, (CellPadding{6, 18, 10, 12}));
+    EXPECT_EQ(table.paddingAt(0, 0), table.padding);
+    EXPECT_EQ(table.paddingAt(0, 1), (CellPadding{15, 18, 10, 12}));
+    EXPECT_EQ(table.paddingAt(1, 0), table.padding);
+    EXPECT_EQ(table.paddingAt(1, 1), table.padding);
+    const auto again = parseDocx(serializeDocx(imported.document));
+    ASSERT_TRUE(again.warnings.empty());
+    const auto &back = again.document.tables.at(0);
+    EXPECT_EQ(back.padding, table.padding);
+    EXPECT_EQ(back.cellFormats, table.cellFormats);
 }

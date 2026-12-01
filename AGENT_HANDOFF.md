@@ -20,16 +20,18 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
     stamps, copy-on-write paragraphs, incremental word count, O(1) page positions,
     and PR #57's per-paragraph pagination keys and in-place checkpoints
 
-  Native format WFG21; the reader supports WFG1–21. WFG21 (unequal page margins,
-  underline styles and capitals) shipped in 0.6.16, so further format changes need WFG22.
+  Released native format WFG21; the 0.6.20 branch adds WFG22 for table geometry
+  and reads WFG1–22. Only documents needing the new geometry use WFG22.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
-- Last published release: **v0.6.18** (tag at 49a2c23, 2026-11-30).
+- Last published release: **v0.6.19** (tag at d057599, 2026-12-01).
   - Windows installers and ZIPs are checksum-verified.
   - Snap stable is `0.6.18-preview`, amd64 rev 114 / arm64 rev 113, promoted by verified
     run 46415981119 on 2026-11-30. Windows publication run 46411873353 succeeded.
   - Both channels read WFG1–21.
+  - Snap edge is 0.6.19-preview, amd64 116 / arm64 115, publication run
+    46485712755. Stable remains 0.6.18; no stable promotion of 0.6.19 is claimed.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
   again; nothing is promoted until both archives verify.
@@ -50,7 +52,15 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Next work (in order)
 
-0. The 0.6.19 branch extends overlap to paragraphs inside each visible cell.
+0. The 0.6.20 branch adds cell padding, row heights and vertical alignment, from
+   the model through DOCX/WFG22, layout/rendering, controls and undo. Imported
+   tables resolve Word's padding and natural row minimum instead of native 4/24.
+   Row vertical insets share their maxima; no synthetic after-table gap. Exact
+   rows clip overflow. Widow control allows a five-line paragraph to split 3+2
+   rather than over-reserving its final three. See
+   `docs/evidence/2026-12-01-table-geometry.md` for measurements and limits.
+
+   Merged 0.6.19 extends overlap to paragraphs inside each visible cell.
    It keeps the first before/final after, skips covered empty merge paragraphs,
    and shares measurement for row sizing and placement. Cell insets, row-height
    properties and row splitting remain open. See

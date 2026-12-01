@@ -324,6 +324,38 @@ TEST(Rendering, UnderlineStylesDrawTheirPatterns) {
     EXPECT_EQ(runs(ink(UnderlineStyle::Double, true)), 2);
     EXPECT_GT(count(ink(UnderlineStyle::Thick, true)), count(ink(UnderlineStyle::Single, true)));
 }
+TEST(Rendering, ExactRowsClipOverflowWithoutDiscardingEditableText) {
+    Editor e;
+    e.insertTable(1, 1);
+    e.setTableBorder({0, 0xff000000});
+    e.replace(u"Alpha\nBravo\nCharlie\nDelta\nEcho\nFoxtrot");
+    e.selection = {{0, 0}, {5, 7}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
+    e.setRowHeight({RowHeightRule::Exact, 30});
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    ASSERT_TRUE(layout.cells[0].clipContent);
+    const auto cell = layout.cells[0];
+    auto inkBelow = [&](const Layout &scene) {
+        PageRenderer renderer;
+        renderer.synchronize(scene);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600, 850));
+        renderer.drawPage(*surface->getCanvas(), 0);
+        SkPixmap pixels;
+        surface->peekPixels(&pixels);
+        int ink = 0;
+        for (int y = std::ceil(cell.y + cell.height + 1); y < cell.y + cell.height + 35; ++y)
+            for (int x = std::ceil(cell.x + 3); x < cell.x + 100; ++x)
+                ink += (pixels.getColor(x, y) & 0xffffff) != 0xffffff;
+        return ink;
+    };
+    EXPECT_EQ(inkBelow(layout), 0);
+    layout.cells[0].clipContent = false;
+    EXPECT_GT(inkBelow(layout), 20);
+    EXPECT_EQ(e.document.paragraphs[5].text(), u"Foxtrot");
+}
+
 TEST(Rendering, ExportsPdfAndPagePngsFromTheSameScene) {
     Editor editor;
     editor.replace(u"First page");
