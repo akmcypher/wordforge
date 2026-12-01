@@ -175,7 +175,7 @@ function Get-NamedFonts([string]$docx) {
             $reader = New-Object IO.StreamReader ($entry.Open())
             $xml = $reader.ReadToEnd(); $reader.Close()
             # Fonts runs ask for (rFonts) and the theme's Latin major and minor fonts.
-            foreach ($m in [regex]::Matches($xml, '<w:rFonts[^>]*>')) {
+            foreach ($m in [regex]::Matches($xml, '<w:rFonts\b[^>]*>')) {
                 foreach ($a in [regex]::Matches($m.Value, 'w:(?:ascii|hAnsi|cs|eastAsia)="([^"]+)"')) { $names[$a.Groups[1].Value] = 1 }
             }
             foreach ($m in [regex]::Matches($xml, '<a:(?:major|minor)Font>\s*<a:latin typeface="([^"]+)"')) { $names[$m.Groups[1].Value] = 1 }
