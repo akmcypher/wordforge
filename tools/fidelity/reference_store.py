@@ -28,7 +28,7 @@ def sha256(path: str) -> str:
 
 
 def load(path: str) -> dict:
-    with open(path, encoding="utf-8-sig") as f:
+    with open(path, encoding="utf-8-sig", newline="") as f:
         return json.load(f)
 
 
@@ -57,7 +57,11 @@ def verify(root: str, corpus: str | None = None) -> dict:
         if manifest.get("status") != "ok":
             continue  # recorded as failed or timed out in Word: not a reference
         bad = False
-        for artifact, info in manifest.get("artifacts", {}).items():
+        artifacts = manifest.get("artifacts", {})
+        if not {"word.pdf", "word-facts.json"}.issubset(artifacts):
+            errors.append(f"{name}: manifest is missing a Word PDF or document facts")
+            continue
+        for artifact, info in artifacts.items():
             path = os.path.join(folder, artifact)
             if not os.path.exists(path) or sha256(path) != info["sha256"]:
                 errors.append(f"{name}: {artifact} is missing or does not match its checksum")

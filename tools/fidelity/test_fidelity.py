@@ -197,6 +197,17 @@ class ReferenceStoreTest(unittest.TestCase):
         self.write_environment("blocked")
         self.assertTrue(any("blocked" in e for e in reference_store.verify(self.set)["errors"]))
 
+    def test_successful_reference_must_list_both_word_artifacts(self):
+        path = os.path.join(self.set, "doc", "manifest.json")
+        manifest = reference_store.load(path)
+        del manifest["artifacts"]["word-facts.json"]
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            json.dump(manifest, f)
+        self.write_environment()
+        result = reference_store.verify(self.set, self.corpus)
+        self.assertEqual(result["documents"], [])
+        self.assertIn("missing a Word PDF or document facts", result["errors"][0])
+
 
 class MatrixTest(unittest.TestCase):
     def test_repository_matrix_is_valid(self):

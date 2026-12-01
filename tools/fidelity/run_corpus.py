@@ -104,7 +104,10 @@ def main(argv: list[str]) -> int:
 
     summary = {"schema": "wordforge-fidelity-run/1", "references": os.path.abspath(args.references),
                "environment": verified["environment"], "tool": os.path.abspath(args.tool), "toolSha256": sha256(tool),
-               "documents": len(rows), "samePageCount": sum(1 for r in rows if r.get("wordPages") == r.get("wordforgePages")),
+               "documents": len(rows),
+               "comparedDocuments": sum("wordPages" in r for r in rows),
+               "samePageCount": sum("wordPages" in r and r["wordPages"] == r.get("wordforgePages")
+                                    for r in rows),
                "severity": dict(Counter(r["severity"] for r in rows)),
                "mean": {k: mean(k) for k in ("samePage", "lineStarts", "sameFont", "ssim150", "paragraphSamePage", "dyP95")},
                "categories": dict(categories.most_common()), "rows": rows}

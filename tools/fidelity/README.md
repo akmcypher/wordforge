@@ -16,6 +16,8 @@ Wordforge is from Word, document by document.
 | `matrix.py` | Validates `docs/compat/docx-matrix.json` (eight levels per feature, kept apart) and renders it into `COMPATIBILITY_MATRIX.md`. |
 | `word-fidelity.ps1` | The older structural check (text, structures and formatting after a Wordforge save, measured in Word). |
 | `make-word-corpus.ps1` | Builds the corpus with Word. |
+| `expand_word_corpus.py` | Generates 400 controlled inputs across 20 scenario families and writes a manifest with feature labels and source checksums. Its `--check` mode validates the generated set. |
+| `table_pagination_fixtures.py` | Generates five small inputs for measuring row splits, split restrictions and repeated table headers. |
 
 ## Running it
 
@@ -34,6 +36,14 @@ out\fidelity-venv\Scripts\python tools\fidelity\run_corpus.py --references out\f
 # Framework tests (no Word needed)
 out\fidelity-venv\Scripts\python -m unittest discover -s tools\fidelity -p "test_*.py"
 ```
+
+For the expanded run, generate inputs with
+`python tools/fidelity/expand_word_corpus.py --out out/fidelity/expanded`.
+Run `word-reference.ps1` on `out/fidelity/expanded` as a separate set, then use
+`reference_store.py verify <set> --corpus out/fidelity/expanded` before comparing.
+Add the count of successful, checksum-verified references to the verified
+count from the original corpus. Input manifests record the scenario family so
+comparison results can be reviewed by feature as well as in aggregate.
 
 ## Root-cause categories
 
