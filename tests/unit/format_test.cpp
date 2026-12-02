@@ -967,3 +967,66 @@ TEST(NativeFormat, RejectsMalformedWfg22TableGeometry) {
     EXPECT_THROW(parseNative(package("", cell, "21")), std::exception);
     EXPECT_THROW(parseNative(package("", row, "21")), std::exception);
 }
+
+TEST(NativeFormat, RowPaginationSelectsWfg23AndPreservesSemanticParagraphs) {
+    for (bool headersOnly : {false, true}) {
+        Editor e;
+        e.insertTable(2, 1);
+        e.replace(u"semantic");
+        e.selection = {{0, 0}, {0, 8}};
+        e.format([](CharacterStyle &style) { style.bold = true; });
+        e.formatParagraph([](ParagraphFormat &format) { format.spaceBefore = 7; });
+        if (headersOnly) e.setTableHeaderRows(1);
+        else e.setRowAllowSplit(false);
+        auto bytes = serializeNative(e.document);
+        EXPECT_NE(opc::read(bytes).at("document.xml").find("version=\"23\""), std::string::npos);
+        auto back = parseNative(bytes);
+        EXPECT_EQ(back.tables, e.document.tables);
+        EXPECT_EQ(back.styles, e.document.styles);
+        auto expected = e.document.paragraphs[0];
+        expected.revision = 0;
+        EXPECT_EQ(back.paragraphs[0], expected);
+        EXPECT_EQ(parseNative(serializeNative(back)).tables, back.tables);
+    }
+    Editor defaults;
+    defaults.insertTable(2, 1);
+    defaults.document.tables[0].rowCantSplit = {false, false};
+    auto bytes = serializeNative(defaults.document);
+    EXPECT_EQ(opc::read(bytes).at("document.xml").find("version=\"23\""), std::string::npos);
+    auto old = parseNative(bytes);
+    EXPECT_TRUE(old.tables[0].rowCantSplit.empty());
+    EXPECT_EQ(old.tables[0].headerRows, 0u);
+}
+
+TEST(NativeFormat, StrictWfg23RowPaginationAndOlderVersionRejection) {
+    Editor e;
+    e.insertTable(2, 1);
+    e.setTableHeaderRows(1);
+    e.document.tables[0].widths = {100}; // ensure a nonempty table element
+    const auto xml = opc::read(serializeNative(e.document)).at("document.xml");
+    auto package = [&](const std::string &attrs, const std::string &children,
+                       const std::string &version = "23") {
+        auto candidate = xml;
+        auto at = candidate.find("headerRows=\"1\"");
+        candidate.replace(at, std::string("headerRows=\"1\"").size(), attrs);
+        candidate.insert(candidate.find("</table>"), children);
+        at = candidate.find("version=\"23\"");
+        candidate.replace(at, std::string("version=\"23\"").size(), "version=\"" + version + "\"");
+        return opc::write({{"document.xml", candidate}});
+    };
+    const std::string flag = "<rowPagination cantSplit='true'/>";
+    EXPECT_NO_THROW(parseNative(package("", flag + flag)));
+    for (auto attrs : {"headerRows='3'", "headerRows='-1'", "headerRows='1.5'",
+                       "headerRows='1' headerRows='1'"})
+        EXPECT_THROW(parseNative(package(attrs, "")), std::exception) << attrs;
+    for (const auto &children : {flag, flag + flag + flag,
+            std::string("<rowPagination/><rowPagination/>"),
+            std::string("<rowPagination cantSplit='1'/>") + flag,
+            std::string("<rowPagination cantSplit='true' extra='1'/>") + flag,
+            std::string("<rowPagination cantSplit='true'><x/></rowPagination>") + flag})
+        EXPECT_THROW(parseNative(package("", children)), std::exception) << children;
+    for (auto version : {"5", "21", "22"}) {
+        EXPECT_THROW(parseNative(package("headerRows='1'", "", version)), std::exception);
+        EXPECT_THROW(parseNative(package("", flag + flag, version)), std::exception);
+    }
+}

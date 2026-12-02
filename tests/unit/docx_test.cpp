@@ -2599,3 +2599,206 @@ TEST(Docx, CustomPaddingKeepsCellTopOverrideSeparateFromRowPlacement) {
     EXPECT_EQ(back.padding, table.padding);
     EXPECT_EQ(back.cellFormats, table.cellFormats);
 }
+
+TEST(Docx, RowPaginationImportsBooleanValuesAndOnlyContiguousHeaders) {
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:tbl>"
+        "<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:trPr><w:cantSplit w:val='off'/><w:tblHeader w:val='1'/></w:trPr><w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:trPr><w:cantSplit w:val='true'/><w:tblHeader w:val='false'/></w:trPr><w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>"
+        "</w:tbl><w:p/>")));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &table = imported.document.tables.at(0);
+    EXPECT_EQ(table.rowCantSplit, (std::vector<bool>{true, false, true, false}));
+    EXPECT_EQ(table.headerRows, 2u);
+    const auto parts = opc::read(serializeDocx(imported.document));
+    pugi::xml_document xml;
+    ASSERT_TRUE(xml.load_string(parts.at("word/document.xml").c_str()));
+    EXPECT_EQ(xml.select_nodes("//w:trPr/w:cantSplit").size(), 2u);
+    EXPECT_EQ(xml.select_nodes("//w:trPr/w:tblHeader").size(), 2u);
+    const auto back = parseDocx(serializeDocx(imported.document));
+    EXPECT_EQ(back.document.tables[0].rowCantSplit, table.rowCantSplit);
+    EXPECT_EQ(back.document.tables[0].headerRows, table.headerRows);
+}
+
+TEST(Docx, DefaultRowsExportWithoutSplitProhibitionOrHeaders) {
+    Editor e;
+    e.insertTable(2, 1);
+    const auto xml = opc::read(serializeDocx(e.document)).at("word/document.xml");
+    EXPECT_EQ(xml.find("cantSplit"), std::string::npos);
+    EXPECT_EQ(xml.find("tblHeader"), std::string::npos);
+    const auto back = parseDocx(serializeDocx(e.document));
+    EXPECT_TRUE(back.document.tables[0].rowCantSplit.empty());
+    EXPECT_EQ(back.document.tables[0].headerRows, 0u);
+}
+
+TEST(Docx, UnsupportedBodyNoEditRoundTripKeepsExactSourcePackage) {
+    auto parts = wordDocument("<w:p><w:r><w:t>editable</w:t></w:r>"
+        "<w:customXml w:element='kept'><w:r><w:t>opaque</w:t></w:r></w:customXml></w:p>");
+    parts["vendor/opaque.bin"] = std::string("opaque\0bytes", 12);
+    const auto bytes = opc::write(parts);
+    const auto imported = parseDocx(bytes);
+    ASSERT_FALSE(imported.warnings.empty());
+    EXPECT_EQ(serializeDocx(imported.document), bytes);
+}
+
+TEST(Docx, UnsupportedSourceRejectsEditsAndNativeLossButUndoRestoresExactExport) {
+    const auto bytes = opc::write(wordDocument("<w:p><w:r><w:t>editable</w:t></w:r>"
+        "<w:customXml w:element='kept'><w:r><w:t>opaque</w:t></w:r></w:customXml></w:p>"));
+    auto imported = parseDocx(bytes);
+    ASSERT_FALSE(imported.warnings.empty());
+    Editor e;
+    e.reset(imported.document);
+    e.replace(u"changed\n"); // structural edits remain outside the safe text-span slice
+    EXPECT_THROW(serializeDocx(e.document), std::runtime_error);
+    EXPECT_THROW(serializeNative(e.document), std::runtime_error);
+    ASSERT_TRUE(e.undo());
+    EXPECT_EQ(serializeDocx(e.document), bytes);
+    EXPECT_THROW(serializeNative(e.document), std::runtime_error);
+    ASSERT_TRUE(e.redo());
+    EXPECT_THROW(serializeDocx(e.document), std::runtime_error);
+}
+
+TEST(Docx, OriginalSourceGuardChecksContentBeyondTextAndRevisionNumbers) {
+    const auto bytes = opc::write(wordDocument("<w:p><w:r><w:t>editable</w:t></w:r>"
+        "<w:customXml w:element='opaque'/></w:p>"));
+    const auto imported = parseDocx(bytes);
+    ASSERT_FALSE(imported.warnings.empty());
+    auto reject = [&](auto change) {
+        auto copy = imported.document;
+        change(copy);
+        copy.revision = imported.document.revision; // a revision stamp is not evidence
+        EXPECT_THROW(serializeDocx(copy), std::exception);
+    };
+    reject([](Document &d) { d.page.marginLeft += 1; });
+    reject([](Document &d) { d.trackChanges = !d.trackChanges; });
+    reject([](Document &d) { d.styles.find("Normal")->name = "Renamed"; });
+    reject([](Document &d) { d.paragraphs.edit(0).spaceBefore += 1; });
+    reject([](Document &d) { d.paragraphs.edit(0).runs[0].link = "https://example.com/new"; });
+    reject([](Document &d) { d.preserved = std::make_shared<const PreservedPackage>(); });
+    Editor e;
+    e.reset(imported.document);
+    e.replace(u"new\nparagraph"); // allocate an ID; undo retains allocator high-water mark
+    ASSERT_TRUE(e.undo());
+    EXPECT_GT(e.document.nextId, imported.document.nextId);
+    EXPECT_EQ(serializeDocx(e.document), bytes);
+    auto cacheOnly = imported.document;
+    cacheOnly.revision += 10;
+    cacheOnly.paragraphs.edit(0).revision += 20;
+    EXPECT_EQ(serializeDocx(cacheOnly), bytes);
+}
+
+TEST(Docx, SupportedImportsStillAllowEditedDocxAndNativeSaving) {
+    const auto imported = parseDocx(opc::write(wordDocument("<w:p><w:r><w:t>plain</w:t></w:r></w:p>")));
+    ASSERT_TRUE(imported.warnings.empty());
+    Editor e;
+    e.reset(imported.document);
+    e.replace(u"new ");
+    const auto saved = serializeDocx(e.document);
+    EXPECT_EQ(parseDocx(saved).document.text(), e.document.text());
+    EXPECT_NO_THROW(parseNative(serializeNative(e.document)));
+}
+
+TEST(Docx, SafeSingleTextEditPreservesOpaqueSiblingAndRelationshipPayloads) {
+    auto parts = wordDocument("<w:p><w:r><w:t>Unique plain text</w:t></w:r>"
+        "<w:opaque r:id='opaque1' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+        "<w:payload attr='leave me alone'/></w:opaque></w:p>",
+        "<Relationship Id='opaque1' Type='urn:vendor:opaque' Target='../vendor/data.bin'/>");
+    parts["vendor/data.bin"] = std::string("opaque\0payload", 14);
+    const auto original = opc::write(parts);
+    const auto imported = parseDocx(original);
+    ASSERT_FALSE(imported.warnings.empty());
+    Editor e;
+    e.reset(imported.document);
+    e.selection = {{0, 7}, {0, 12}};
+    e.replace(u"safe & <new>");
+    const auto saved = serializeDocx(e.document);
+    const auto back = opc::read(saved);
+    ASSERT_EQ(back.size(), parts.size());
+    for (const auto &[name, payload] : parts)
+        if (name != "word/document.xml") EXPECT_EQ(back.at(name), payload) << name;
+    auto expectedXml = parts.at("word/document.xml");
+    expectedXml.replace(expectedXml.find("Unique plain text"), 17, "Unique safe &amp; &lt;new&gt; text");
+    EXPECT_EQ(back.at("word/document.xml"), expectedXml);
+    const auto again = parseDocx(saved);
+    EXPECT_EQ(again.document.text(), e.document.text());
+    EXPECT_EQ(again.warnings, imported.warnings);
+    EXPECT_EQ(serializeDocx(again.document), saved);
+    EXPECT_THROW(serializeNative(e.document), std::runtime_error);
+    ASSERT_TRUE(e.undo());
+    EXPECT_EQ(serializeDocx(e.document), original);
+}
+
+TEST(Docx, ControlledEditRejectsAmbiguousTextAndOpaqueDescendants) {
+    for (const auto &body : {
+        std::string("<w:p><w:r><w:t>same</w:t></w:r></w:p><w:p><w:r><w:t>same</w:t></w:r><w:opaque/></w:p>"),
+        std::string("<w:p><w:r><w:t>same</w:t><w:opaque/></w:r></w:p>"),
+        std::string("<w:p><w:r><w:t>same</w:t></w:r><w:opaque><w:t>same</w:t></w:opaque></w:p>")}) {
+        const auto imported = parseDocx(opc::write(wordDocument(body)));
+        ASSERT_FALSE(imported.warnings.empty());
+        Editor e;
+        e.reset(imported.document);
+        e.selection = {{0, 0}, {0, 4}};
+        e.replace(u"different");
+        EXPECT_THROW(serializeDocx(e.document), std::runtime_error) << body;
+    }
+}
+
+TEST(Docx, OpaqueRetentionIsExplicitAndOtherEditsRemainGuarded) {
+    const auto body = "<w:p><w:r><w:t>unique one</w:t></w:r><w:opaque/></w:p>"
+                      "<w:p><w:r><w:t>unique two</w:t></w:r></w:p>";
+    const auto imported = parseDocx(opc::write(wordDocument(body)));
+    ASSERT_TRUE(imported.document.docxSource);
+    Editor e;
+    e.reset(imported.document);
+    e.replace(u"first ");
+    e.selection = {{1, 0}, {1, 0}};
+    e.replace(u"second ");
+    EXPECT_THROW(serializeDocx(e.document), std::runtime_error); // two spans
+    ASSERT_TRUE(e.undo());
+    EXPECT_NO_THROW(serializeDocx(e.document));
+    e.selection = {{0, 0}, {0, 5}};
+    e.format([](CharacterStyle &style) { style.bold = true; });
+    EXPECT_THROW(serializeDocx(e.document), std::runtime_error); // text plus formatting
+    ASSERT_TRUE(e.undo());
+    e.selection = {{0, 0}, {0, 0}};
+    e.replace(u" "); // no existing xml:space='preserve': do not alter Word's whitespace meaning
+    EXPECT_THROW(serializeDocx(e.document), std::runtime_error);
+
+    const auto approximate = parseDocx(opc::write(wordDocument(
+        "<w:p><w:pPr><w:jc w:val='distribute'/></w:pPr><w:r><w:t>text</w:t></w:r></w:p>")));
+    ASSERT_FALSE(approximate.warnings.empty());
+    EXPECT_FALSE(approximate.document.docxSource);
+    EXPECT_NO_THROW(serializeNative(approximate.document));
+    EXPECT_NO_THROW(serializeDocx(approximate.document));
+}
+
+TEST(Docx, OpaquePackageRelationshipEnablesRetentionWithoutBodyWarnings) {
+    auto parts = wordDocument("<w:p><w:r><w:t>package text</w:t></w:r></w:p>",
+        "<Relationship Id='opaque1' Type='urn:vendor:opaque' Target='../vendor/data.bin'/>");
+    parts["vendor/data.bin"] = "opaque package data";
+    const auto bytes = opc::write(parts);
+    auto imported = parseDocx(bytes);
+    ASSERT_TRUE(imported.document.docxSource);
+    EXPECT_EQ(serializeDocx(imported.document), bytes);
+    Editor e;
+    e.reset(imported.document);
+    e.selection = {{0, 8}, {0, 12}};
+    e.replace(u"edit");
+    const auto saved = opc::read(serializeDocx(e.document));
+    EXPECT_EQ(saved.at("vendor/data.bin"), parts.at("vendor/data.bin"));
+    EXPECT_EQ(saved.at("word/_rels/document.xml.rels"), parts.at("word/_rels/document.xml.rels"));
+}
+
+TEST(Docx, OriginalOpaquePackageCannotBypassRejectedLinkSecurity) {
+    auto parts = wordDocument("<w:p><w:hyperlink r:id='bad' "
+        "xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+        "<w:r><w:t>link</w:t></w:r></w:hyperlink><w:opaque/></w:p>",
+        "<Relationship Id='bad' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink' "
+        "Target='javascript:alert(1)' TargetMode='External'/>");
+    const auto imported = parseDocx(opc::write(parts));
+    ASSERT_TRUE(imported.document.docxSource);
+    EXPECT_THROW(serializeDocx(imported.document), std::runtime_error);
+    EXPECT_THROW(serializeNative(imported.document), std::runtime_error);
+}

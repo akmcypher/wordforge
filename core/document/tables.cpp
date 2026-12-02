@@ -137,6 +137,10 @@ void validateTables(const Document &document) {
     for (const auto &table : document.tables) {
         if (!table.id || !table.rows || table.rows > 1000 || !table.columns || table.columns > 10)
             throw std::invalid_argument("Table requires 1–1000 rows and 1–10 columns");
+        if (!table.rowCantSplit.empty() && table.rowCantSplit.size() != table.rows)
+            throw std::invalid_argument("Row split flags must cover every table row");
+        if (table.headerRows > table.rows)
+            throw std::invalid_argument("Header rows exceed table rows");
         validatePadding(table.padding);
         if (!std::isfinite(table.minimumRowHeight) || table.minimumRowHeight < 0 ||
             table.minimumRowHeight > 2880)
@@ -353,6 +357,17 @@ void reshape(Editor &editor, bool row, bool insert, bool before) {
         } else if (at > pivot) --at;
         return false;
     });
+    if (row) {
+        if (!table.rowCantSplit.empty()) {
+            if (insert) table.rowCantSplit.insert(table.rowCantSplit.begin() + pivot, false);
+            else table.rowCantSplit.erase(table.rowCantSplit.begin() + pivot);
+        }
+        // A new row inside the header prefix is a header; at its end it is body.
+        if (pivot < table.headerRows) {
+            if (insert) ++table.headerRows;
+            else --table.headerRows;
+        }
+    }
     if (row && !table.rowHeights.empty()) {
         if (insert)
             table.rowHeights.insert(table.rowHeights.begin() + pivot, RowHeight{});
@@ -782,4 +797,23 @@ void Editor::setRowHeight(RowHeight height) {
     });
 }
 
+void Editor::setRowAllowSplit(bool allow) {
+    run(*this, inTransaction_, [allow](Editor &editor) {
+        auto selection = selectedCells(editor);
+        auto &table = selection.table;
+        if (table.rowCantSplit.empty()) table.rowCantSplit.resize(table.rows, false);
+        for (auto row = selection.firstRow; row <= selection.lastRow; ++row)
+            table.rowCantSplit[row] = !allow;
+        if (std::none_of(table.rowCantSplit.begin(), table.rowCantSplit.end(),
+                         [](bool value) { return value; }))
+            table.rowCantSplit.clear();
+    });
+}
+void Editor::setTableHeaderRows(std::size_t rows) {
+    run(*this, inTransaction_, [rows](Editor &editor) {
+        auto &table = selectedCells(editor).table;
+        if (rows > table.rows) throw std::invalid_argument("Header rows exceed table rows");
+        table.headerRows = rows;
+    });
+}
 } // namespace wf

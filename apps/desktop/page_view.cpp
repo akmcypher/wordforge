@@ -481,8 +481,10 @@ bool PageView::setRowHeight(RowHeight height) {
 }
 bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4> &padding,
                                       std::optional<CellVerticalAlignment> alignment,
-                                      std::optional<RowHeight> height) {
-    if (!alignment && !height &&
+                                      std::optional<RowHeight> height,
+                                      std::optional<bool> allowSplit,
+                                      std::optional<std::size_t> headerRows) {
+    if (!alignment && !height && !allowSplit && !headerRows &&
         std::none_of(padding.begin(), padding.end(), [](const auto &side) { return side.has_value(); }))
         return false;
     return change([&](Editor &candidate) {
@@ -496,6 +498,10 @@ bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4
                 e.setCellVerticalAlignment(*alignment);
             if (height)
                 e.setRowHeight(*height);
+            if (allowSplit)
+                e.setRowAllowSplit(*allowSplit);
+            if (headerRows)
+                e.setTableHeaderRows(*headerRows);
         });
     });
 }

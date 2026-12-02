@@ -160,6 +160,9 @@ std::uint64_t tableKey(const Table &table) {
     key.add(table.minimumRowHeight);
     for (const auto &height : table.rowHeights)
         key.add(static_cast<std::uint64_t>(height.rule)).add(height.points);
+    key.add(static_cast<std::uint64_t>(table.headerRows));
+    for (bool flag : table.rowCantSplit)
+        key.add(static_cast<std::uint64_t>(flag));
     for (const auto &format : table.cellFormats) {
         key.add(static_cast<std::uint64_t>(format.row)).add(static_cast<std::uint64_t>(format.column))
             .add(static_cast<std::uint64_t>(format.alignment));
@@ -309,10 +312,25 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         for (const auto &section : sectionPages)
             sectionKeys.push_back(Key{}.geometry(section).value);
         std::unordered_map<std::uint64_t, std::uint64_t> notes, tables;
+        std::unordered_map<std::uint64_t, std::size_t> headerRows;
         for (const auto &note : document.footnotes)
             notes.emplace(note.id, Key{}.add(note.text).value);
-        for (const auto &table : document.tables)
+        for (const auto &table : document.tables) {
             tables.emplace(table.id, tableKey(table));
+            if (table.headerRows)
+                headerRows.emplace(table.id, table.headerRows);
+        }
+        // A body row renders its leading headers again on continuation pages.
+        // Editing a header must therefore invalidate the entire table suffix.
+        if (!headerRows.empty())
+            for (std::size_t i = 0; i < count; ++i)
+                if (const auto &cell = document.paragraphs[i].cell) {
+                    const auto header = headerRows.find(cell->tableId);
+                    if (header != headerRows.end() && cell->row < header->second) {
+                        auto &key = tables.at(cell->tableId);
+                        key = Key{}.add(key).add(locals_[i].key).value;
+                    }
+                }
         for (std::size_t i = 0; i < count; ++i) {
             const auto &local = locals_[i];
             Key key;
@@ -754,9 +772,20 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         auto shift = [](std::size_t &value, std::ptrdiff_t by) {
             value = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(value) + by);
         };
+        const auto headerParagraph = [&](std::size_t old) {
+            const auto id = ids_.at(old);
+            const auto found = std::find(ids.begin(), ids.end(), id);
+            if (found == ids.end())
+                throw std::logic_error("Reused table header no longer exists");
+            return static_cast<std::size_t>(found - ids.begin());
+        };
         for (auto k = from.lines - base.lines; k < end.lines - base.lines; ++k) {
             auto &line = tail.lines[k];
-            shift(line.paragraph, delta);
+            const auto oldBox = line.box;
+            if (oldBox != noBox && tail.cells.at(oldBox - base.cells).repeatedHeader)
+                line.paragraph = headerParagraph(line.paragraph);
+            else
+                shift(line.paragraph, delta);
             shift(line.page, pageDelta);
             if (line.box != noBox)
                 shift(line.box, cellShift);
@@ -765,8 +794,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         for (auto k = from.cells - base.cells; k < end.cells - base.cells; ++k) {
             auto &cell = tail.cells[k];
             shift(cell.page, pageDelta);
-            shift(cell.firstParagraph, delta);
-            shift(cell.lastParagraph, delta);
+            if (cell.repeatedHeader) {
+                cell.firstParagraph = headerParagraph(cell.firstParagraph);
+                cell.lastParagraph = headerParagraph(cell.lastParagraph);
+            } else {
+                shift(cell.firstParagraph, delta);
+                shift(cell.lastParagraph, delta);
+            }
             result.cells.push_back(cell);
         }
         for (auto k = from.furniture - base.furniture; k < end.furniture - base.furniture; ++k) {
@@ -840,6 +874,74 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 *std::find_if(document.tables.begin(), document.tables.end(),
                               [&](const auto &value) { return value.id == cell.tableId; });
             const auto edges = columnEdges(table, columnWidth);
+            const auto repeatHeaders = [&](double bodyRoom) {
+                if (!table.headerRows || cell.row < table.headerRows)
+                    return;
+                std::vector<std::pair<std::size_t, CellRectangle>> originals;
+                std::vector<Line> lines;
+                double top = std::numeric_limits<double>::max(), bottom = 0;
+                std::optional<std::size_t> sourcePage;
+                for (std::size_t i = 0; i < result.cells.size(); ++i) {
+                    const auto &rectangle = result.cells[i];
+                    if (rectangle.repeatedHeader)
+                        continue;
+                    const auto &source = document.paragraphs[rectangle.firstParagraph].cell;
+                    if (!source || source->tableId != table.id || source->row >= table.headerRows)
+                        continue;
+                    const auto *merge = table.mergeAt(source->row, source->column);
+                    if ((sourcePage && *sourcePage != rectangle.page) ||
+                        (merge && merge->row + merge->rows > table.headerRows))
+                        return; // no coherent repeatable block
+                    sourcePage = rectangle.page;
+                    originals.emplace_back(i, rectangle);
+                    top = std::min(top, rectangle.y);
+                    bottom = std::max(bottom, rectangle.y + rectangle.height);
+                }
+                const double height = bottom - top;
+                // Oversized header blocks cannot repeat without consuming the
+                // entire writing area; leave room for a body line to progress.
+                if (originals.empty() || y + height + bodyRoom + notesHeight >
+                    page.height - page.marginBottom)
+                    return;
+                for (const auto &line : result.lines)
+                    if (std::any_of(originals.begin(), originals.end(),
+                            [&](const auto &entry) { return line.box == entry.first; }))
+                        lines.push_back(line);
+                const double sourceLeft = originals.front().second.x;
+                const double dx = columnLeft() + edges.front() - sourceLeft;
+                for (auto [oldIndex, rectangle] : originals) {
+                    const auto newIndex = result.cells.size();
+                    rectangle.x += dx;
+                    rectangle.y += y - top;
+                    rectangle.page = pageIndex;
+                    rectangle.repeatedHeader = true;
+                    result.cells.push_back(rectangle);
+                    for (auto line : lines)
+                        if (line.box == oldIndex) {
+                            line.box = newIndex;
+                            line.page = pageIndex;
+                            line.x += dx;
+                            line.markerX += dx;
+                            line.baseline += y - top;
+                            result.lines.push_back(std::move(line));
+                        }
+                }
+                y += height;
+                sectionBottom = std::max(sectionBottom, y);
+            };
+            struct HeaderPlacement {
+                std::size_t cells, lines;
+                double y, sectionBottom;
+            };
+            std::optional<HeaderPlacement> pendingHeader;
+            const auto advanceTable = [&](double bodyRoom = 1) {
+                advance();
+                const HeaderPlacement before{result.cells.size(), result.lines.size(), y,
+                                             sectionBottom};
+                repeatHeaders(bodyRoom);
+                pendingHeader = result.cells.size() == before.cells
+                    ? std::nullopt : std::optional{before};
+            };
             // Rows tied together by a vertical merge are laid out (and paginated) together.
             auto groupEnd = cell.row + 1;
             for (bool grown = true; grown;) {
@@ -877,6 +979,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             };
             std::map<std::pair<std::size_t, std::size_t>, Box> boxes;
             std::vector<NoteBlock> groupNotes;
+            std::map<std::size_t, std::size_t> firstNotes;
             auto end = index;
             for (; end < document.paragraphs.size(); ++end) {
                 const auto &p = document.paragraphs[end];
@@ -910,6 +1013,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                                       ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
                                       : spaceBefore(end);
                 const auto firstNote = notesSoFar + 1;
+                firstNotes[end] = firstNote;
                 for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
                     groupNotes.push_back(std::move(block));
                 notesSoFar += countNotes(p);
@@ -969,16 +1073,134 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             double groupHeight = 0;
             for (auto h : heights)
                 groupHeight += h;
-            if (groupHeight > availableHeight)
+            const bool canSplit = groupEnd == cell.row + 1 &&
+                cell.row >= table.headerRows &&
+                rowHeight(cell.row).rule != RowHeightRule::Exact &&
+                (table.rowCantSplit.empty() || !table.rowCantSplit[cell.row]);
+            if (!canSplit && groupHeight > availableHeight)
                 throw std::runtime_error(groupEnd - cell.row > 1
                                              ? "Merged table rows are taller than the page; "
                                                "shorten their content or split the cells"
                                              : "A table row is taller than the page; shorten its "
                                                "content or increase the page size");
-            if (y + groupHeight + notesHeight + notesNeed(groupNotes) > page.height - page.marginBottom &&
-                y > sectionTop)
-                advance();
-            addNotes(groupNotes);
+            const auto groupFits = [&] {
+                return std::max(y + groupHeight, sectionBottom) + notesHeight +
+                    notesNeed(groupNotes) <= page.height - page.marginBottom;
+            };
+            if (!canSplit && !groupFits() && (y > sectionTop || sectionBottom > sectionTop)) {
+                advanceTable(groupHeight + notesNeed(groupNotes));
+                if (!groupFits() && column != 0) {
+                    newPage();
+                    repeatHeaders(groupHeight + notesNeed(groupNotes));
+                }
+            }
+            const bool needsFragments = canSplit && !groupFits();
+            if (!needsFragments)
+                addNotes(groupNotes);
+            // A fragment ends only between whole lines in every cell. All cells
+            // share that cut, including empty cells, so borders and hit targets
+            // remain aligned. Vertically merged groups keep their existing path.
+            if (needsFragments) {
+                double from = 0;
+                while (from < groupHeight) {
+                    const double topInset = from > 0 ? rowTop.front() : 0;
+                    const double capacity = page.height - page.marginBottom - y - notesHeight - topInset;
+                    double to = std::min(groupHeight, from + capacity);
+                    if (to < groupHeight)
+                        to -= rowBottom.front();
+                    std::vector<NoteBlock> fragmentNotes;
+                    // Moving a cut before one cell's line can intersect a line in
+                    // another cell, so compute the monotonically decreasing cut.
+                    for (bool changed = true; changed;) {
+                        changed = false;
+                        for (const auto &[key, box] : boxes)
+                            for (const auto &line : box.lines) {
+                                const double top = line.baseline - line.shaped.ascent;
+                                if (top < to - 1e-7 && top + line.height > to + 1e-7 &&
+                                    top >= from - 1e-7) {
+                                    to = top;
+                                    changed = true;
+                                }
+                            }
+                        fragmentNotes.clear();
+                        double firstNoteTop = to;
+                        for (const auto &[key, box] : boxes)
+                            for (const auto &line : box.lines) {
+                                const double top = line.baseline - line.shaped.ascent;
+                                if (top >= from - 1e-7 && top + line.height <= to + 1e-7) {
+                                    for (auto &block : notesIn(document.paragraphs[line.paragraph],
+                                            firstNotes.at(line.paragraph), line.start, line.end)) {
+                                        firstNoteTop = std::min(firstNoteTop, top);
+                                        fragmentNotes.push_back(std::move(block));
+                                    }
+                                }
+                            }
+                        const double required = notesNeed(fragmentNotes);
+                        const double endWithNotes = sectionBottom + notesHeight + required >
+                            page.height - page.marginBottom ? firstNoteTop : from + capacity - required;
+                        const double withNotes = endWithNotes >= groupHeight ? groupHeight :
+                            endWithNotes - rowBottom.front();
+                        if (withNotes < to - 1e-7) {
+                            to = withNotes;
+                            changed = true;
+                        }
+                    }
+                    bool hasLine = false;
+                    for (const auto &[key, box] : boxes)
+                        for (const auto &line : box.lines) {
+                            const double top = line.baseline - line.shaped.ascent;
+                            if (top >= from - 1e-7 && top + line.height <= to + 1e-7)
+                                hasLine = true;
+                        }
+                    if (to <= from + 1e-7 || (!hasLine && to < groupHeight)) {
+                        if (pendingHeader) {
+                            result.cells.resize(pendingHeader->cells);
+                            result.lines.resize(pendingHeader->lines);
+                            y = pendingHeader->y;
+                            sectionBottom = pendingHeader->sectionBottom;
+                            pendingHeader.reset();
+                            continue;
+                        }
+                        if (y <= sectionTop + 1e-7 && column == 0 &&
+                            sectionTop <= page.marginTop + 1e-7)
+                            throw std::runtime_error("A table line is taller than the writing area");
+                        advanceTable();
+                        continue;
+                    }
+                    pendingHeader.reset();
+                    addNotes(fragmentNotes);
+                    const double fragmentHeight = to - from + topInset +
+                        (to < groupHeight ? rowBottom.front() : 0);
+                    for (const auto &[key, box] : boxes) {
+                        const auto fragment = result.cells.size();
+                        result.cells.push_back({columnLeft() + edges[box.column], y,
+                            edges[box.column + box.columns] - edges[box.column], fragmentHeight,
+                            pageIndex, box.first, box.last, table.fillAt(box.row, box.column),
+                            {table.borderAt(box.row, box.column, CellSide::Top),
+                             table.borderAt(box.row, box.column, CellSide::Right),
+                             table.borderAt(box.row, box.column, CellSide::Bottom),
+                             table.borderAt(box.row, box.column, CellSide::Left),
+                             table.borderAt(box.row, box.column, CellSide::DiagonalDown),
+                             table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
+                        for (auto line : box.lines) {
+                            const double top = line.baseline - line.shaped.ascent;
+                            if (top < from - 1e-7 || top + line.height > to + 1e-7)
+                                continue;
+                            line.page = pageIndex;
+                            line.box = fragment;
+                            line.x += columnLeft();
+                            line.markerX += columnLeft();
+                            line.baseline += y - from + topInset;
+                            result.lines.push_back(std::move(line));
+                        }
+                    }
+                    y += fragmentHeight;
+                    sectionBottom = std::max(sectionBottom, y);
+                    from = to;
+                    if (from < groupHeight)
+                        advanceTable();
+                }
+            } else {
             for (auto &[key, box] : boxes) {
                 double top = y, height = 0;
                 for (auto r = cell.row; r < box.row; ++r)
@@ -1012,6 +1234,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             }
             y += groupHeight;
             sectionBottom = std::max(sectionBottom, y);
+            }
             // No checkpoints inside the row group (the reused vector may hold old ones).
             for (auto k = index + 1; k < end; ++k)
                 checkpoints[k].valid = false;
@@ -1330,8 +1553,26 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
             closest = &line;
         }
     }
-    if (!closest)
-        return targetCell == noBox ? Position{} : Position{cells[targetCell].firstParagraph, 0};
+    if (!closest) {
+        if (targetCell == noBox)
+            return {};
+        const auto &target = cells[targetCell];
+        // A continuation cell may have exhausted its text on an earlier page.
+        // Keep a click on its blank fragment at the end of that cell's text.
+        if (!target.clipContent) {
+            const Line *previous = nullptr;
+            for (const auto &line : lines)
+                if (line.page < target.page && line.box != noBox) {
+                    const auto &box = cells[line.box];
+                    if (box.firstParagraph == target.firstParagraph &&
+                        box.lastParagraph == target.lastParagraph && !box.repeatedHeader)
+                        previous = &line;
+                }
+            if (previous)
+                return {previous->paragraph, previous->end};
+        }
+        return {target.firstParagraph, 0};
+    }
     std::size_t offset = closest->start;
     distance = std::numeric_limits<double>::max();
     for (auto [position, caretX] : closest->caretStops) {
@@ -1346,6 +1587,8 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
 Layout::Caret Layout::caret(Position position) const {
     const Line *match = nullptr;
     for (const auto &line : lines) {
+        if (line.box != noBox && cells[line.box].repeatedHeader)
+            continue;
         if (line.paragraph == position.paragraph && position.offset >= line.start &&
             position.offset <= line.end)
             match = &line;

@@ -15,8 +15,38 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <zip.h>
 namespace wf {
+// Baseline has no source pointer, avoiding a cycle. Shared by editor snapshots.
+struct DocxSource {
+    std::string bytes;
+    Document baseline;
+    bool safeToExport = true;
+};
 namespace {
+bool unchangedDocxModel(const Document &document, const Document &baseline) {
+    if (document.page != baseline.page || document.styles != baseline.styles ||
+        document.bookmarks != baseline.bookmarks || document.tables != baseline.tables ||
+        document.footnotes != baseline.footnotes || document.fields != baseline.fields ||
+        document.comments != baseline.comments || document.revisions != baseline.revisions ||
+        document.lists != baseline.lists || document.trackChanges != baseline.trackChanges ||
+        document.paragraphs.size() != baseline.paragraphs.size() ||
+        document.images.size() != baseline.images.size() ||
+        bool(document.preserved) != bool(baseline.preserved) ||
+        (document.preserved && *document.preserved != *baseline.preserved))
+        return false;
+    // Revision/cache counters and allocator high-water marks are not content.
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        auto paragraph = document.paragraphs[i];
+        paragraph.revision = baseline.paragraphs[i].revision;
+        if (paragraph != baseline.paragraphs[i]) return false;
+    }
+    for (const auto &[id, image] : document.images) {
+        const auto found = baseline.images.find(id);
+        if (found == baseline.images.end() || *image != *found->second) return false;
+    }
+    return true;
+}
 constexpr auto wordNs = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 constexpr auto relNs = "http://schemas.openxmlformats.org/package/2006/relationships";
 std::string local(std::string name) {
@@ -830,7 +860,8 @@ std::string withSetting(const std::string &data, const std::string &name, bool o
 }
 std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
                                                         const std::string &main,
-                                                        std::vector<std::string> &warnings) {
+                                                        std::vector<std::string> &warnings,
+                                                        bool &opaqueContent) {
     std::map<std::string, std::string> overrides, defaults;
     auto types = xml(parts.at("[Content_Types].xml"));
     for (auto node : types.document_element().children()) {
@@ -969,6 +1000,7 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
         lost.insert(kind);
     }
     if (!lost.empty()) {
+        opaqueContent = true;
         std::string names;
         for (const auto &kind : lost)
             names += (names.empty() ? "" : ", ") + kind;
@@ -1349,6 +1381,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         throw std::runtime_error("DOCX document has no body");
     DocxImport result;
     auto &warnings = result.warnings;
+    bool sourceSafeToExport = true;
+    bool opaqueContent = false;
+    auto opaqueWarning = [&](const std::string &message) {
+        opaqueContent = true;
+        warn(warnings, message);
+    };
     auto &document = result.document;
     // A bookmark mark between paragraphs (in the body, a table, a row or a cell): a start
     // goes to the next paragraph's start, an end to the end of the paragraph before it.
@@ -1710,7 +1748,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         const auto blip = findIn(frame, "blip", drawingNs);
         const auto embed = attrIn(blip, "embed", relationshipsNs);
         if (!frame || embed.empty()) {
-            warn(warnings, "A drawing that is not a picture was omitted.");
+            opaqueWarning("A drawing that is not a picture was omitted.");
             return std::nullopt;
         }
         const auto target = relationship(parts, main, "image", embed);
@@ -1724,13 +1762,13 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             if (convertPicture)
                 converted = convertPicture(png);
             if (!converted) {
-                warn(warnings, "A picture in an unsupported format was omitted.");
+                opaqueWarning("A picture in an unsupported format was omitted.");
                 return std::nullopt;
             }
             png = std::move(*converted);
         }
         if (png.size() < 24) {
-            warn(warnings, "An unreadable picture was omitted.");
+            opaqueWarning("An unreadable picture was omitted.");
             return std::nullopt;
         }
         auto dimension = [&](std::size_t offset) {
@@ -2020,6 +2058,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         validateLink(target);
                     } catch (const std::exception &) {
                         target.clear();
+                        sourceSafeToExport = false;
                         warn(warnings, "Some link targets could not be kept; their text is.");
                     }
                     const auto first = paragraph.runs.size();
@@ -2118,7 +2157,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                             if (!openFields.empty() && !openFields.back().separated)
                                 openFields.back().instruction += item.text().get();
                         } else if (!is(item, "rPr") && !is(item, "lastRenderedPageBreak"))
-                                warn(warnings, "Unsupported inline content was omitted: " +
+                                opaqueWarning("Unsupported inline content was omitted: " +
                                                    local(item.name()));
                     }
                     if (!text.empty() || !pictures) {
@@ -2133,7 +2172,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                             paragraph.runs[i].deleted = deletedMark;
                         }
                 } else
-                    warn(warnings,
+                    opaqueWarning(
                          "Unsupported paragraph content was omitted: " + local(run.name()));
             }
         };
@@ -2234,7 +2273,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                                 if (is(inner, "tc"))
                                     readCell(inner, cell, depth + 1);
                 } else if (!blockBookmark(item))
-                    warn(warnings, "Unsupported table content was omitted: " + local(item.name()));
+                    opaqueWarning("Unsupported table content was omitted: " + local(item.name()));
             }
         };
     std::function<void(pugi::xml_node)> readTable = [&](pugi::xml_node table) {
@@ -2256,7 +2295,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 continue;
             if (!is(row, "tr")) {
                 if (!blockBookmark(row))
-                    warn(warnings, "Unsupported table content was omitted: " + local(row.name()));
+                    opaqueWarning("Unsupported table content was omitted: " + local(row.name()));
                 continue;
             }
             std::vector<pugi::xml_node> cells;
@@ -2264,7 +2303,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 if (!is(cell, "tc")) {
                     if (cell.type() == pugi::node_element && !is(cell, "trPr") &&
                         !is(cell, "tblPrEx") && !blockBookmark(cell))
-                        warn(warnings,
+                        opaqueWarning(
                              "Unsupported table content was omitted: " + local(cell.name()));
                     continue;
                 }
@@ -2509,12 +2548,21 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         const auto stylePadding = created.padding;
         readMargins(child(child(table, "tblPr"), "tblCellMar"), created.padding);
         created.rowHeights.resize(rows.size());
+        created.rowCantSplit.resize(rows.size(), false);
         for (std::size_t r = 0; r < rows.size(); ++r) {
             for (auto part : partsFor(r, 0))
                 readHeight(child(part, "trPr"), created.rowHeights[r]);
             // The source row is available even if its first cell spans grid columns.
             if (!rows[r].empty() && rows[r][0])
                 readHeight(child(rows[r][0].parent(), "trPr"), created.rowHeights[r]);
+            if (!rows[r].empty() && rows[r][0]) {
+                const auto properties = child(rows[r][0].parent(), "trPr");
+                if (const auto flag = child(properties, "cantSplit"))
+                    created.rowCantSplit[r] = enabled(flag);
+                if (const auto flag = child(properties, "tblHeader");
+                    flag && enabled(flag) && created.headerRows == r)
+                    ++created.headerRows;
+            }
             for (std::size_t c = 0; c < columns; ++c) {
                 auto padding = stylePadding;
                 auto alignment = CellVerticalAlignment::Top;
@@ -2535,6 +2583,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     created.cellFormats.push_back({r, c, padding, alignment});
             }
         }
+        if (std::none_of(created.rowCantSplit.begin(), created.rowCantSplit.end(),
+                         [](bool value) { return value; }))
+            created.rowCantSplit.clear();
         // Cell fills from the style, under the cell's own.
         for (std::size_t r = 0; r < rows.size(); ++r)
             for (std::size_t c = 0; c < columns; ++c) {
@@ -2889,7 +2940,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (blockBookmark(node))
             continue;
         if (!is(node, "p")) {
-            warn(warnings, "Unsupported document content was omitted: " + local(node.name()));
+            opaqueWarning("Unsupported document content was omitted: " + local(node.name()));
             continue;
         }
         readParagraph(node, std::nullopt);
@@ -3131,7 +3182,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (p.keepWithNext && p.cell != next.cell && (p.cell || next.cell))
             warn(warnings, "Keep with next across table boundaries is preserved, but not laid out.");
     }
-    document.preserved = preservePackage(parts, main, warnings);
+    document.preserved = preservePackage(parts, main, warnings, opaqueContent);
     // Style and default properties Wordforge does not read, kept for saving.
     if (keepStyleProperties) {
         pugi::xml_document kept;
@@ -3211,10 +3262,141 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     if (!document.page.differentFirstPage)
         document.page.firstHeader = document.page.firstFooter = {};
     validateDocument(document);
+    if (opaqueContent) {
+        // opc::read verified paths, duplicates, checksums, count and package/expansion
+        // limits before these bytes became eligible for exact no-edit roundtrip.
+        document.pruneUnusedImages();
+        document.docxSource = std::make_shared<const DocxSource>(
+            DocxSource{bytes, document, sourceSafeToExport});
+    }
     return result;
 }
+namespace {
+// libzip rewrites only this entry; unmodified payloads, relationship parts and
+// entry metadata remain in the original archive rather than being regenerated.
+std::string replaceSourcePart(const std::string &bytes, const std::string &path,
+                              const std::string &replacement) {
+    using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
+    using Archive = std::unique_ptr<zip_t, decltype(&zip_discard)>;
+    Source source(zip_source_buffer_create(bytes.data(), bytes.size(), 0, nullptr), &zip_source_free);
+    if (!source) throw std::runtime_error("Cannot allocate preserved DOCX package");
+    Archive archive(zip_open_from_source(source.get(), 0, nullptr), &zip_discard);
+    if (!archive) throw std::runtime_error("Cannot reopen preserved DOCX package");
+    auto *raw = source.release(); // archive now owns it
+    zip_source_keep(raw);
+    Source result(raw, &zip_source_free);
+    Source entry(zip_source_buffer(archive.get(), replacement.data(), replacement.size(), 0),
+                 &zip_source_free);
+    if (!entry || zip_file_add(archive.get(), path.c_str(), entry.get(), ZIP_FL_OVERWRITE) < 0)
+        throw std::runtime_error("Cannot update preserved DOCX text");
+    entry.release();
+    if (zip_close(archive.get())) throw std::runtime_error("Cannot finish preserved DOCX package");
+    archive.release();
+    if (zip_source_open(result.get()) || zip_source_seek(result.get(), 0, SEEK_END))
+        throw std::runtime_error("Cannot read preserved DOCX package");
+    const auto size = zip_source_tell(result.get());
+    if (size < 0 || size > static_cast<zip_int64_t>(maxPreservedBytes) ||
+        zip_source_seek(result.get(), 0, SEEK_SET))
+        throw std::runtime_error("Preserved DOCX exceeds package limits");
+    std::string output(static_cast<std::size_t>(size), '\0');
+    std::size_t offset = 0;
+    while (offset < output.size()) {
+        const auto count = zip_source_read(result.get(), output.data() + offset, output.size() - offset);
+        if (count <= 0) throw std::runtime_error("Cannot read updated DOCX package");
+        offset += static_cast<std::size_t>(count);
+    }
+    zip_source_close(result.get());
+    return output;
+}
+std::optional<std::string> preservedTextEdit(const Document &document, const DocxSource &source) {
+    const auto &baseline = source.baseline;
+    if (document.paragraphs.size() != baseline.paragraphs.size()) return {};
+    const Run *before = nullptr, *after = nullptr;
+    auto restored = document;
+    for (std::size_t p = 0; p < document.paragraphs.size(); ++p) {
+        const auto &oldRuns = baseline.paragraphs[p].runs;
+        const auto &newRuns = document.paragraphs[p].runs;
+        if (oldRuns.size() != newRuns.size()) return {};
+        for (std::size_t r = 0; r < newRuns.size(); ++r)
+            if (oldRuns[r].text() != newRuns[r].text()) {
+                if (before || oldRuns[r].atom() || newRuns[r].atom() || oldRuns[r].tracked() ||
+                    newRuns[r].tracked() || !oldRuns[r].link.empty() || !newRuns[r].link.empty())
+                    return {};
+                before = &oldRuns[r];
+                after = &newRuns[r];
+                auto originalText = newRuns[r].slice(0, 0);
+                originalText.appendText(before->text());
+                restored.paragraphs.edit(p).runs[r] = std::move(originalText);
+            }
+    }
+    if (!before || before->text().empty() || after->text().empty() ||
+        after->text().find_first_of(u"\t\r\n") != std::u16string::npos ||
+        !unchangedDocxModel(restored, baseline)) return {};
+    const auto parts = opc::read(source.bytes);
+    const auto main = relationship(parts, "", "officeDocument");
+    auto originalXml = parts.at(main);
+    // Byte offsets below are only valid for an original UTF-8 XML part.
+    if (originalXml.find('\0') != std::string::npos) return {};
+    auto tree = xml(originalXml);
+    pugi::xml_node match;
+    const auto oldText = utf8(before->text());
+    for (auto found : tree.select_nodes("//*[local-name()='t']")) {
+        auto node = found.node();
+        if (is(node, "t") && node.text().get() == oldText) {
+            if (match) return {}; // includes duplicates hidden inside opaque siblings
+            match = node;
+        }
+    }
+    if (!match || !is(match.parent(), "r") || !is(match.parent().parent(), "p") ||
+        !is(match.parent().parent().parent(), "body") ||
+        match.first_child().type() != pugi::node_pcdata || match.first_child().next_sibling()) return {};
+    for (auto child : match.parent().children())
+        if (child != match && child.type() == pugi::node_element) return {};
+    for (auto attribute : match.attributes())
+        if (std::string_view(attribute.name()) != "xml:space" ||
+            std::string_view(attribute.value()) != "preserve") return {};
+    if (!match.attribute("xml:space") &&
+        (after->text().front() == u' ' || after->text().back() == u' ')) return {};
+    const auto nodeOffset = match.offset_debug();
+    if (nodeOffset <= 0) return {};
+    auto opening = static_cast<std::size_t>(nodeOffset);
+    if (originalXml[opening] != '<') {
+        if (originalXml[opening - 1] != '<') return {};
+        --opening;
+    }
+    const auto start = originalXml.find('>', opening);
+    const auto end = originalXml.find('<', start + 1);
+    if (start == std::string::npos || end == std::string::npos ||
+        originalXml.compare(end, std::string("</").size() + std::string(match.name()).size() + 1,
+                            std::string("</") + match.name() + ">") != 0) return {};
+    std::string escaped;
+    for (char ch : utf8(after->text()))
+        if (ch == '&') escaped += "&amp;";
+        else if (ch == '<') escaped += "&lt;";
+        else if (ch == '>') escaped += "&gt;";
+        else escaped += ch;
+    originalXml.replace(start + 1, end - start - 1, escaped);
+    auto candidate = replaceSourcePart(source.bytes, main, originalXml);
+    // Re-import with the ordinary limits/security checks. Any mapping, style,
+    // anchor or resource mismatch keeps the edit guarded (including codec cases).
+    const auto reparsed = parseDocx(candidate);
+    if (!unchangedDocxModel(document, reparsed.document)) return {};
+    return candidate;
+}
+} // namespace
 std::string serializeDocx(const Document &document) {
     validateDocument(document);
+    if (document.docxSource) {
+        if (!document.docxSource->safeToExport)
+            throw std::runtime_error("Cannot return the original DOCX because it contains link "
+                                     "targets rejected by the import security policy.");
+        if (unchangedDocxModel(document, document.docxSource->baseline))
+            return document.docxSource->bytes;
+        if (auto edited = preservedTextEdit(document, *document.docxSource)) return *edited;
+        throw std::runtime_error("Cannot preserve unsupported content for this DOCX edit. "
+                                 "Only one uniquely mapped plain text span can be changed; "
+                                 "undo other edits to save safely.");
+    }
     pugi::xml_document content;
     auto root = content.append_child("w:document");
     root.append_attribute("xmlns:w") = wordNs;
@@ -3472,7 +3654,10 @@ std::string serializeDocx(const Document &document) {
                 if (!cell.column) {
                     rowNode = element(tableNode, "tr");
                     auto rowProperties = element(rowNode, "trPr");
-                    element(rowProperties, "cantSplit");
+                    if (!table.rowCantSplit.empty() && table.rowCantSplit[cell.row])
+                        element(rowProperties, "cantSplit");
+                    if (cell.row < table.headerRows)
+                        element(rowProperties, "tblHeader");
                     auto height = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[cell.row];
                     if (height.rule != RowHeightRule::Exact && table.minimumRowHeight > 0 &&
                         (height.rule == RowHeightRule::Auto || height.points < table.minimumRowHeight))

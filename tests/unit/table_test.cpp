@@ -293,3 +293,59 @@ TEST(Tables, InvalidWidthsAndMergesAreRejected) {
     check([](Table &t) { t.merges = {{0, 0, 2, 2}, {1, 1, 2, 2}}; });
     check([](Table &t) { t.merges = {{0, 3, 1, 2}}; });
 }
+
+TEST(Tables, RowPaginationSelectionUndoValidationAndStructuralEdits) {
+    Editor e;
+    e.insertTable(3, 2);
+    e.selection = {{0, 0}, {3, 0}};
+    e.setRowAllowSplit(false);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false}));
+    ASSERT_TRUE(e.undo());
+    EXPECT_TRUE(e.document.tables[0].rowCantSplit.empty());
+    ASSERT_TRUE(e.redo());
+    e.setTableHeaderRows(2);
+    EXPECT_THROW(e.setTableHeaderRows(4), std::invalid_argument);
+    EXPECT_EQ(e.document.tables[0].headerRows, 2u);
+    e.selection = {{0, 0}, {0, 0}};
+    e.tableRow(true, true);
+    EXPECT_EQ(e.document.tables[0].headerRows, 3u);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{false, true, true, false}));
+    e.tableRow(false);
+    EXPECT_EQ(e.document.tables[0].headerRows, 2u);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false}));
+    e.selection = {{2, 0}, {2, 0}}; // last header
+    e.tableRow(true); // at the end of the prefix
+    EXPECT_EQ(e.document.tables[0].headerRows, 2u);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false, false}));
+    e.tableColumn(true);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false, false}));
+    e.selection = {{0, 0}, {e.document.paragraphs.size() - 2, 0}};
+    e.setRowAllowSplit(true);
+    EXPECT_TRUE(e.document.tables[0].rowCantSplit.empty());
+    auto bad = e.document;
+    bad.tables[0].rowCantSplit = {true};
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    bad = e.document;
+    bad.tables[0].headerRows = 5;
+    EXPECT_THROW(validateDocument(bad), std::invalid_argument);
+    e.transact([](Editor &candidate) {
+        candidate.setRowAllowSplit(false);
+        candidate.setTableHeaderRows(0);
+    });
+    ASSERT_TRUE(e.undo());
+    EXPECT_TRUE(e.document.tables[0].rowCantSplit.empty());
+    EXPECT_EQ(e.document.tables[0].headerRows, 2u);
+}
+
+TEST(Tables, RowPaginationIncludesMergedRowsAndRejectsBodyCaret) {
+    Editor e;
+    EXPECT_THROW(e.setRowAllowSplit(false), std::invalid_argument);
+    EXPECT_THROW(e.setTableHeaderRows(1), std::invalid_argument);
+    e.insertTable(3, 1);
+    e.selection = {{0, 0}, {1, 0}};
+    e.mergeCells();
+    e.setRowAllowSplit(false);
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false}));
+    e.splitCell();
+    EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false}));
+}

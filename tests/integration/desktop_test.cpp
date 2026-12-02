@@ -1200,6 +1200,96 @@ class DesktopTest : public QObject {
         view->undo();
         QVERIFY(verifyGeometry());
     }
+    void rowPaginationPropertiesDialogMixedUndo() {
+        wf::Editor seed;
+        seed.insertTable(3, 1);
+        seed.setRowAllowSplit(false);
+        seed.setTableHeaderRows(1);
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument(seed.document);
+        view->selectRange({{0, 0}, {1, 0}});
+        auto *action = window.findChild<QAction *>("tableCellPropertiesAction");
+        QVERIFY(action && action->isEnabled());
+        const auto initial = view->document().tables[0];
+        const auto revision = view->document().revision;
+        QSignalSpy changes(view, &wf::PageView::contentChanged);
+        bool found = false;
+        auto showDialog = [&](const std::function<void(QDialog *, QCheckBox *, QSpinBox *)> &edit,
+                              bool accept = true) {
+            found = false;
+            QTimer::singleShot(0, &window, [&, edit, accept] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                auto *split = dialog->findChild<QCheckBox *>("rowAllowSplit");
+                auto *headers = dialog->findChild<QSpinBox *>("tableHeaderRows");
+                found = split && headers;
+                if (!found) {
+                    dialog->reject();
+                    return;
+                }
+                edit(dialog, split, headers);
+                if (accept) dialog->accept();
+                else dialog->reject();
+            });
+            action->trigger();
+        };
+        // Unchanged focus-row values must leave the other selected row intact.
+        showDialog([](QDialog *, QCheckBox *split, QSpinBox *headers) {
+            QVERIFY(split->isChecked());
+            QCOMPARE(headers->minimum(), 0);
+            QCOMPARE(headers->maximum(), 3);
+            QCOMPARE(headers->value(), 1);
+        });
+        QVERIFY(found);
+        QVERIFY(view->document().tables[0].rowCantSplit == initial.rowCantSplit);
+        QCOMPARE(view->document().revision, revision);
+        QCOMPARE(changes.count(), 0);
+        // Header-only changes must not normalize mixed splitting values.
+        showDialog([](QDialog *, QCheckBox *, QSpinBox *headers) { headers->setValue(2); });
+        QVERIFY(found);
+        QCOMPARE(view->document().tables[0].headerRows, std::size_t{2});
+        QVERIFY(view->document().tables[0].rowCantSplit == initial.rowCantSplit);
+        view->undo();
+        QCOMPARE(view->document().tables[0].headerRows, std::size_t{1});
+        showDialog([](QDialog *, QCheckBox *, QSpinBox *) {});
+        view->redo(); // Unchanged OK must retain the redo branch.
+        QCOMPARE(view->document().tables[0].headerRows, std::size_t{2});
+        view->undo();
+        // Both pagination controls and geometry form one undoable command.
+        showDialog([](QDialog *dialog, QCheckBox *split, QSpinBox *headers) {
+            split->setChecked(false);
+            headers->setValue(0);
+            dialog->findChild<QComboBox *>("cellVerticalAlignment")->setCurrentIndex(2);
+        });
+        QVERIFY(found);
+        const auto &changed = view->document().tables[0];
+        QVERIFY(changed.rowCantSplit == std::vector<bool>({true, true, false}));
+        QCOMPARE(changed.headerRows, std::size_t{0});
+        QVERIFY(changed.alignmentAt(0, 0) == wf::CellVerticalAlignment::Bottom);
+        QVERIFY(changed.alignmentAt(1, 0) == wf::CellVerticalAlignment::Bottom);
+        QVERIFY(changed.alignmentAt(2, 0) == wf::CellVerticalAlignment::Top);
+        view->undo();
+        QVERIFY(view->document().tables[0].rowCantSplit == initial.rowCantSplit);
+        QCOMPARE(view->document().tables[0].headerRows, initial.headerRows);
+        QVERIFY(view->document().tables[0].cellFormats == initial.cellFormats);
+        view->redo();
+        QVERIFY(view->document().tables[0].rowCantSplit == std::vector<bool>({true, true, false}));
+        showDialog([](QDialog *, QCheckBox *split, QSpinBox *headers) {
+            split->setChecked(true);
+            headers->setValue(3);
+        }, false);
+        QCOMPARE(view->document().tables[0].headerRows, std::size_t{0});
+        QVERIFY(view->document().tables[0].rowCantSplit == std::vector<bool>({true, true, false}));
+        showDialog([](QDialog *, QCheckBox *split, QSpinBox *) { split->setChecked(true); });
+        QVERIFY(found);
+        QVERIFY(view->document().tables[0].rowCantSplit.empty());
+        QCOMPARE(view->document().tables[0].headerRows, std::size_t{0});
+        view->undo();
+        QVERIFY(view->document().tables[0].rowCantSplit == std::vector<bool>({true, true, false}));
+    }
     void tableBordersAndShadingDialogs() {
         wf::MainWindow window;
         window.show();

@@ -333,6 +333,9 @@ std::uint16_t mask(pugi::xml_node node, std::uint16_t all) {
 }
 } // namespace
 std::string serializeNative(const Document &document) {
+    if (document.docxSource)
+        throw std::runtime_error("Cannot save this DOCX as WFG: native persistence does not yet "
+                                 "retain its original unsupported content. Save as DOCX instead.");
     validateDocument(document);
     pageGeometry(document.page);
     pugi::xml_document xml;
@@ -492,10 +495,15 @@ std::string serializeNative(const Document &document) {
             return table.padding != CellPadding{} || table.minimumRowHeight != 24 ||
                    !table.rowHeights.empty() || !table.cellFormats.empty();
         });
+    const bool rowPagination = std::any_of(document.tables.begin(), document.tables.end(),
+        [](const Table &table) {
+            return table.headerRows != 0 || std::any_of(table.rowCantSplit.begin(),
+                table.rowCantSplit.end(), [](bool value) { return value; });
+        });
     const bool semantic = styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
-                          paired || titled || margined || tableGeometry;
-    root.append_attribute("version") = tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+                          paired || titled || margined || tableGeometry || rowPagination;
+    root.append_attribute("version") = rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -637,6 +645,12 @@ std::string serializeNative(const Document &document) {
         node.append_attribute("id") = static_cast<unsigned long long>(table.id);
         node.append_attribute("rows") = static_cast<unsigned long long>(table.rows);
         node.append_attribute("columns") = static_cast<unsigned long long>(table.columns);
+        if (table.headerRows)
+            node.append_attribute("headerRows") = static_cast<unsigned long long>(table.headerRows);
+        if (std::any_of(table.rowCantSplit.begin(), table.rowCantSplit.end(),
+                        [](bool value) { return value; }))
+            for (bool value : table.rowCantSplit)
+                node.append_child("rowPagination").append_attribute("cantSplit") = value ? "true" : "false";
         if (table.padding != CellPadding{})
             writePadding(node, table.padding);
         if (table.minimumRowHeight != 24)
@@ -859,13 +873,14 @@ Document parseNative(const std::string &input) {
          version != "6" && version != "7" && version != "8" && version != "9" && version != "10" &&
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
-         version != "19" && version != "20" && version != "21" && version != "22"))
+         version != "19" && version != "20" && version != "21" && version != "22" && version != "23"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
-    const bool v22 = version == "22";
+    const bool v23 = version == "23";
+    const bool v22 = version == "22" || v23;
     const bool v21 = version == "21" || v22;
     const bool v20 = version == "20" || v21;
     const bool v19 = version == "19" || v20;
@@ -1080,7 +1095,11 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if ((version == "5" || v6) && std::string_view(p.name()) == "table") {
-            if (v22)
+            if (v23)
+                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
+                               "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+                               "minimumRowHeight", "headerRows"});
+            else if (v22)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
                                "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
                                "minimumRowHeight"});
@@ -1101,12 +1120,20 @@ Document parseNative(const std::string &input) {
                 table.padding = readPadding(p, table.padding);
                 table.minimumRowHeight = number(p, "minimumRowHeight", 24, 0, 2880);
             }
+            if (v23 && p.attribute("headerRows"))
+                table.headerRows = index(p, "headerRows", true);
             std::set<std::pair<std::size_t, std::size_t>> formattedCells;
             for (auto nested : p.children()) {
                 if (indentation(nested))
                     continue;
                 const std::string_view name = nested.name();
-                if (v22 && name == "cellFormat") {
+                if (v23 && name == "rowPagination") {
+                    attributes(nested, {"cantSplit"});
+                    if (nested.first_child() || !nested.attribute("cantSplit") ||
+                        table.rowCantSplit.size() >= table.rows || table.rowCantSplit.size() >= 1000)
+                        throw std::runtime_error("Invalid native row pagination");
+                    table.rowCantSplit.push_back(boolean(nested, "cantSplit"));
+                } else if (v22 && name == "cellFormat") {
                     attributes(nested, {"row", "column", "paddingTop", "paddingRight",
                                         "paddingBottom", "paddingLeft", "alignment"});
                     const auto row = index(nested, "row", true);

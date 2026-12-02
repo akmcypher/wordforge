@@ -649,6 +649,7 @@ TEST(Layout, TableCellsWrapHitTestAndPaginateAsWholeRows) {
     for (std::size_t row = 0; row < 12; ++row)
         EXPECT_EQ(layout.caret({row * 2, 0}).page, layout.caret({1 + row * 2, 0}).page);
     e.selection = {{0, 0}, {0, 0}};
+    e.setRowAllowSplit(false);
     e.replace(std::u16string(4000, u'X'));
     EXPECT_THROW(engine.compose(e.document), std::runtime_error);
 }
@@ -833,6 +834,107 @@ TEST(Layout, MergedCellsSpanTheirRowsAndColumnsWithCustomWidths) {
     EXPECT_GE(caret.y, merged.y);
     EXPECT_LE(caret.y, merged.y + merged.height);
 }
+TEST(TablePagination, TallRowsSplitWithoutLosingTextOrHitTargets) {
+    Editor e;
+    e.document.page = PageStyle::uniform(300, 200, 20);
+    e.insertTable(1, 2);
+    e.replace(std::u16string(600, u'W'));
+    e.nextCell();
+    e.replace(u"Short");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    Layout layout;
+    ASSERT_NO_THROW(layout = engine.compose(e.document));
+    ASSERT_GT(layout.pageCount, 1u);
+    std::size_t end = 0;
+    for (const auto &line : layout.lines) {
+        if (line.paragraph != 0) continue;
+        EXPECT_EQ(line.start, end);
+        end = line.end;
+        ASSERT_LT(line.box, layout.cells.size());
+        const auto &box = layout.cells[line.box];
+        EXPECT_EQ(box.page, line.page);
+        EXPECT_GE(line.baseline - line.shaped.ascent, box.y - 0.001);
+        EXPECT_LE(line.baseline - line.shaped.ascent + line.height,
+                  box.y + box.height + 0.001);
+        EXPECT_EQ(layout.hitTest(line.x + 1, line.baseline, line.page).paragraph, 0u);
+    }
+    EXPECT_EQ(end, 600u);
+    for (const auto &box : layout.cells) {
+        EXPECT_GE(box.y, 20);
+        EXPECT_LE(box.y + box.height, 180.001);
+        if (box.firstParagraph == 1 && box.page > 0)
+            EXPECT_EQ(layout.hitTest(box.x + 1, box.y + 1, box.page), (Position{1, 5}));
+    }
+}
+
+TEST(TablePagination, RepeatedHeadersRemainLinkedToTheirSource) {
+    Editor e;
+    e.document.page = PageStyle::uniform(300, 200, 20);
+    e.insertTable(12, 2);
+    e.document.tables[0].headerRows = 2;
+    e.replace(u"Header");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    ASSERT_GT(layout.pageCount, 1u);
+    for (std::size_t page = 1; page < layout.pageCount; ++page) {
+        std::size_t headers = 0;
+        for (const auto &box : layout.cells)
+            if (box.page == page && box.repeatedHeader) {
+                ++headers;
+                ASSERT_TRUE(e.document.paragraphs[box.firstParagraph].cell);
+                EXPECT_LT(e.document.paragraphs[box.firstParagraph].cell->row, 2u);
+                EXPECT_EQ(layout.hitTest(box.x + 2, box.y + 2, page).paragraph,
+                          box.firstParagraph);
+            }
+        EXPECT_EQ(headers, 4u);
+    }
+    EXPECT_EQ(layout.caret({0, 1}).page, 0u);
+    e.selection = {{0, 0}, {0, 6}};
+    e.replace(u"Changed");
+    layout = engine.compose(e.document, std::move(layout));
+    for (const auto &line : layout.lines)
+        if (line.paragraph == 0)
+            EXPECT_EQ(line.end, 7u);
+}
+
+TEST(TablePagination, CantSplitRowsMoveIntactAndExactRowsKeepClipping) {
+    Editor e;
+    e.document.page = PageStyle::uniform(300, 200, 20);
+    e.insertTable(2, 1);
+    e.document.tables[0].rowHeights = {{RowHeightRule::Exact, 100},
+                                     {RowHeightRule::AtLeast, 100}};
+    e.document.tables[0].rowCantSplit = {false, true};
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.cells.size(), 2u);
+    EXPECT_EQ(layout.cells[0].page, 0u);
+    EXPECT_EQ(layout.cells[1].page, 1u);
+    EXPECT_DOUBLE_EQ(layout.cells[1].height, 100);
+}
+
+TEST(TablePagination, OversizedRepeatedHeaderLeavesRoomForTheBody) {
+    for (bool allowSplit : {false, true}) {
+        Editor e;
+        e.document.page = PageStyle::uniform(300, 200, 20);
+        e.insertTable(2, 1);
+        e.document.tables[0].headerRows = 1;
+        e.document.tables[0].rowHeights = {{RowHeightRule::Exact, 145},
+                                         {RowHeightRule::Auto, 0}};
+        e.document.tables[0].rowCantSplit = {false, !allowSplit};
+        e.selection = {{1, 0}, {1, 0}};
+        e.replace(u"Body");
+        Shaper shaper(systemFontFiles());
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        ASSERT_EQ(layout.cells.size(), 2u);
+        EXPECT_EQ(layout.cells[1].page, 1u);
+        EXPECT_LE(layout.cells[1].y + layout.cells[1].height, 180);
+    }
+}
+
 TEST(Layout, VerticallyMergedRowsStayOnOnePage) {
     Editor e;
     e.insertTable(40, 1);

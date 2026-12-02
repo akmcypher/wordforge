@@ -289,6 +289,8 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
         json.out << ',';
         json.key("clipContent");
         json.out << (cell.clipContent ? "true" : "false") << ',';
+        json.key("repeatedHeader");
+        json.out << (cell.repeatedHeader ? "true" : "false") << ',';
         json.key("firstParagraph");
         json.out << cell.firstParagraph << ',';
         json.key("lastParagraph");

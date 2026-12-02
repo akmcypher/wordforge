@@ -22,6 +22,7 @@ struct CellRectangle {
     // down, up).
     std::array<TableBorder, 6> borders;
     bool clipContent = false; // exact row heights can be shorter than their text
+    bool repeatedHeader = false; // linked rendering of a source header cell
 };
 struct Layout {
     std::vector<Line> lines;

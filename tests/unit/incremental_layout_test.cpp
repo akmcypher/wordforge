@@ -47,6 +47,7 @@ void expectSame(const Layout &a, const Layout &b) {
         EXPECT_EQ(a.cells[i].lastParagraph, b.cells[i].lastParagraph);
         EXPECT_EQ(a.cells[i].fill, b.cells[i].fill);
         EXPECT_EQ(a.cells[i].clipContent, b.cells[i].clipContent);
+        EXPECT_EQ(a.cells[i].repeatedHeader, b.cells[i].repeatedHeader);
     }
     EXPECT_EQ(a.noteSeparators, b.noteSeparators);
 }
@@ -342,6 +343,30 @@ TEST(IncrementalLayout, TablesSectionsAndColumnsMatchFullLayout) {
             e.replace(u"inserted words inside a table cell, a column or a landscape section ");
         });
 }
+TEST(IncrementalLayout, SplitRowsAndRepeatedHeadersMatchFreshComposition) {
+    Editor e;
+    e.document.page = PageStyle::uniform(300, 200, 20);
+    e.replace(u"Before\nTable follows");
+    e.selection = {{1, 0}, {1, 0}};
+    e.insertTable(15, 2);
+    e.document.tables[0].headerRows = 2;
+    Session s(std::move(e));
+    s.edit([](Editor &editor) {
+        editor.selection = {{5, 0}, {5, 0}};
+        editor.replace(std::u16string(600, u'W'));
+    });
+    s.edit([](Editor &editor) {
+        editor.selection = {{1, 0}, {1, 0}};
+        editor.replace(u"Updated header");
+    });
+    s.edit([](Editor &editor) {
+        editor.selection = {{0, 0}, {0, 0}};
+        editor.replace(u"Inserted\n");
+    });
+    s.edit([](Editor &editor) { editor.undo(); });
+    s.edit([](Editor &editor) { editor.redo(); });
+}
+
 TEST(IncrementalLayout, RandomEditsMatchFullLayout) {
     Session s(longDocument(220));
     s.edit([](Editor &e) {

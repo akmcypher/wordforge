@@ -365,6 +365,18 @@ void cellAndRowPropertiesDialog(PageView *view, QWidget *parent) {
     QObject::connect(rule, &QComboBox::currentIndexChanged, value,
                      [value](int index) { value->setEnabled(index != 0); });
     form->addRow("Height", value);
+    auto *allowSplit = new QCheckBox("Allow row to split across pages");
+    allowSplit->setObjectName("rowAllowSplit");
+    allowSplit->setChecked(table->rowCantSplit.empty() || !table->rowCantSplit[cell->row]);
+    const auto shownAllowSplit = allowSplit->isChecked();
+    form->addRow(allowSplit);
+    auto *headerRows = new QSpinBox;
+    headerRows->setObjectName("tableHeaderRows");
+    headerRows->setRange(0, static_cast<int>(table->rows));
+    headerRows->setValue(static_cast<int>(table->headerRows));
+    headerRows->setToolTip("Number of leading rows repeated at the top of each page (0 for none).");
+    const auto shownHeaderRows = headerRows->value();
+    form->addRow("Repeating header rows", headerRows);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -390,7 +402,14 @@ void cellAndRowPropertiesDialog(PageView *view, QWidget *parent) {
             height.points = value->value() * pointsPerCm;
         changedHeight = height;
     }
-    view->setCellAndRowProperties(changedPadding, changedAlignment, changedHeight);
+    std::optional<bool> changedAllowSplit;
+    if (allowSplit->isChecked() != shownAllowSplit)
+        changedAllowSplit = allowSplit->isChecked();
+    std::optional<std::size_t> changedHeaderRows;
+    if (headerRows->value() != shownHeaderRows)
+        changedHeaderRows = static_cast<std::size_t>(headerRows->value());
+    view->setCellAndRowProperties(changedPadding, changedAlignment, changedHeight,
+                                  changedAllowSplit, changedHeaderRows);
 }
 // Table borders: one width (0 for none), style and colour for every line of the table.
 void tableBorderDialog(PageView *view, QWidget *parent) {

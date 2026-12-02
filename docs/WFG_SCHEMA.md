@@ -1,5 +1,19 @@
 # Native WFG schema and migration
 
+**WFG23 (row pagination; coordinated 0.6.21 increment)** adds table attribute
+`headerRows` (exact nonnegative integer, default 0, at most the row count) and
+ordered `<rowPagination cantSplit="true|false"/>` children, absent (all rows allow
+splitting) or exactly one per row. The boolean is required. Unknown attributes,
+children, incomplete/excess arrays and invalid values are rejected. Headers form
+a contiguous leading prefix. Insertion inside that prefix extends it; insertion
+at its end adds body. Deletion removes its flag and, for a header, reduces the prefix.
+
+WFG23 includes WFG22 and is selected for nonzero headers, any true split
+prohibition. All-false arrays serialize as the empty default. WFG1-22 remain
+readable with splitting allowed and no repeated headers; older versions reject
+these new attributes and children. Semantic paragraph/style serialization uses
+the modern path. This addition does not certify layout or Word visual fidelity.
+
 **WFG22 (table geometry; 0.6.20)** adds:
 - Table attributes `paddingTop`, `paddingRight`, `paddingBottom`, `paddingLeft`
   (points, finite, 0-144; omitted sides default to 4) and `minimumRowHeight`

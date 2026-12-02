@@ -199,6 +199,8 @@ struct Table {
     std::vector<CellFormat> cellFormats; // resolved overrides, at most one per cell
     CellPadding paddingAt(std::size_t row, std::size_t column) const;
     CellVerticalAlignment alignmentAt(std::size_t row, std::size_t column) const;
+    std::vector<bool> rowCantSplit; // empty means all rows allow splitting
+    std::size_t headerRows = 0; // contiguous leading rows
     bool operator==(const Table &) const = default;
 };
 // Smallest column width that leaves a cell 36 pt of text after its 4 pt paddings.
@@ -559,7 +561,10 @@ struct Document;
 // The page settings of the section holding paragraph `index` (header and footer from
 // document.page).
 PageStyle sectionPage(const Document &, std::size_t index);
+// Opaque immutable provenance, constructed by validated DOCX import.
+struct DocxSource;
 struct Document {
+    std::shared_ptr<const DocxSource> docxSource; // retained source for warning-bearing imports
     ParagraphList paragraphs{Paragraph{1}};
     std::shared_ptr<const PreservedPackage> preserved; // set by DOCX import
     std::vector<Bookmark> bookmarks;
@@ -776,6 +781,8 @@ class Editor {
     void setCellPaddingSide(CellSide, double points);
     void setCellVerticalAlignment(CellVerticalAlignment);
     void setRowHeight(RowHeight);
+    void setRowAllowSplit(bool);
+    void setTableHeaderRows(std::size_t);
     void distributeColumns();
     // Borders of the caret's table.
     void setTableBorder(TableBorder);

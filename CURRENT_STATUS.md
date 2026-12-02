@@ -26,14 +26,28 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.19 | d057599 | Published 2026-12-01; tag v0.6.19 |
-| Snap edge (amd64 116 / arm64 115) | 0.6.19-preview | d057599 | Publication run 46485712755 passed |
-| Snap stable (amd64 116 / arm64 115) | 0.6.19-preview | d057599 | Verified promotion run 46582748720 (2026-12-01) |
+| GitHub release (Windows x64/ARM64) | 0.6.20 | bd22e17 | Published 2026-12-01 with tag v0.6.20 |
+| Snap edge (amd64 118 / arm64 117) | 0.6.20-preview | bd22e17 | Publication run 46586637097 passed |
+| Snap stable (amd64 118 / arm64 117) | 0.6.20-preview | bd22e17 | Verified promotion run 46618794926 |
 
-Published channels read WFG1–21. Release notes:
-`docs/releases/v0.6.19.md`.
+Published channels read WFG1–22. Release notes are in `docs/releases/v0.6.20.md`.
 
-## Prepared for 0.6.20 (not published)
+## Next increment in development
+
+- Ordinary table rows can continue onto later pages and leading headers repeat.
+  DOCX and WFG23 represent the row and header properties. Five controlled Word
+  comparisons match word pagination. PDF placement differences remain. See
+  `docs/evidence/2026-12-02-table-pagination.md`.
+- Detected opaque DOCX content can survive unchanged export byte for byte. A
+  controlled edit to uniquely mapped plain text preserves the opaque payloads
+  and relationships. Tests cover exact saves, a safe edit, rejected ambiguous
+  edits and undo. Word reopening and broader edit coverage remain pending.
+- The expanded corpus adds 400 inputs across 20 scenario families. Word
+  16.0.20625 produced 396 checksum-verified references, for 510 including the
+  original 114. Four Word export failures were excluded from the count.
+  Expanded candidate measurements and floating image work remain in development.
+
+## In 0.6.20
 
 - Cell padding (four sides), top/centre/bottom vertical alignment, and automatic,
   minimum/exact row heights in Table → Cell and row properties, with grouped undo.

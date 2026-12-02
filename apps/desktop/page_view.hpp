@@ -138,7 +138,9 @@ class PageView : public QAbstractScrollArea {
     bool setRowHeight(RowHeight);
     // Padding order: top, right, bottom, left. Empty fields retain mixed values.
     bool setCellAndRowProperties(const std::array<std::optional<double>, 4> &,
-                                 std::optional<CellVerticalAlignment>, std::optional<RowHeight>);
+                                 std::optional<CellVerticalAlignment>, std::optional<RowHeight>,
+                                 std::optional<bool> allowSplit = std::nullopt,
+                                 std::optional<std::size_t> headerRows = std::nullopt);
     bool shadeCells(std::uint32_t color); // 0 removes the fill
     // Width available for content at the caret: the page body or the table cell,
     // less the paragraph's indent and list marker.

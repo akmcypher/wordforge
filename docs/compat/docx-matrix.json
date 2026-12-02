@@ -61,8 +61,10 @@
   {"id": "tables.row-height", "area": "Tables", "ooxml": "w:trHeight", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no", "note": "automatic, minimum and exact; exact overflow clipped, rows unsplit", "evidence": "docs/evidence/2026-12-01-table-geometry.md"},
   {"id": "tables.cell-padding", "area": "Tables", "ooxml": "w:tblCellMar w:tcMar", "parsed": "partial", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no", "note": "four sides in points, inherited values resolved; unsupported units warn", "evidence": "docs/evidence/2026-12-01-table-geometry.md"},
   {"id": "tables.vertical-alignment", "area": "Tables", "ooxml": "w:vAlign", "parsed": "partial", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no", "note": "top, centre and bottom; distributed alignment warns", "evidence": "docs/evidence/2026-12-01-table-geometry.md"},
-    {"id": "tables.row-splitting", "area": "Tables", "ooxml": "w:cantSplit", "parsed": "no", "in_model": "no", "rendered": "no", "editable": "no", "exported": "no", "word_verified": "no", "roundtrip_certified": "no",
-     "note": "rows never split across pages"},
+    {"id": "tables.row-splitting", "area": "Tables", "ooxml": "w:cantSplit", "parsed": "yes", "in_model": "yes", "rendered": "partial", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
+     "note": "ordinary rows can continue; exact and vertically merged rows stay together", "evidence": "docs/evidence/2026-12-02-table-pagination.md"},
+    {"id": "tables.repeating-headers", "area": "Tables", "ooxml": "w:tblHeader", "parsed": "yes", "in_model": "yes", "rendered": "partial", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
+     "note": "leading header rows repeat and retain their source text", "evidence": "docs/evidence/2026-12-02-table-pagination.md"},
     {"id": "pictures.inline", "area": "Pictures", "ooxml": "wp:inline, a:blip", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no",
      "note": "stored as PNG"},
     {"id": "pictures.floating", "area": "Pictures", "ooxml": "wp:anchor", "parsed": "partial", "in_model": "partial", "rendered": "partial", "editable": "no", "exported": "no", "word_verified": "no", "roundtrip_certified": "no",
@@ -85,7 +87,9 @@
     {"id": "drawings-textboxes", "area": "Objects", "ooxml": "wps:wsp, wpg, v:shape, w:txbxContent", "parsed": "no", "in_model": "no", "rendered": "no", "editable": "no", "exported": "no", "word_verified": "no", "roundtrip_certified": "no"},
     {"id": "charts-smartart", "area": "Objects", "ooxml": "c:chart, dgm", "parsed": "no", "in_model": "no", "rendered": "no", "editable": "no", "exported": "no", "word_verified": "no", "roundtrip_certified": "no"},
     {"id": "package.preserved-parts", "area": "Package", "ooxml": "docProps, theme, settings, fontTable, webSettings, customXml", "parsed": "yes", "in_model": "partial", "rendered": "no", "editable": "no", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no",
-     "note": "kept byte for byte (settings rewritten for Track Changes); other unknown body content omitted with a warning"},
+     "note": "supported package parts kept byte for byte; Track Changes settings may be rewritten"},
+    {"id": "package.unsupported-content", "area": "Package", "ooxml": "opaque parts and body elements", "parsed": "partial", "in_model": "partial", "rendered": "no", "editable": "no", "exported": "partial", "word_verified": "unverified", "roundtrip_certified": "no",
+     "note": "detected opaque content retains its original package for unchanged DOCX export and a narrowly verified text edit"},
     {"id": "render.pdf-page-size", "area": "Rendering", "ooxml": "w:pgSz", "parsed": "yes", "in_model": "yes", "rendered": "partial", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
      "note": "Wordforge's PDF MediaBox is whole points (595 x 842 for A4; Word 595.32 x 841.92); layout uses the exact size"}
   ]

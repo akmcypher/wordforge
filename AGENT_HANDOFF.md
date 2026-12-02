@@ -6,6 +6,13 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- Published 0.6.20 supports WFG1–22. Snap stable is 0.6.20-preview, amd64 118
+  and arm64 117, verified by run 46618794926. Feature work is on
+  `codex/word-pagination-0621`. Its priority is row splitting, repeated table
+  headers, floating images with wrapping, unsupported DOCX preservation and
+  at least 500 documents with verified Microsoft Word references. See the
+  current status and `docs/evidence/2026-12-02-table-pagination.md`.
+
 - `main` holds everything through PR #80 (release 0.6.16, then the Word fidelity framework
   and its first fixes, published as 0.6.17):
   - features: sections/columns, tab stops and TOC dot leaders, keep-with-next and
@@ -20,18 +27,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
     stamps, copy-on-write paragraphs, incremental word count, O(1) page positions,
     and PR #57's per-paragraph pagination keys and in-place checkpoints
 
-  Released native format WFG21; the 0.6.20 branch adds WFG22 for table geometry
-  and reads WFG1–22. Only documents needing the new geometry use WFG22.
+  Release 0.6.20 added WFG22 for table geometry and reads WFG1–22. Only
+  documents needing the new geometry use WFG22. The table pagination work
+  uses WFG23 for leading headers and row split restrictions.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.
-- Last published release: **v0.6.19** (tag at d057599, 2026-12-01).
-  - Windows installers and ZIPs are checksum-verified.
-  - Snap stable is `0.6.19-preview`, amd64 rev 116 / arm64 rev 115, promoted by verified
-    run 46582748720 on 2026-12-01. Both immutable archives and final stable pointers verified.
-  - Both channels read WFG1–21.
-  - Snap edge is 0.6.19-preview, amd64 116 / arm64 115, publication run
-    46485712755; the same revisions are verified on stable.
 - The Snap promotion's Store download can fail with TLS errors while the Store is
   throttling (HTTP 429). Rerun the failed job once the Store's info endpoint answers 200
   again; nothing is promoted until both archives verify.
