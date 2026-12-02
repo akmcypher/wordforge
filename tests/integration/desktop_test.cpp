@@ -20,6 +20,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QImage>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -45,6 +46,43 @@
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
+    void goToPageNavigatesWithoutChangingTheSelection() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->resize(640, 480);
+        view->insertText("First");
+        view->insertPageBreak();
+        view->insertText("Second");
+        view->insertPageBreak();
+        view->insertText("Third");
+        QCOMPARE(view->layout().pageCount, std::size_t(3));
+        view->selectAll();
+        const auto selection = view->selection();
+        const auto revision = view->document().revision;
+        auto *action = window.findChild<QAction *>("goToPageAction");
+        QVERIFY(action);
+        QCOMPARE(action->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_G));
+        QTimer::singleShot(0, [] {
+            auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+            if (dialog) {
+                dialog->setIntValue(3);
+                dialog->accept();
+            }
+        });
+        view->verticalScrollBar()->setValue(0);
+        action->trigger();
+        QVERIFY(view->verticalScrollBar()->value() > 0);
+        const auto scroll = view->verticalScrollBar()->value();
+        QVERIFY(!view->goToPage(0));
+        QVERIFY(!view->goToPage(4));
+        QCOMPARE(view->verticalScrollBar()->value(), scroll);
+        QVERIFY(view->goToPage(1));
+        QCOMPARE(view->verticalScrollBar()->value(), 0);
+        QCOMPARE(view->selection().anchor, selection.anchor);
+        QCOMPARE(view->selection().focus, selection.focus);
+        QCOMPARE(view->document().revision, revision);
+    }
     void baselineModesToggleExclusivelyAndPersist() {
         QTemporaryDir directory;
         wf::MainWindow window;

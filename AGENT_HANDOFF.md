@@ -6,6 +6,14 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- Owner requested pushing the 0.6.22 checkpoint and starting 0.6.23.
+  Local 0.6.22 commit e9b91c9 includes the ODT/OTT adapter and regression fixes.
+  Native push is blocked by credential-manager access denied; the connected
+  API cannot set the required author identity, so PR #87 remains at 53c864b.
+  Current branch is `codex/word-navigation-0623`; its first increment adds
+  Go to page (Ctrl+G). Track remaining scope in `docs/compat/0.6.23.md`.
+  Do not mistake the checkpoint for full 22-target completion or a release.
+
 - Published 0.6.21 supports WFG1–23. Snap stable is 0.6.21-preview, amd64 122
   and arm64 121, verified by run 46870715476. Development for 0.6.22 is on
   `codex/word-fidelity-0622`. The owner requires all 22 compatibility and

@@ -523,6 +523,17 @@ void MainWindow::buildUi() {
     findAction->setIcon(style()->standardIcon(QStyle::SP_FileDialogContentsView));
     auto *replaceAction = commands->add(
         named(edit->addAction("&Replace…", QKeySequence::Replace), "replace"), "Edit");
+    auto *goToPage = commands->add(
+        named(edit->addAction("Go to page…", QKeySequence(Qt::CTRL | Qt::Key_G)), "goToPage"),
+        "Edit");
+    connect(goToPage, &QAction::triggered, this, [this] {
+        bool accepted = false;
+        const auto page = QInputDialog::getInt(
+            this, "Go to page", "Page number", 1, 1,
+            static_cast<int>(view_->layout().pageCount), 1, &accepted);
+        if (accepted)
+            view_->goToPage(static_cast<std::size_t>(page));
+    });
 
     auto *insert = new QMenu("&Insert", this);
     fill(insert, {"pageBreak", "sectionBreakNextPage", "sectionBreakContinuous",

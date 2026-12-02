@@ -561,6 +561,15 @@ bool PageView::goToBookmark(std::uint64_t id) {
     setFocus();
     return true;
 }
+bool PageView::goToPage(std::size_t number) {
+    if (!number || number > layout_.pageCount)
+        return false;
+    const auto target = pageTop(number - 1) + verticalScrollBar()->value() - 24;
+    verticalScrollBar()->setValue(static_cast<int>(
+        std::clamp(target, 0.0, static_cast<double>(verticalScrollBar()->maximum()))));
+    setFocus();
+    return true;
+}
 void PageView::format(const std::function<void(CharacterStyle &)> &command) {
     change([&](Editor &candidate) { candidate.format(command); });
 }

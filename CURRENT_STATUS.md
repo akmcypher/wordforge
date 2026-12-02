@@ -32,7 +32,20 @@ per-feature support table.
 
 Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.md`.
 
-## 0.6.22 in development
+## 0.6.23 started
+
+- Local branch `codex/word-navigation-0623` adds Go to page through Edit,
+  the command palette and Ctrl+G. It uses retained pagination and preserves
+  the caret, selection and document. The new desktop regression failed
+  before implementation and passed afterward, including first/last page
+  navigation and invalid-range rejection. The ODT edit/save/reopen regression
+  still passes. See `docs/compat/0.6.23.md` for carried-forward scope.
+- The 0.6.22 checkpoint is committed locally as e9b91c9. Git push is blocked
+  by Windows credential-manager access denied. The connected GitHub commit
+  API cannot set the required author identity, so no remote branch was advanced
+  through it. Neither 0.6.22 nor 0.6.23 has been released by this continuation.
+
+## 0.6.22 checkpoint
 
 - The interrupted ODT/OTT adapter is integrated with desktop and CLI dispatch.
   Nine ODT tests and desktop open/edit/save/reopen passed on Windows ARM64.

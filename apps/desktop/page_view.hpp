@@ -63,6 +63,8 @@ class PageView : public QAbstractScrollArea {
     std::uint64_t addBookmark(const QString &);
     void removeBookmark(std::uint64_t);
     bool goToBookmark(std::uint64_t);
+    // One-based page navigation; scrolls without changing the caret or selection.
+    bool goToPage(std::size_t);
     bool insertPicture(const QString &);
     bool replacePicture(const QString &);
     bool compressPicture(int dpi);
