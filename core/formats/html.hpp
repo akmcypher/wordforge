@@ -3,6 +3,7 @@
 #include <QString>
 namespace wf {
 Document parseHtml(std::string_view bytes);
+Document parseMhtml(std::string_view bytes);
 // HTML for other applications (and for pasting back into Wordforge).
 QString fragmentToHtml(const std::vector<Paragraph> &);
 // Reads HTML from browsers, Word or LibreOffice into formatted paragraphs. Character

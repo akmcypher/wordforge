@@ -25,6 +25,8 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Ott, "ott", "OpenDocument template", false, true},
     {DocumentFormat::Html, "html", "HTML document", false, true},
     {DocumentFormat::Html, "htm", "HTML document", false, true},
+    {DocumentFormat::Mhtml, "mhtml", "MHTML archive", false, true},
+    {DocumentFormat::Mhtml, "mht", "MHTML archive", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -68,6 +70,11 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         return {parseHtml(bytes),
                 {"HTML imports an editable copy of supported text and formatting. Tables, images, "
                  "local or internal links, and unsupported styles may be omitted or simplified."},
+                {}};
+    case DocumentFormat::Mhtml:
+        return {parseMhtml(bytes),
+                {"MHTML imports supported text and formatting from the archived HTML page. "
+                 "Embedded resources, tables, images and unsupported styles may be omitted."},
                 {}};
     case DocumentFormat::Odt:
     case DocumentFormat::Ott: {
@@ -116,6 +123,7 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
     case DocumentFormat::Dotx:
     case DocumentFormat::Ott:
     case DocumentFormat::Html:
+    case DocumentFormat::Mhtml:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

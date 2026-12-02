@@ -22,7 +22,7 @@ add_library(wordforge_layout core/typography/shaper.cpp core/layout/layout.cpp c
 target_link_libraries(wordforge_layout PUBLIC wordforge_core PkgConfig::TYPOGRAPHY)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
-                              core/formats/html.cpp)
+                              core/formats/html.cpp core/formats/mhtml.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
 add_library(wordforge_rendering core/rendering/page_renderer.cpp core/rendering/page_export.cpp)
 target_link_libraries(wordforge_rendering PUBLIC wordforge_layout PkgConfig::SKIA)

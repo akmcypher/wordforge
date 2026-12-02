@@ -41,6 +41,44 @@ TEST(HtmlFormat, RejectsInvalidAndOversizedInputs) {
                  std::exception);
 }
 
+TEST(MhtmlFormat, ReadsQuotedPrintableRootAndIgnoresOtherParts) {
+    const auto *format = documentFormatForExtension(".MHT");
+    ASSERT_NE(format, nullptr);
+    const auto *alias = documentFormatForExtension("mhtml");
+    ASSERT_NE(alias, nullptr);
+    EXPECT_EQ(format->format, alias->format);
+    EXPECT_TRUE(format->opensAsCopy);
+    EXPECT_FALSE(format->canSave);
+    const auto imported = readDocumentFile(
+        format->format,
+        "MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n"
+        "\tboundary=\"sample\"; type=\"text/html\"\r\n\r\nPrelude\r\n"
+        "--sample\r\nContent-Type: text/html; charset=iso-8859-1\r\n"
+        "Content-Transfer-Encoding: Quoted-Printable\r\n\r\n"
+        "<h1>caf=E9</h1><p>line=\r\n continuation</p>\r\n"
+        "--sample\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        "not an image\r\n--sample--\r\n");
+    EXPECT_EQ(imported.document.text(), u"caf\u00e9\nline continuation");
+    EXPECT_FALSE(imported.warnings.empty());
+    EXPECT_THROW(writeDocumentFile(format->format, imported.document), std::invalid_argument);
+}
+
+TEST(MhtmlFormat, SelectsNamedRootAndRejectsTruncatedOrInvalidArchives) {
+    const auto *format = documentFormatForExtension("mhtml");
+    ASSERT_NE(format, nullptr);
+    const std::string headers = "Content-Type: multipart/related; boundary=a; start=\"<root>\"\n\n";
+    const std::string parts =
+        "--a\nContent-Type: text/html\nContent-ID: <other>\n\n<p>Wrong</p>\n"
+        "--a\nContent-Type: text/html; charset=UTF-8\nContent-ID: <root>\n"
+        "Content-Transfer-Encoding: base64\n\n";
+    EXPECT_EQ(readDocumentFile(format->format, headers + parts + "PHA+SGVsbG88L3A+\n--a--\n")
+                  .document.text(), u"Hello");
+    EXPECT_THROW(readDocumentFile(format->format, headers + parts + "PHA+SGVsbG88L3A+\n"),
+                 std::invalid_argument);
+    EXPECT_THROW(readDocumentFile(format->format, headers + parts + "not?valid\n--a--\n"),
+                 std::invalid_argument);
+}
+
 TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {
     Document document;
     const auto tableId = 9007199254740993ull;
