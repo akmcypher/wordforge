@@ -15,7 +15,6 @@ TEST(HtmlFormat, OpensFormattedUtf8AsAnEditableCopy) {
     ASSERT_NE(alias, nullptr);
     ASSERT_EQ(format->format, alias->format);
     EXPECT_TRUE(format->opensAsCopy);
-    EXPECT_FALSE(format->canSave);
     const auto imported = readDocumentFile(
         format->format,
         "<!doctype html><html><body><h1>Heading</h1><p><b>Bold</b> "
@@ -30,7 +29,6 @@ TEST(HtmlFormat, OpensFormattedUtf8AsAnEditableCopy) {
     }));
     EXPECT_TRUE(imported.document.paragraphs[3].runs.front().link.empty());
     EXPECT_FALSE(imported.warnings.empty());
-    EXPECT_THROW(writeDocumentFile(format->format, imported.document), std::invalid_argument);
 }
 
 TEST(HtmlFormat, RejectsInvalidAndOversizedInputs) {
@@ -48,7 +46,6 @@ TEST(MhtmlFormat, ReadsQuotedPrintableRootAndIgnoresOtherParts) {
     ASSERT_NE(alias, nullptr);
     EXPECT_EQ(format->format, alias->format);
     EXPECT_TRUE(format->opensAsCopy);
-    EXPECT_FALSE(format->canSave);
     const auto imported = readDocumentFile(
         format->format,
         "MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n"
@@ -60,7 +57,6 @@ TEST(MhtmlFormat, ReadsQuotedPrintableRootAndIgnoresOtherParts) {
         "not an image\r\n--sample--\r\n");
     EXPECT_EQ(imported.document.text(), u"caf\u00e9\nline continuation");
     EXPECT_FALSE(imported.warnings.empty());
-    EXPECT_THROW(writeDocumentFile(format->format, imported.document), std::invalid_argument);
 }
 
 TEST(MhtmlFormat, SelectsNamedRootAndRejectsTruncatedOrInvalidArchives) {
@@ -77,6 +73,47 @@ TEST(MhtmlFormat, SelectsNamedRootAndRejectsTruncatedOrInvalidArchives) {
                  std::invalid_argument);
     EXPECT_THROW(readDocumentFile(format->format, headers + parts + "not?valid\n--a--\n"),
                  std::invalid_argument);
+}
+
+TEST(HtmlExport, ReopensFormattedDocumentsInBothFormats) {
+    Editor editor;
+    editor.replace(u"Heading\nLeading  space <&> caf\u00e9 ");
+    editor.selection = {{0, 0}, {0, 7}};
+    editor.applyPreset(ParagraphPreset::Heading1);
+    editor.selection = {{1, 0}, {1, 7}};
+    editor.format([](auto &style) { style.bold = true; });
+    editor.selection = {{1, 8}, {1, 13}};
+    editor.setLink("https://example.com/?a=1&b=2");
+    editor.formatParagraph([](auto &format) { format.alignment = Alignment::Center; });
+
+    for (const auto *extension : {"html", "htm", "mhtml", "mht"}) {
+        const auto *format = documentFormatForExtension(extension);
+        ASSERT_NE(format, nullptr);
+        EXPECT_TRUE(format->canSave);
+        const auto bytes = writeDocumentFile(format->format, editor.document);
+        const auto imported = readDocumentFile(format->format, bytes).document;
+        EXPECT_EQ(imported.text(), editor.document.text());
+        EXPECT_EQ(imported.paragraphs[0].style, "Heading1");
+        EXPECT_EQ(imported.paragraphs[1].alignment, Alignment::Center);
+        EXPECT_NEAR(imported.paragraphs[1].spaceAfter, editor.document.paragraphs[1].spaceAfter,
+                    0.375);
+        EXPECT_TRUE(imported.paragraphs[1].runs.front().style.bold);
+        EXPECT_TRUE(std::ranges::any_of(imported.paragraphs[1].runs, [](const wf::Run &run) {
+            return run.link == "https://example.com/?a=1&b=2";
+        }));
+    }
+}
+
+TEST(HtmlExport, RefusesUnsupportedContent) {
+    Editor editor;
+    editor.replace(u"Styled");
+    editor.selection = {{0, 0}, {0, 6}};
+    editor.format([](auto &style) { style.spacing = 1; });
+    for (const auto *extension : {"html", "mhtml"}) {
+        const auto *format = documentFormatForExtension(extension);
+        ASSERT_NE(format, nullptr);
+        EXPECT_THROW(writeDocumentFile(format->format, editor.document), std::invalid_argument);
+    }
 }
 
 TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {

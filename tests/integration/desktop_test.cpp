@@ -909,6 +909,48 @@ class DesktopTest : public QObject {
         QVERIFY(file.open(QIODevice::ReadOnly));
         QCOMPARE(file.readAll(), original);
     }
+    void webDocumentExportsReopenAndFailedSavesPreserveTheFile() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        for (const auto *extension : {"html", "mhtml"}) {
+            wf::MainWindow window;
+            auto *view = window.pageView();
+            view->setDocument({});
+            view->insertText("Editable  document");
+            const auto path = directory.filePath(QString("export.") + extension);
+            window.saveFile(path);
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto before = file.readAll();
+            QVERIFY(!before.isEmpty());
+            file.close();
+
+            view->selectAll();
+            view->format([](auto &style) { style.spacing = 1; });
+            QVERIFY_EXCEPTION_THROWN(window.saveFile(path), std::invalid_argument);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), before);
+            file.close();
+
+            wf::MainWindow working;
+            const auto acceptImport = [&] {
+                QTimer::singleShot(0, &working, [] {
+                    if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                        box->button(QMessageBox::Open)->click();
+                });
+            };
+            acceptImport();
+            working.openFile(path);
+            auto *reopened = working.pageView();
+            QCOMPARE(reopened->document().text(), u"Editable  document");
+            QTest::keyClick(reopened, Qt::Key_End, Qt::ControlModifier);
+            reopened->insertText(" changed");
+            working.saveFile(path);
+            acceptImport();
+            working.openFile(path);
+            QCOMPARE(reopened->document().text(), u"Editable  document changed");
+        }
+    }
     void alternateDocumentFormatsOpenEditSaveAndReopen() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());

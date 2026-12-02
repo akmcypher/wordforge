@@ -23,10 +23,10 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Markdown, "markdown", "Markdown", true, false},
     {DocumentFormat::Odt, "odt", "OpenDocument text", true, false},
     {DocumentFormat::Ott, "ott", "OpenDocument template", false, true},
-    {DocumentFormat::Html, "html", "HTML document", false, true},
-    {DocumentFormat::Html, "htm", "HTML document", false, true},
-    {DocumentFormat::Mhtml, "mhtml", "MHTML archive", false, true},
-    {DocumentFormat::Mhtml, "mht", "MHTML archive", false, true},
+    {DocumentFormat::Html, "html", "HTML document", true, true},
+    {DocumentFormat::Html, "htm", "HTML document", true, true},
+    {DocumentFormat::Mhtml, "mhtml", "MHTML archive", true, true},
+    {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -120,10 +120,12 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeMarkdown(document);
     case DocumentFormat::Odt:
         return serializeOdt(document);
+    case DocumentFormat::Html:
+        return serializeHtml(document);
+    case DocumentFormat::Mhtml:
+        return serializeMhtml(document);
     case DocumentFormat::Dotx:
     case DocumentFormat::Ott:
-    case DocumentFormat::Html:
-    case DocumentFormat::Mhtml:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

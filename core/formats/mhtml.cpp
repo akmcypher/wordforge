@@ -218,4 +218,23 @@ Document parseMhtml(std::string_view bytes) {
     }
     throw std::invalid_argument("MHTML is missing its closing boundary");
 }
+
+std::string serializeMhtml(const Document &document) {
+    const auto html = serializeHtml(document);
+    const auto base64 = QByteArray::fromStdString(html).toBase64();
+    // The delimiter contains a hyphen, which cannot appear in the base64 payload.
+    std::string result = "MIME-Version: 1.0\r\n"
+                         "Content-Type: multipart/related; type=\"text/html\"; "
+                         "boundary=\"wordforge-html\"\r\n\r\n"
+                         "--wordforge-html\r\nContent-Type: text/html; charset=UTF-8\r\n"
+                         "Content-Location: document.html\r\n"
+                         "Content-Transfer-Encoding: base64\r\n\r\n";
+    for (qsizetype offset = 0; offset < base64.size(); offset += 76) {
+        result.append(base64.constData() + offset,
+                      static_cast<std::size_t>(std::min<qsizetype>(76, base64.size() - offset)));
+        result += "\r\n";
+    }
+    result += "--wordforge-html--\r\n";
+    return result;
+}
 } // namespace wf

@@ -19,6 +19,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   HTML and HTM now open as editable copies through the same dispatcher. The
   shared HTML paste converter blocks external resource loads. MHTML and MHT
   use it to import the HTML root of a bounded multipart/related archive.
+  Both formats can export documents within the supported text and formatting
+  subset, with a re-import check before writing.
   RTF and Markdown use this dispatch for editable import and guarded export.
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports

@@ -4,6 +4,8 @@
 namespace wf {
 Document parseHtml(std::string_view bytes);
 Document parseMhtml(std::string_view bytes);
+std::string serializeHtml(const Document &);
+std::string serializeMhtml(const Document &);
 // HTML for other applications (and for pasting back into Wordforge).
 QString fragmentToHtml(const std::vector<Paragraph> &);
 // Reads HTML from browsers, Word or LibreOffice into formatted paragraphs. Character
