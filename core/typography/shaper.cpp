@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <ft2build.h>
 #include <iterator>
@@ -139,6 +140,10 @@ struct Shaper::Impl {
     std::vector<Face> faces;
     using FontChoice = std::tuple<std::string, bool, bool, std::u16string>;
     std::map<FontChoice, std::size_t> choices;
+    // Stable map iterators keep insertion order without storing the keys twice.
+    std::deque<decltype(choices)::iterator> choiceOrder;
+    const std::size_t choiceLimit;
+    explicit Impl(std::size_t limit) : choiceLimit(limit) {}
     ~Impl() {
         for (auto &f : faces)
             if (f.face)
@@ -155,10 +160,13 @@ struct Shaper::Impl {
     }
     Face &select(const std::u16string &text, std::size_t begin, std::size_t end,
                  const CharacterStyle &style) {
-        FontChoice key{lower(style.family), style.bold, style.italic,
-                       text.substr(begin, end - begin)};
-        if (auto found = choices.find(key); found != choices.end())
-            return faces[found->second];
+        auto family = lower(style.family);
+        std::optional<FontChoice> key;
+        if (choiceLimit && family.size() <= 256 && end - begin <= 64) {
+            key.emplace(family, style.bold, style.italic, text.substr(begin, end - begin));
+            if (auto found = choices.find(*key); found != choices.end())
+                return faces[found->second];
+        }
         // Rank by family and style without opening anything, then check glyph coverage
         // in that order; the first face that covers the text cannot be beaten.
         std::vector<std::pair<int, std::size_t>> ranked;
@@ -168,9 +176,9 @@ struct Shaper::Impl {
             int score = 100;
             // Word's family name (ID 1) first; a typographic family only after it, so "Aptos"
             // is Aptos rather than Aptos Display.
-            if (candidate.windowsFamily == std::get<0>(key))
+            if (candidate.windowsFamily == family)
                 score = 0;
-            else if (candidate.family == std::get<0>(key))
+            else if (candidate.family == family)
                 score = candidate.windowsFamily.empty() ? 0 : 2;
             else
                 for (int p = 0; p < int(std::size(preferredFallbacks)); ++p)
@@ -212,11 +220,24 @@ struct Shaper::Impl {
         }
         if (best == faces.size())
             throw std::runtime_error("No usable fonts found");
-        choices.emplace(std::move(key), best);
+        if (key) {
+            if (choices.size() == choiceLimit) {
+                choices.erase(choiceOrder.front());
+                choiceOrder.pop_front();
+            }
+            const auto inserted = choices.emplace(std::move(*key), best).first;
+            try {
+                choiceOrder.push_back(inserted);
+            } catch (...) {
+                choices.erase(inserted);
+                throw;
+            }
+        }
         return faces[best];
     }
 };
-Shaper::Shaper(const std::vector<std::string> &paths) : impl_(std::make_unique<Impl>()) {
+Shaper::Shaper(const std::vector<std::string> &paths, std::size_t fontChoiceLimit)
+    : impl_(std::make_unique<Impl>(fontChoiceLimit)) {
     if (FT_Init_FreeType(&impl_->library))
         throw std::runtime_error("Cannot initialize FreeType");
     for (const auto &path : paths) {
@@ -247,6 +268,9 @@ Shaper::Shaper(const std::vector<std::string> &paths) : impl_(std::make_unique<I
         throw std::runtime_error("No usable fonts found");
 }
 Shaper::~Shaper() = default;
+std::size_t Shaper::cachedFontChoices() const {
+    return impl_->choices.size();
+}
 std::vector<std::string> Shaper::families() const {
     std::vector<std::string> names;
     for (const auto &face : impl_->faces)

@@ -32,7 +32,7 @@ per-feature support table.
 
 Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.md`.
 
-## 0.6.23 navigation
+## 0.6.23 engineering hardening
 
 - Branch `codex/word-navigation-0623` adds Go to page through Edit,
   the command palette and Ctrl+G. It uses retained pagination and preserves
@@ -40,7 +40,9 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   before implementation and passed afterward, including first/last page
   navigation and invalid-range rejection. The ODT edit/save/reopen regression
   still passes. The View menu also opens a Navigation pane with a live heading
-  tree and page thumbnails. See `docs/compat/0.6.23.md` for carried-forward scope.
+  tree and page thumbnails. This is the first development checkpoint. The
+  requirements and evidence for the engineering-hardening release are tracked
+  in `docs/compat/0.6.23.md`.
 - All six CTest suites passed on Windows and Ubuntu ARM64.
 - The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
   remain in development.

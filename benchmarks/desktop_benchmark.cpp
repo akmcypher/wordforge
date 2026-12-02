@@ -4,9 +4,19 @@
 #include <QKeyEvent>
 #include <QPainter>
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
+
+namespace {
+bool positiveInt(std::string_view text, int &value) {
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0;
+}
+} // namespace
 
 int main(int argc, char **argv) {
     QElapsedTimer startup;
@@ -17,11 +27,17 @@ int main(int argc, char **argv) {
     QApplication::setFont(QFont("Segoe UI", 10));
 #endif
     if (argc > 1 && std::strcmp(argv[1], "--long") == 0) {
-        // Typing in a 32,000-paragraph (about 1000-page) document through the editor's own
-        // path: model edit, incremental layout, renderer sync and a viewport paint.
+        int paragraphs = 32000, keystrokes = 100;
+        if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) ||
+            (argc > 3 && !positiveInt(argv[3], keystrokes))) {
+            std::fputs("Usage: wordforge_desktop_benchmark --long [paragraphs] [keystrokes]\n",
+                       stderr);
+            return 2;
+        }
+        // Exercise the editor's model edit, incremental layout, renderer sync and viewport paint.
         wf::Document document;
         document.paragraphs.clear();
-        for (int i = 0; i < 32000; ++i) {
+        for (int i = 0; i < paragraphs; ++i) {
             wf::Paragraph paragraph(document.allocateId());
             paragraph.runs = {{u"Long document paragraph used to measure typing latency.", {}}};
             document.paragraphs.push_back(std::move(paragraph));
@@ -32,6 +48,7 @@ int main(int argc, char **argv) {
         opened.start();
         view->setDocument(std::move(document));
         const auto open = opened.nsecsElapsed() / 1e6;
+        const auto pages = view->layout().pageCount;
         window.show();
         view->setFocus();
         QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
@@ -39,7 +56,8 @@ int main(int argc, char **argv) {
         QImage target(view->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
         view->viewport()->render(&target);
         std::vector<double> samples;
-        for (int i = 0; i < 50; ++i) {
+        samples.reserve(keystrokes);
+        for (int i = 0; i < keystrokes; ++i) {
             QElapsedTimer keystroke;
             keystroke.start();
             view->insertText(QStringLiteral("x"));
@@ -47,10 +65,15 @@ int main(int argc, char **argv) {
             samples.push_back(keystroke.nsecsElapsed() / 1e6);
         }
         std::sort(samples.begin(), samples.end());
-        std::printf("paragraphs,open_ms,keystrokes,median_keystroke_ms,p95_keystroke_ms,max_"
-                    "keystroke_ms\n32000,%.2f,%zu,%.2f,%.2f,%.2f\n",
-                    open, samples.size(), samples[samples.size() / 2],
-                    samples[samples.size() * 95 / 100], samples.back());
+        const auto percentile = [&samples](std::size_t percent) {
+            // Nearest rank, with multiplication expressed safely for large sample counts.
+            return samples[(samples.size() - 1) -
+                           samples.size() * static_cast<unsigned long long>(100 - percent) / 100];
+        };
+        std::printf("paragraphs,pages,open_ms,keystrokes,p50_keystroke_ms,p95_keystroke_ms,"
+                    "p99_keystroke_ms,max_keystroke_ms\n%d,%zu,%.2f,%zu,%.2f,%.2f,%.2f,%.2f\n",
+                    paragraphs, pages, open, samples.size(), percentile(50), percentile(95),
+                    percentile(99), samples.back());
         return 0;
     }
     wf::MainWindow window;
