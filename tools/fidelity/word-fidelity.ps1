@@ -27,6 +27,7 @@ if (Test-Path $deps) { $env:PATH = "$deps;$env:PATH" }
 $env:QT_QPA_PLATFORM = "offscreen"
 
 $word = New-Object -ComObject Word.Application
+$word.AutomationSecurity = 3 # msoAutomationSecurityForceDisable
 $word.Visible = $false
 $word.DisplayAlerts = 0
 $wordVersion = "$($word.Version) (build $($word.Build))"

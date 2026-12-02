@@ -39,6 +39,7 @@ if ($WorkerList) {
     # ---- Worker: one hidden Word instance for the listed documents. ----
     $before = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object Id)
     $word = New-Object -ComObject Word.Application
+    $word.AutomationSecurity = 3 # msoAutomationSecurityForceDisable
     $mine = @(Get-Process WINWORD -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id } | ForEach-Object Id)
     Add-Content -LiteralPath $WorkerStatus -Value ("pid {0}" -f ($mine -join ","))
     $word.Visible = $false

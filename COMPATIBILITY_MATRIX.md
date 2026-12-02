@@ -12,7 +12,9 @@ See the release ledger for conversion limits.
 
 DOCM and DOTM keep VBA parts as inert bytes on the development branch. Guarded
 saves retain the original package after no edits or one uniquely mapped
-plain-text edit, using the matching extension. Word reopen is unverified.
+plain-text edit, using the matching extension. Word reopened one unchanged
+DOCM and one unchanged DOTM without installed VBA projects. Reopen with a
+VBA project remains unverified.
 
 2026-11-19 addition (PR #40, merged in v0.6.9): left/centre/right paragraph tab stops
 and dots through styles, WFG14 and DOCX; TOCs use right-aligned page numbers.

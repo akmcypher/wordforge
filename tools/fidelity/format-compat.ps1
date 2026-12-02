@@ -3,8 +3,8 @@
 # Word writes one formatted document with text in ~20 languages and scripts
 # (world-samples.json) in every format it can save, plus each language alone as plain text in
 # its traditional code pages (Shift_JIS, GB18030, Big5, windows-1251, KOI8-R...). Each file is
-# opened with wordforge_roundtrip exactly as Wordforge opens it and saved as DOCX; Word then
-# opens that DOCX and the script checks which sample lines are still there.
+# opened with wordforge_roundtrip exactly as Wordforge opens it and saved as DOCX or as its
+# original macro-enabled format. Word reopens the output and checks which sample lines remain.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\fidelity\format-compat.ps1 `
 #       -Tool build\<dir>\wordforge_roundtrip.exe
@@ -28,6 +28,8 @@ if (Test-Path $deps) { $env:PATH = "$deps;$env:PATH" }
 $env:QT_QPA_PLATFORM = "offscreen"
 
 $word = New-Object -ComObject Word.Application
+# msoAutomationSecurityForceDisable for every document this instance opens.
+$word.AutomationSecurity = 3
 $word.Visible = $false
 $word.DisplayAlerts = 0
 $word.Options.CheckSpellingAsYouType = $false
@@ -135,11 +137,13 @@ foreach ($language in $languages) {
     }
 }
 
-# Open each file with Wordforge, save it as DOCX, then read that DOCX back in Word.
+# Use the original extension for a macro-enabled package and DOCX for other assets.
 $results = @()
 foreach ($case in $cases) {
     $name = [IO.Path]::GetFileName($case.Path)
-    $saved = Join-Path $Out ("wordforge\" + $name + ".docx")
+    $extension = [IO.Path]::GetExtension($name)
+    if ($extension -notin @(".docm", ".dotm")) { $extension = ".docx" }
+    $saved = Join-Path $Out ("wordforge\" + $name + $extension)
     $json = Join-Path $Out ("wordforge\" + $name + ".json")
     & $Tool $case.Path $saved $json | Out-Null
     $report = Get-Content $json -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -167,8 +171,8 @@ $word.Quit()
 
 $results | Export-Csv (Join-Path $Out "results.csv") -NoTypeInformation -Encoding UTF8
 $lines = @("# Format and language compatibility", "",
-    "Microsoft Word $wordVersion wrote every file; Wordforge opened it and saved DOCX; Word read",
-    "that DOCX back. Text kept counts sample lines found again (whitespace ignored).", "",
+    "Microsoft Word $wordVersion wrote every file. Wordforge saved DOCX, DOCM or DOTM and Word",
+    "reopened the output. Text kept counts sample lines found again (whitespace ignored).", "",
     "| Content | Format | Wordforge opens | Text kept | Detected encoding | Notes |",
     "|---|---|---|---|---|---|")
 foreach ($r in $results) {

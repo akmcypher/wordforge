@@ -37,9 +37,12 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 - DOCM and DOTM open as warned copies and save back to their corresponding
   formats for an unchanged package or a uniquely mapped plain-text edit.
   VBA parts stay inert. Tests use synthetic macro bytes and check that payloads,
-  relationships and content types survive. Word reopen remains unverified.
-  Windows passed all six CTest suites and the 114 original DOCX round-trips
-  still report zero warnings.
+  relationships and content types survive. Two Word-generated macro-enabled
+  containers without VBA projects survived byte-for-byte saves. Word
+  16.0.20625 reopened both with macro execution disabled and exported four
+  pages each. Reopen with actual VBA projects remains unverified.
+  Windows and Ubuntu ARM64 passed all six CTest suites. The 114 original
+  DOCX round-trips still report zero warnings.
 - The desktop editor and fidelity CLI now share document-format dispatch.
   TXT supports automatic or explicit encoding on open and preserves the
   encoding, byte-order mark and line endings on export. Unsupported controls
