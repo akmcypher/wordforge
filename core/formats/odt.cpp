@@ -1,0 +1,1233 @@
+#include "core/formats/odt.hpp"
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <pugixml.hpp>
+#include <set>
+#include <string_view>
+#include <zip.h>
+
+namespace wf {
+namespace {
+using namespace std::string_view_literals;
+constexpr auto odtMime = "application/vnd.oasis.opendocument.text";
+constexpr auto ottMime = "application/vnd.oasis.opendocument.text-template";
+constexpr std::size_t maxPackage = 16 * 1024 * 1024, maxExpanded = 64 * 1024 * 1024;
+constexpr std::size_t maxEntries = 4096, maxDepth = 64, maxNodes = 300000, maxStyles = 4096;
+constexpr std::size_t maxParagraphs = 20000, maxRuns = 100000, maxText = 4 * 1024 * 1024;
+using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
+using Archive = std::unique_ptr<zip_t, decltype(&zip_discard)>;
+using Parts = std::map<std::string, std::string>;
+
+[[noreturn]] void fail(const char *message) {
+    throw std::runtime_error(message);
+}
+
+Archive openZip(Source &source, int flags) {
+    Archive archive(source ? zip_open_from_source(source.get(), flags, nullptr) : nullptr,
+                    zip_discard);
+    if (!archive)
+        fail("Invalid or unsupported OpenDocument ZIP package");
+    source.release();
+    return archive;
+}
+
+void checkPath(std::string_view path) {
+    if (path.empty() || path.size() > 1024 || path.find_first_of("\\:") != path.npos ||
+        std::any_of(path.begin(), path.end(),
+                    [](unsigned char ch) { return ch < 32 || ch == 127; }))
+        fail("Unsafe OpenDocument package path");
+    if (path.back() == '/')
+        path.remove_suffix(1);
+    while (true) {
+        const auto slash = path.find('/');
+        const auto component = path.substr(0, slash);
+        if (component.empty() || component == "." || component == "..")
+            fail("Unsafe OpenDocument package path");
+        if (slash == path.npos)
+            break;
+        path.remove_prefix(slash + 1);
+    }
+}
+
+bool mimeHeader(std::string_view bytes) {
+    return bytes.size() >= 38 && bytes.starts_with("PK\x03\x04"sv) &&
+           bytes.substr(8, 2) == "\0\0"sv && bytes.substr(26, 4) == "\x08\0\0\0"sv &&
+           bytes.substr(30, 8) == "mimetype";
+}
+
+Parts readPackage(const std::string &bytes, bool &hasOtherParts) {
+    if (bytes.size() > maxPackage || !mimeHeader(bytes))
+        fail(
+            "OpenDocument requires a first, stored mimetype entry and a package of at most 16 MiB");
+    Source source(zip_source_buffer_create(bytes.data(), bytes.size(), 0, nullptr),
+                  zip_source_free);
+    auto archive = openZip(source, ZIP_RDONLY | ZIP_CHECKCONS);
+    const auto count = zip_get_num_entries(archive.get(), 0);
+    if (count < 0 || count > static_cast<zip_int64_t>(maxEntries))
+        fail("Too many OpenDocument ZIP entries");
+
+    Parts parts;
+    std::set<std::string_view> names;
+    std::size_t expanded = 0;
+    for (zip_uint64_t index = 0; index < static_cast<zip_uint64_t>(count); ++index) {
+        zip_stat_t stat;
+        zip_stat_init(&stat);
+        constexpr auto required = ZIP_STAT_NAME | ZIP_STAT_SIZE | ZIP_STAT_ENCRYPTION_METHOD;
+        if (zip_stat_index(archive.get(), index, 0, &stat) || (stat.valid & required) != required ||
+            !stat.name || stat.size > maxPackage || stat.size > maxExpanded - expanded)
+            fail("OpenDocument ZIP entry exceeds supported limits");
+        if (stat.encryption_method != ZIP_EM_NONE)
+            fail("Encrypted OpenDocument packages are unsupported");
+        expanded += static_cast<std::size_t>(stat.size);
+        const std::string_view name(stat.name);
+        checkPath(name);
+        if (!names.insert(name).second)
+            fail("Duplicate OpenDocument ZIP path");
+        if (name != "mimetype" && name != "META-INF/manifest.xml" && name != "content.xml" &&
+            name != "styles.xml") {
+            hasOtherParts |= !name.ends_with('/');
+            continue;
+        }
+        if (name == "mimetype" && stat.size != std::string_view(odtMime).size() &&
+            stat.size != std::string_view(ottMime).size())
+            fail("Unsupported OpenDocument package type");
+        std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(
+            zip_fopen_index(archive.get(), index, 0), zip_fclose);
+        if (!file)
+            fail("Could not read OpenDocument ZIP entry");
+        auto &data = parts[std::string(name)];
+        data.resize(static_cast<std::size_t>(stat.size));
+        for (std::size_t offset = 0; offset < data.size();) {
+            const auto read = zip_fread(file.get(), data.data() + offset, data.size() - offset);
+            if (read <= 0)
+                fail("Truncated OpenDocument ZIP entry");
+            offset += static_cast<std::size_t>(read);
+        }
+        char extra;
+        if (zip_fread(file.get(), &extra, 1) != 0)
+            fail("Invalid OpenDocument ZIP size or checksum");
+        if (name == "mimetype" && std::string_view(bytes).substr(38, data.size()) != data)
+            fail("Conflicting OpenDocument ZIP mimetype entries");
+    }
+    return parts;
+}
+
+std::string writePackage(const std::string &content, const std::string &manifest) {
+    Source source(zip_source_buffer_create(nullptr, 0, 0, nullptr), zip_source_free);
+    auto *raw = source.get();
+    auto archive = openZip(source, ZIP_CREATE | ZIP_TRUNCATE);
+    zip_source_keep(raw);
+    Source result(raw, zip_source_free);
+    auto add = [&](const char *name, std::string_view bytes) {
+        if (bytes.size() > maxPackage)
+            fail("Generated OpenDocument XML exceeds 16 MiB");
+        Source entry(zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0),
+                     zip_source_free);
+        if (!entry)
+            fail("Could not allocate OpenDocument ZIP entry");
+        const auto index = zip_file_add(archive.get(), name, entry.get(), ZIP_FL_ENC_UTF_8);
+        if (index < 0)
+            fail("Could not create OpenDocument ZIP entry");
+        entry.release();
+        // Fixed timestamp keeps exports deterministic.
+        if (zip_file_set_dostime(archive.get(), index, 0, (1 << 5) | 1, 0))
+            fail("Could not set OpenDocument ZIP timestamp");
+    };
+    add("mimetype", odtMime);
+    if (zip_set_file_compression(archive.get(), 0, ZIP_CM_STORE, 0))
+        fail("Could not store OpenDocument mimetype");
+    add("content.xml", content);
+    add("META-INF/manifest.xml", manifest);
+    if (zip_close(archive.get()))
+        fail("Could not finish OpenDocument ZIP package");
+    archive.release();
+
+    zip_stat_t stat;
+    zip_stat_init(&stat);
+    if (zip_source_stat(result.get(), &stat) || !(stat.valid & ZIP_STAT_SIZE) ||
+        stat.size > maxPackage || zip_source_open(result.get()))
+        fail("Could not read generated OpenDocument ZIP package within 16 MiB");
+    std::string bytes(static_cast<std::size_t>(stat.size), '\0');
+    for (std::size_t offset = 0; offset < bytes.size();) {
+        const auto read =
+            zip_source_read(result.get(), bytes.data() + offset, bytes.size() - offset);
+        if (read <= 0)
+            fail("Could not read generated OpenDocument ZIP package");
+        offset += static_cast<std::size_t>(read);
+    }
+    zip_source_close(result.get());
+    return bytes;
+}
+
+constexpr std::array namespaces{
+    std::pair{"office"sv, "urn:oasis:names:tc:opendocument:xmlns:office:1.0"sv},
+    std::pair{"text"sv, "urn:oasis:names:tc:opendocument:xmlns:text:1.0"sv},
+    std::pair{"style"sv, "urn:oasis:names:tc:opendocument:xmlns:style:1.0"sv},
+    std::pair{"fo"sv, "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"sv},
+    std::pair{"svg"sv, "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"sv},
+    std::pair{"xlink"sv, "http://www.w3.org/1999/xlink"sv},
+    std::pair{"manifest"sv, "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"sv},
+    std::pair{"table"sv, "urn:oasis:names:tc:opendocument:xmlns:table:1.0"sv},
+    std::pair{"draw"sv, "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"sv},
+};
+constexpr auto xmlNamespace = "http://www.w3.org/XML/1998/namespace"sv;
+constexpr auto xmlnsNamespace = "http://www.w3.org/2000/xmlns/"sv;
+
+using Name = std::pair<std::string_view, std::string_view>;
+Name expandedName(pugi::xml_node node, std::string_view name, bool attribute = false) {
+    const auto colon = name.find(':');
+    if (colon == name.npos && attribute)
+        return {{}, name};
+    const auto local = colon == name.npos ? name : name.substr(colon + 1);
+    if (local.empty() || local.find(':') != local.npos || colon == 0)
+        fail("Invalid OpenDocument XML qualified name");
+    const auto prefix = colon == name.npos ? ""sv : name.substr(0, colon);
+    if (prefix == "xml")
+        return {xmlNamespace, local};
+    const auto declaration = prefix.empty() ? "xmlns" : "xmlns:" + std::string(prefix);
+    for (; node.type() == pugi::node_element; node = node.parent())
+        if (const auto binding = node.attribute(declaration.c_str()))
+            return {binding.value(), local};
+    if (!prefix.empty())
+        fail("Undeclared OpenDocument XML namespace prefix");
+    return {{}, local};
+}
+
+Name expectedName(std::string_view name) {
+    const auto colon = name.find(':');
+    for (const auto &[prefix, uri] : namespaces)
+        if (prefix == name.substr(0, colon))
+            return {uri, name.substr(colon + 1)};
+    throw std::logic_error("Unknown ODF namespace");
+}
+
+bool is(pugi::xml_node node, std::string_view name) {
+    return node.type() == pugi::node_element &&
+           expandedName(node, node.name()) == expectedName(name);
+}
+
+bool namespaceDeclaration(std::string_view name) {
+    return name == "xmlns" || name.starts_with("xmlns:");
+}
+
+pugi::xml_attribute attribute(pugi::xml_node node, std::string_view name) {
+    const auto expected = expectedName(name);
+    for (auto attr : node.attributes())
+        if (!namespaceDeclaration(attr.name()) && expandedName(node, attr.name(), true) == expected)
+            return attr;
+    return {};
+}
+
+pugi::xml_node child(pugi::xml_node node, std::string_view name) {
+    pugi::xml_node result;
+    for (auto member : node.children())
+        if (is(member, name)) {
+            if (result)
+                fail("Duplicate OpenDocument XML container");
+            result = member;
+        }
+    return result;
+}
+
+void checkXmlCharacters(const std::u16string &text) {
+    for (auto ch : text)
+        if ((ch < 32 && ch != u'\t' && ch != u'\n' && ch != u'\r') || ch == 0xfffe || ch == 0xffff)
+            fail("Invalid OpenDocument XML character");
+}
+
+bool xmlSpace(char16_t ch) {
+    return ch == u' ' || ch == u'\t' || ch == u'\r' || ch == u'\n';
+}
+
+void checkXml(pugi::xml_node node, std::size_t depth, std::size_t &count) {
+    if (depth > maxDepth || ++count > maxNodes)
+        fail("OpenDocument XML structure exceeds supported limits");
+    if (node.type() == pugi::node_doctype || node.type() == pugi::node_pi)
+        fail("OpenDocument XML declarations of external content are unsupported");
+    if (node.type() == pugi::node_pcdata || node.type() == pugi::node_cdata)
+        checkXmlCharacters(utf16(node.value()));
+    if (node.type() == pugi::node_element) {
+        std::set<Name> attributes;
+        std::set<std::string_view> declarations;
+        std::size_t countAttributes = 0;
+        for (auto attr : node.attributes()) {
+            if (++countAttributes > 128)
+                fail("Too many OpenDocument XML attributes");
+            const std::string_view name(attr.name()), uri(attr.value());
+            checkXmlCharacters(utf16(attr.value()));
+            if (namespaceDeclaration(name)) {
+                if (!declarations.insert(name).second || name == "xmlns:xmlns" ||
+                    name == "xmlns:" ||
+                    (name.starts_with("xmlns:") && (name.substr(6).find(':') != name.npos)) ||
+                    (name.starts_with("xmlns:") && uri.empty()) || uri == xmlnsNamespace ||
+                    ((name == "xmlns:xml") != (uri == xmlNamespace)))
+                    fail("Invalid OpenDocument XML namespace declaration");
+            } else if (!attributes.insert(expandedName(node, name, true)).second) {
+                fail("Duplicate OpenDocument XML attribute");
+            }
+        }
+        (void)expandedName(node, node.name());
+    }
+    for (auto member : node.children())
+        checkXml(member, depth + 1, count);
+}
+
+pugi::xml_document parseXml(const std::string &bytes, std::string_view rootName) {
+    checkXmlCharacters(utf16(bytes)); // Strict UTF-8, including rejection of embedded NULs.
+    pugi::xml_document document;
+    constexpr auto flags = pugi::parse_default | pugi::parse_ws_pcdata | pugi::parse_doctype |
+                           pugi::parse_pi | pugi::parse_declaration;
+    if (!document.load_buffer(bytes.data(), bytes.size(), flags, pugi::encoding_utf8))
+        fail("Invalid OpenDocument XML");
+    std::size_t count = 0;
+    checkXml(document, 0, count);
+    const auto root = child(document, rootName);
+    if (!root || root != document.document_element())
+        fail("Unexpected OpenDocument XML root or namespace");
+    for (auto node = root.next_sibling(); node; node = node.next_sibling())
+        if (node.type() == pugi::node_element)
+            fail("Unexpected second OpenDocument XML root");
+    return document;
+}
+
+void checkManifest(pugi::xml_node root, std::string_view mime, bool hasStyles) {
+    std::map<std::string_view, std::string_view> entries;
+    for (auto entry : root.children()) {
+        if (entry.type() != pugi::node_element)
+            continue;
+        if (!is(entry, "manifest:file-entry"))
+            fail("Unsupported OpenDocument manifest entry");
+        const std::string_view path = attribute(entry, "manifest:full-path").value();
+        const std::string_view type = attribute(entry, "manifest:media-type").value();
+        if (path != "/")
+            checkPath(path);
+        if (!entries.emplace(path, type).second)
+            fail("Duplicate OpenDocument manifest path");
+        for (auto property : entry.children())
+            if (property.type() == pugi::node_element)
+                fail("OpenDocument manifest encryption or entry metadata is unsupported");
+    }
+    if (entries["/"] != mime || entries["content.xml"] != "text/xml" ||
+        (hasStyles && entries["styles.xml"] != "text/xml") ||
+        (!hasStyles && entries.contains("styles.xml")))
+        fail("OpenDocument manifest disagrees with the ZIP package");
+}
+
+using Warnings = std::set<std::string>;
+using Properties = std::map<std::string_view, std::string_view>;
+constexpr auto formattingLoss = "Some OpenDocument formatting values or properties are omitted.";
+constexpr auto namedLoss = "Named OpenDocument styles are applied as direct formatting.";
+
+std::optional<double> number(std::string_view value) {
+    if (value.starts_with('+'))
+        value.remove_prefix(1);
+    double result = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result,
+                                              std::chars_format::fixed);
+    if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(result))
+        return std::nullopt;
+    return result;
+}
+
+std::optional<double> points(std::string_view value) {
+    constexpr std::array units{std::pair{"pt"sv, 1.0}, std::pair{"in"sv, 72.0},
+                               std::pair{"cm"sv, 72.0 / 2.54}, std::pair{"mm"sv, 72.0 / 25.4},
+                               std::pair{"pc"sv, 12.0}};
+    for (const auto &[unit, scale] : units)
+        if (value.ends_with(unit)) {
+            if (const auto amount = number(value.substr(0, value.size() - unit.size())))
+                return *amount * scale;
+            return std::nullopt;
+        }
+    return value == "0" ? std::optional<double>(0) : std::nullopt;
+}
+
+std::optional<std::uint32_t> rgb(std::string_view value) {
+    if (value.size() != 7 || value.front() != '#')
+        return std::nullopt;
+    std::uint32_t color = 0;
+    const auto [end, error] = std::from_chars(value.data() + 1, value.data() + 7, color, 16);
+    if (error != std::errc{} || end != value.data() + 7)
+        return std::nullopt;
+    return 0xff000000u | color;
+}
+
+constexpr std::array paragraphKeys{
+    "fo:text-align"sv,     "fo:margin-left"sv,   "fo:margin-right"sv, "fo:text-indent"sv,
+    "fo:margin-top"sv,     "fo:margin-bottom"sv, "fo:line-height"sv,  "fo:break-before"sv,
+    "fo:keep-with-next"sv, "fo:keep-together"sv,
+};
+constexpr std::array textKeys{
+    "fo:font-family"sv,
+    "style:font-name"sv,
+    "fo:font-size"sv,
+    "fo:font-weight"sv,
+    "fo:font-style"sv,
+    "fo:color"sv,
+    "fo:background-color"sv,
+    "fo:letter-spacing"sv,
+    "fo:text-transform"sv,
+    "fo:font-variant"sv,
+    "style:text-underline-style"sv,
+    "style:text-underline-type"sv,
+    "style:text-underline-width"sv,
+    "style:text-line-through-style"sv,
+    "style:text-position"sv,
+};
+
+template <std::size_t N>
+void collect(Properties &properties, pugi::xml_node node,
+             const std::array<std::string_view, N> &keys, Warnings &warnings) {
+    for (auto attr : node.attributes()) {
+        if (namespaceDeclaration(attr.name()))
+            continue;
+        const auto name = expandedName(node, attr.name(), true);
+        const auto key = std::find_if(keys.begin(), keys.end(),
+                                      [&](auto key) { return expectedName(key) == name; });
+        if (key == keys.end())
+            warnings.emplace(formattingLoss);
+        else
+            properties[*key] = attr.value();
+    }
+    for (auto item : node.children())
+        if (item.type() == pugi::node_element)
+            warnings.emplace(formattingLoss);
+}
+
+void overlay(Properties &into, const Properties &from) {
+    for (const auto &[key, value] : from)
+        into[key] = value;
+}
+
+void overlayCharacter(Properties &into, const Properties &from) {
+    // Either spelling sets the face. A child font reference must replace a direct
+    // family inherited from its parent, and vice versa.
+    if (from.contains("style:font-name") || from.contains("fo:font-family")) {
+        into.erase("style:font-name");
+        into.erase("fo:font-family");
+    }
+    overlay(into, from);
+}
+
+std::string_view get(const Properties &properties, std::string_view key) {
+    const auto value = properties.find(key);
+    return value == properties.end() ? ""sv : value->second;
+}
+
+struct Rule {
+    Properties paragraph, text;
+    std::string_view parent;
+    bool named = false; // Includes a named ancestor after resolution.
+    bool resolved = false;
+};
+
+struct Styles {
+    explicit Styles(Warnings &warnings) : warnings(warnings) {}
+
+    Warnings &warnings;
+    std::map<std::pair<std::string_view, std::string_view>, Rule> rules;
+    std::map<std::string_view, std::string_view> fonts;
+    Rule paragraphDefaults, textDefaults;
+    bool hasParagraphDefaults = false, hasTextDefaults = false;
+
+    void add(pugi::xml_node root, bool contentPart) {
+        auto declarations = child(root, "office:font-face-decls");
+        for (auto font : declarations.children()) {
+            if (font.type() != pugi::node_element)
+                continue;
+            const std::string_view name = attribute(font, "style:name").value();
+            const std::string_view family = attribute(font, "svg:font-family").value();
+            if (!is(font, "style:font-face") || name.empty()) {
+                warnings.emplace(formattingLoss);
+                continue;
+            }
+            if (!family.empty()) {
+                const auto [found, inserted] = fonts.emplace(name, family);
+                if ((!inserted && found->second != family) || fonts.size() > maxStyles)
+                    fail("Conflicting or excessive OpenDocument font declarations");
+            }
+            for (auto node : font.children())
+                if (node.type() == pugi::node_element)
+                    warnings.emplace("Embedded and external OpenDocument fonts are omitted.");
+        }
+        for (const auto containerName : {"office:styles", "office:automatic-styles"}) {
+            const auto container = child(root, containerName);
+            if (!contentPart && std::string_view(containerName) == "office:automatic-styles") {
+                // These styles are local to styles.xml (page layouts and master-page content).
+                if (std::ranges::any_of(container.children(), [](auto node) {
+                        return node.type() == pugi::node_element;
+                    }))
+                    warnings.emplace(
+                        "Some OpenDocument style or page layout definitions are omitted.");
+                continue;
+            }
+            for (auto node : container.children()) {
+                if (node.type() != pugi::node_element)
+                    continue;
+                const bool defaults = is(node, "style:default-style");
+                const std::string_view family = attribute(node, "style:family").value();
+                if ((!defaults && !is(node, "style:style")) ||
+                    (family != "paragraph" && family != "text")) {
+                    warnings.emplace(
+                        "Some OpenDocument style or page layout definitions are omitted.");
+                    continue;
+                }
+                Rule rule;
+                rule.named = !defaults && std::string_view(containerName) == "office:styles";
+                rule.parent = attribute(node, "style:parent-style-name").value();
+                for (auto item : node.children()) {
+                    if (is(item, "style:paragraph-properties") && family == "paragraph")
+                        collect(rule.paragraph, item, paragraphKeys, warnings);
+                    else if (is(item, "style:text-properties"))
+                        collect(rule.text, item, textKeys, warnings);
+                    else if (item.type() == pugi::node_element)
+                        warnings.emplace(formattingLoss);
+                }
+                for (auto attr : node.attributes()) {
+                    if (namespaceDeclaration(attr.name()))
+                        continue;
+                    const auto key = expandedName(node, attr.name(), true);
+                    if (key != expectedName("style:name") && key != expectedName("style:family") &&
+                        key != expectedName("style:display-name") &&
+                        key != expectedName("style:parent-style-name"))
+                        warnings.emplace(formattingLoss);
+                }
+                if (defaults) {
+                    auto &seen = family == "paragraph" ? hasParagraphDefaults : hasTextDefaults;
+                    if (seen || !rule.parent.empty())
+                        fail("Invalid or duplicate OpenDocument default style");
+                    seen = true;
+                    (family == "paragraph" ? paragraphDefaults : textDefaults) = std::move(rule);
+                    continue;
+                }
+                const std::string_view name = attribute(node, "style:name").value();
+                if (name.empty() || name.size() > 256 || rule.parent.size() > 256 ||
+                    rules.size() >= maxStyles ||
+                    !rules.emplace(std::pair{family, name}, std::move(rule)).second)
+                    fail("Invalid, duplicate or excessive OpenDocument styles");
+            }
+        }
+    }
+
+    const Rule *resolve(std::string_view family, std::string_view name, std::size_t depth = 0) {
+        if (name.empty())
+            return nullptr;
+        if (depth >= maxDepth)
+            fail("Cyclic or too deeply nested OpenDocument style inheritance");
+        const auto found = rules.find({family, name});
+        if (found == rules.end()) {
+            warnings.emplace("An OpenDocument style reference could not be resolved.");
+            return nullptr;
+        }
+        auto &rule = found->second;
+        if (!rule.resolved) {
+            if (const auto *parent = resolve(family, rule.parent, depth + 1)) {
+                auto combined = *parent;
+                overlay(combined.paragraph, rule.paragraph);
+                overlayCharacter(combined.text, rule.text);
+                combined.named |= rule.named;
+                rule = std::move(combined);
+            }
+            rule.resolved = true;
+        }
+        if (rule.named)
+            warnings.emplace(namedLoss);
+        return &rule;
+    }
+};
+
+template <class T>
+void applyNumber(T &field, std::optional<T> value, T minimum, T maximum, Warnings &warnings) {
+    if (value && *value >= minimum && *value <= maximum)
+        field = *value;
+    else
+        warnings.emplace(formattingLoss);
+}
+
+void applyParagraph(Paragraph &p, const Properties &properties, Warnings &warnings) {
+    for (const auto &[name, value] : properties) {
+        if (name == "fo:text-align") {
+            if (value == "left" || value == "start")
+                p.alignment = Alignment::Left;
+            else if (value == "right" || value == "end")
+                p.alignment = Alignment::Right;
+            else if (value == "center")
+                p.alignment = Alignment::Center;
+            else if (value == "justify")
+                p.alignment = Alignment::Justify;
+            else
+                warnings.emplace(formattingLoss);
+        } else if (name == "fo:margin-left") {
+            applyNumber(p.indentLeft, points(value), 0.0, 360.0, warnings);
+        } else if (name == "fo:margin-right") {
+            applyNumber(p.indentRight, points(value), 0.0, 360.0, warnings);
+        } else if (name == "fo:text-indent") {
+            applyNumber(p.indentFirstLine, points(value), -360.0, 360.0, warnings);
+        } else if (name == "fo:margin-top") {
+            applyNumber(p.spaceBefore, points(value), 0.0, 200.0, warnings);
+        } else if (name == "fo:margin-bottom") {
+            applyNumber(p.spaceAfter, points(value), 0.0, 200.0, warnings);
+        } else if (name == "fo:line-height") {
+            if (value == "normal")
+                p.lineSpacing = 1;
+            else if (value.ends_with('%')) {
+                auto ratio = number(value.substr(0, value.size() - 1));
+                if (ratio)
+                    *ratio /= 100;
+                applyNumber(p.lineSpacing, ratio, 1.0, 3.0, warnings);
+            } else {
+                warnings.emplace(formattingLoss);
+            }
+        } else if (name == "fo:break-before" || name == "fo:keep-with-next" ||
+                   name == "fo:keep-together") {
+            auto &flag = name == "fo:break-before"     ? p.pageBreakBefore
+                         : name == "fo:keep-with-next" ? p.keepWithNext
+                                                       : p.keepLines;
+            if (value == "auto")
+                flag = false;
+            else if (value == (name == "fo:break-before" ? "page" : "always"))
+                flag = true;
+            else
+                warnings.emplace(formattingLoss);
+        }
+    }
+    if (p.indentFirstLine < -p.indentLeft) {
+        p.indentFirstLine = -p.indentLeft;
+        warnings.emplace(formattingLoss);
+    }
+}
+
+void applyCharacter(CharacterStyle &style, const Properties &properties, Styles &styles) {
+    auto &warnings = styles.warnings;
+    auto onOff = [&](bool &field, std::string_view value, std::string_view on,
+                     std::string_view off) {
+        if (value == on || value == off)
+            field = value == on;
+        else
+            warnings.emplace(formattingLoss);
+    };
+    auto family = get(properties, "fo:font-family");
+    if (family.empty()) {
+        if (const auto name = get(properties, "style:font-name"); !name.empty()) {
+            const auto font = styles.fonts.find(name);
+            if (font == styles.fonts.end())
+                warnings.emplace(formattingLoss);
+            else {
+                family = font->second;
+                if (family.size() >= 2 && (family.front() == '\'' || family.front() == '"') &&
+                    family.front() == family.back())
+                    family = family.substr(1, family.size() - 2);
+            }
+        }
+    }
+    if (!family.empty()) {
+        if (family.size() <= 256 && family.find_first_of("\r\n\t") == family.npos)
+            style.family = family;
+        else
+            warnings.emplace(formattingLoss);
+    }
+    for (const auto &[name, value] : properties) {
+        if (name == "fo:font-size")
+            applyNumber(style.size, points(value), 1.0, 200.0, warnings);
+        else if (name == "fo:letter-spacing")
+            applyNumber(style.spacing, value == "normal" ? std::optional<double>(0) : points(value),
+                        -1584.0, 1584.0, warnings);
+        else if (name == "fo:font-weight")
+            onOff(style.bold, value, "bold", "normal");
+        else if (name == "fo:font-style")
+            onOff(style.italic, value, "italic", "normal");
+        else if (name == "fo:color" || name == "fo:background-color") {
+            if (name == "fo:background-color" && value == "transparent")
+                style.highlight = 0;
+            else if (const auto color = rgb(value))
+                (name == "fo:color" ? style.color : style.highlight) = *color;
+            else
+                warnings.emplace(formattingLoss);
+        } else if (name == "fo:text-transform")
+            onOff(style.caps, value, "uppercase", "none");
+        else if (name == "fo:font-variant")
+            onOff(style.smallCaps, value, "small-caps", "normal");
+        else if (name == "style:text-line-through-style")
+            onOff(style.strike, value, "solid", "none");
+        else if (name == "style:text-position") {
+            if (value == "super 58%" || value == "super")
+                style.baseline = TextBaseline::Superscript;
+            else if (value == "sub 58%" || value == "sub")
+                style.baseline = TextBaseline::Subscript;
+            else if (value == "0% 100%" || value == "0%")
+                style.baseline = TextBaseline::Normal;
+            else
+                warnings.emplace(formattingLoss);
+        }
+    }
+    const auto line = get(properties, "style:text-underline-style");
+    const auto type = get(properties, "style:text-underline-type");
+    const auto width = get(properties, "style:text-underline-width");
+    if (!line.empty() || !type.empty() || !width.empty()) {
+        if (!line.empty())
+            style.underline = line != "none";
+        if (type == "none")
+            style.underline = false;
+        if (!line.empty() || !style.underline ||
+            (type == "single" && style.underlineStyle == UnderlineStyle::Double))
+            style.underlineStyle = UnderlineStyle::Single;
+        if (style.underline) {
+            if (type == "double")
+                style.underlineStyle = UnderlineStyle::Double;
+            else if (line == "dotted")
+                style.underlineStyle = UnderlineStyle::Dotted;
+            else if (line == "dash")
+                style.underlineStyle = UnderlineStyle::Dashed;
+            else if (line == "wave")
+                style.underlineStyle = UnderlineStyle::Wavy;
+            else if (width == "bold")
+                style.underlineStyle = UnderlineStyle::Thick;
+            if ((!line.empty() && line != "dotted" && line != "dash" && line != "solid" &&
+                 line != "wave") ||
+                (!type.empty() && type != "single" && type != "double") ||
+                (!width.empty() && width != "auto" && width != "bold") ||
+                (type == "double" && line != "solid" && !line.empty()) ||
+                (width == "bold" && (type == "double" || (line != "solid" && !line.empty()))))
+                warnings.emplace(formattingLoss);
+        }
+    }
+}
+
+void warnAttributes(pugi::xml_node node, std::initializer_list<std::string_view> supported,
+                    Warnings &warnings) {
+    for (auto attr : node.attributes()) {
+        if (namespaceDeclaration(attr.name()))
+            continue;
+        const auto name = expandedName(node, attr.name(), true);
+        if (std::none_of(supported.begin(), supported.end(),
+                         [&](auto key) { return name == expectedName(key); }))
+            warnings.emplace("Some OpenDocument content attributes are omitted.");
+    }
+}
+
+bool safeLink(const std::string &target) {
+    if (!externalLink(target) || target.find('\\') != target.npos)
+        return false;
+    try {
+        validateLink(target);
+        checkXmlCharacters(utf16(target));
+        return true;
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+struct InlineFormat {
+    CharacterStyle style;
+    std::string link;
+};
+
+struct Importer {
+    Warnings warnings;
+    Styles styles{warnings};
+    Document document;
+    std::size_t textUnits = 0, runs = 0;
+    bool omittedBlock = false;
+
+    struct InlineReader {
+        Importer &import;
+        Paragraph paragraph;
+        const InlineFormat base;
+        std::optional<InlineFormat> pendingSpace;
+        bool seenContent = false;
+
+        void append(std::u16string text, const InlineFormat &format) {
+            if (text.size() > maxText - import.textUnits)
+                fail("OpenDocument editable text exceeds 4 Mi UTF-16 units");
+            import.textUnits += text.size();
+            auto &out = paragraph.runs;
+            if (!out.empty() && out.back().style == format.style &&
+                out.back().link == format.link) {
+                out.back().appendText(text);
+            } else {
+                if (++import.runs > maxRuns)
+                    fail("Too many OpenDocument text runs");
+                out.emplace_back(std::move(text), format.style);
+                out.back().direct = AllCharacterFields;
+                out.back().link = format.link;
+            }
+        }
+
+        void emit(std::u16string text, const InlineFormat &format) {
+            if (pendingSpace) {
+                append(u" ", *pendingSpace);
+                pendingSpace.reset();
+            }
+            append(std::move(text), format);
+            seenContent = true;
+        }
+
+        void finishParagraph() {
+            if (import.document.paragraphs.size() >= maxParagraphs)
+                fail("Too many OpenDocument paragraphs");
+            if (paragraph.runs.empty())
+                append({}, base);
+            paragraph.id = import.document.allocateId();
+            import.document.paragraphs.push_back(std::move(paragraph));
+        }
+
+        void text(const std::u16string &value, const InlineFormat &format) {
+            for (std::size_t start = 0; start < value.size();) {
+                if (xmlSpace(value[start])) {
+                    if (seenContent && !pendingSpace)
+                        pendingSpace = format;
+                    ++start;
+                } else {
+                    auto end = start + 1;
+                    while (end < value.size() && !xmlSpace(value[end]))
+                        ++end;
+                    emit(value.substr(start, end - start), format);
+                    start = end;
+                }
+            }
+        }
+
+        void read(pugi::xml_node node, const InlineFormat &format) {
+            auto &warnings = import.warnings;
+            for (auto item : node.children()) {
+                if (item.type() == pugi::node_pcdata || item.type() == pugi::node_cdata) {
+                    text(utf16(item.value()), format);
+                } else if (is(item, "text:span")) {
+                    warnAttributes(item, {"text:style-name"}, warnings);
+                    auto span = format;
+                    if (const auto *rule = import.styles.resolve(
+                            "text", attribute(item, "text:style-name").value())) {
+                        auto properties = import.styles.textDefaults.text;
+                        overlayCharacter(properties, rule->text);
+                        applyCharacter(span.style, properties, import.styles);
+                    }
+                    read(item, span);
+                } else if (is(item, "text:a")) {
+                    warnAttributes(item,
+                                   {"xlink:href", "xlink:type", "xlink:show", "xlink:actuate"},
+                                   warnings);
+                    auto link = format;
+                    link.link = attribute(item, "xlink:href").value();
+                    const auto type = attribute(item, "xlink:type");
+                    const auto show = attribute(item, "xlink:show");
+                    const auto actuate = attribute(item, "xlink:actuate");
+                    if (!format.link.empty() || !safeLink(link.link) ||
+                        (type && std::string_view(type.value()) != "simple") ||
+                        (show && std::string_view(show.value()) != "replace" &&
+                         std::string_view(show.value()) != "new") ||
+                        (actuate && std::string_view(actuate.value()) != "onRequest")) {
+                        warnings.emplace("Hyperlink targets outside the supported web and mail "
+                                         "subset are omitted.");
+                        link.link.clear();
+                    }
+                    read(item, link);
+                } else if (is(item, "text:s")) {
+                    warnAttributes(item, {"text:c"}, warnings);
+                    std::size_t spaces = 1;
+                    if (const auto count = attribute(item, "text:c")) {
+                        std::string_view value(count.value());
+                        if (value.starts_with('+'))
+                            value.remove_prefix(1);
+                        const auto [end, error] =
+                            std::from_chars(value.data(), value.data() + value.size(), spaces);
+                        if (error != std::errc{} || end != value.data() + value.size() || !spaces ||
+                            spaces > maxText - import.textUnits)
+                            fail("Invalid or excessive OpenDocument space count");
+                    }
+                    if (item.first_child())
+                        fail("Unexpected content inside an OpenDocument space element");
+                    emit(std::u16string(spaces, u' '), format);
+                } else if (is(item, "text:tab")) {
+                    warnAttributes(item, {}, warnings);
+                    if (item.first_child())
+                        fail("Unexpected content inside an OpenDocument tab element");
+                    emit(u"\t", format);
+                } else if (is(item, "text:line-break")) {
+                    warnAttributes(item, {}, warnings);
+                    if (item.first_child())
+                        fail("Unexpected content inside an OpenDocument line break");
+                    warnings.emplace("OpenDocument line breaks are converted to paragraph breaks.");
+                    Paragraph next;
+                    static_cast<ParagraphFormat &>(next) = paragraph;
+                    next.direct = paragraph.direct;
+                    next.style = paragraph.style;
+                    next.pageBreakBefore = false;
+                    next.runs.clear();
+                    if (pendingSpace) {
+                        append(u" ", *pendingSpace);
+                        pendingSpace.reset();
+                    }
+                    finishParagraph();
+                    paragraph = std::move(next);
+                    seenContent = true; // Collapsing whitespace spans the original paragraph.
+                } else if (is(item, "text:page-number") || is(item, "text:page-count") ||
+                           is(item, "text:date") || is(item, "text:time")) {
+                    warnings.emplace(
+                        "Some OpenDocument fields are imported as their displayed text.");
+                    read(item, format);
+                } else if (is(item, "text:soft-page-break")) {
+                    // Cached pagination is recomputed by Wordforge.
+                } else if (item.type() == pugi::node_element) {
+                    warnings.emplace("Unsupported OpenDocument inline content is omitted, "
+                                     "including objects, notes, bookmarks or change markers.");
+                }
+            }
+        }
+    };
+
+    void addParagraph(pugi::xml_node node) {
+        const bool heading = is(node, "text:h");
+        warnAttributes(node, {"text:style-name", "text:outline-level"}, warnings);
+        Paragraph p;
+        p.runs.clear();
+        p.direct = AllParagraphFields;
+        p.spaceAfter = 0;
+        p.lineSpacing = 1;
+        if (heading) {
+            const std::string_view level = attribute(node, "text:outline-level").value();
+            if (level == "1" || level.empty())
+                p.style = "Heading1";
+            else if (level == "2")
+                p.style = "Heading2";
+            else
+                warnings.emplace("OpenDocument outline levels above 2 or unknown levels are "
+                                 "imported as ordinary paragraphs.");
+        }
+
+        Properties paragraph = styles.paragraphDefaults.paragraph;
+        Properties character = styles.paragraphDefaults.text;
+        if (const auto *rule =
+                styles.resolve("paragraph", attribute(node, "text:style-name").value())) {
+            overlay(paragraph, rule->paragraph);
+            overlayCharacter(character, rule->text);
+        }
+        applyParagraph(p, paragraph, warnings);
+        InlineFormat base;
+        base.style.color = 0xff000000u;
+        applyCharacter(base.style, character, styles);
+        InlineReader reader{*this, std::move(p), std::move(base), {}, false};
+        reader.read(node, reader.base);
+        reader.finishParagraph();
+    }
+
+    void addBody(pugi::xml_node root) {
+        const auto body = child(root, "office:body");
+        const auto text = child(body, "office:text");
+        if (!text)
+            fail("OpenDocument content is missing its text body");
+        for (auto node : body.children())
+            if (node.type() == pugi::node_element && node != text)
+                fail("OpenDocument body contains conflicting document types");
+        warnAttributes(text, {}, warnings);
+        document.paragraphs.clear();
+        document.nextId = 1;
+        for (auto node : text.children()) {
+            if (is(node, "text:p") || is(node, "text:h")) {
+                addParagraph(node);
+            } else if (is(node, "text:soft-page-break")) {
+                continue;
+            } else if (node.type() == pugi::node_element) {
+                omittedBlock = true;
+                if (is(node, "text:list"))
+                    warnings.emplace("OpenDocument lists and their contents are omitted.");
+                else if (is(node, "table:table"))
+                    warnings.emplace("OpenDocument tables and their contents are omitted.");
+                else
+                    warnings.emplace("Unsupported OpenDocument blocks are omitted, including "
+                                     "sections, indexes or tracked change definitions.");
+            } else if ((node.type() == pugi::node_pcdata || node.type() == pugi::node_cdata) &&
+                       !std::ranges::all_of(utf16(node.value()), xmlSpace)) {
+                fail("Unexpected text outside an OpenDocument paragraph");
+            }
+        }
+        if (document.paragraphs.empty()) {
+            if (omittedBlock)
+                fail("OpenDocument body contains no supported paragraphs");
+            document.paragraphs.push_back(Paragraph{document.allocateId()});
+        }
+    }
+};
+
+void warnRootContent(pugi::xml_node root, Warnings &warnings) {
+    for (auto node : root.children()) {
+        if (node.type() == pugi::node_element && !is(node, "office:font-face-decls") &&
+            !is(node, "office:styles") && !is(node, "office:automatic-styles") &&
+            !is(node, "office:body"))
+            warnings.emplace("Some OpenDocument page layouts, headers, footers or document "
+                             "definitions are omitted.");
+    }
+}
+
+std::string decimal(double value) {
+    char buffer[128];
+    const auto [end, error] =
+        std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed);
+    if (error != std::errc{})
+        fail("OpenDocument formatting value cannot be serialized");
+    return {buffer, end};
+}
+
+std::string colorText(std::uint32_t color) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result = "#000000";
+    for (std::size_t i = 6; i > 0; --i, color >>= 4)
+        result[i] = digits[color & 0xf];
+    return result;
+}
+
+using Attributes = std::vector<std::pair<const char *, std::string>>;
+
+void writeAttributes(pugi::xml_node node, const Attributes &properties) {
+    for (const auto &[name, value] : properties)
+        node.append_attribute(name).set_value(value.c_str());
+}
+
+Attributes paragraphAttributes(const Paragraph &p) {
+    constexpr std::array alignments{"left", "center", "right", "justify"};
+    return {
+        {"fo:text-align", alignments[static_cast<std::size_t>(p.alignment)]},
+        {"fo:margin-left", decimal(p.indentLeft) + "pt"},
+        {"fo:margin-right", decimal(p.indentRight) + "pt"},
+        {"fo:text-indent", decimal(p.indentFirstLine) + "pt"},
+        {"fo:margin-top", decimal(p.spaceBefore) + "pt"},
+        {"fo:margin-bottom", decimal(p.spaceAfter) + "pt"},
+        {"fo:line-height", decimal(p.lineSpacing * 100) + "%"},
+        {"fo:break-before", p.pageBreakBefore ? "page" : "auto"},
+        {"fo:keep-with-next", p.keepWithNext ? "always" : "auto"},
+        {"fo:keep-together", p.keepLines ? "always" : "auto"},
+    };
+}
+
+Attributes characterAttributes(const CharacterStyle &style) {
+    constexpr std::array underline{"solid", "solid", "solid", "dotted", "dash", "wave"};
+    constexpr std::array baseline{"0% 100%", "super 58%", "sub 58%"};
+    return {
+        {"fo:font-family", style.family},
+        {"fo:font-size", decimal(style.size) + "pt"},
+        {"fo:font-weight", style.bold ? "bold" : "normal"},
+        {"fo:font-style", style.italic ? "italic" : "normal"},
+        {"fo:color", colorText(style.color)},
+        {"fo:background-color", style.highlight ? colorText(style.highlight) : "transparent"},
+        {"fo:letter-spacing", decimal(style.spacing) + "pt"},
+        {"fo:text-transform", style.caps ? "uppercase" : "none"},
+        {"fo:font-variant", style.smallCaps ? "small-caps" : "normal"},
+        {"style:text-underline-style",
+         style.underline ? underline[static_cast<std::size_t>(style.underlineStyle)] : "none"},
+        {"style:text-underline-type",
+         style.underlineStyle == UnderlineStyle::Double ? "double" : "single"},
+        {"style:text-underline-width",
+         style.underlineStyle == UnderlineStyle::Thick ? "bold" : "auto"},
+        {"style:text-line-through-style", style.strike ? "solid" : "none"},
+        {"style:text-position", baseline[static_cast<std::size_t>(style.baseline)]},
+    };
+}
+
+// Property names have a fixed order in each family. The key needs only the values.
+struct AutomaticStyles {
+    pugi::xml_node node;
+    std::map<std::vector<std::string>, std::string> names;
+
+    std::string name(const Attributes &paragraph, const Attributes &character) {
+        std::vector<std::string> key;
+        key.reserve(paragraph.size() + character.size());
+        for (const auto *properties : {&paragraph, &character})
+            for (const auto &property : *properties)
+                key.push_back(property.second);
+        if (const auto old = names.find(key); old != names.end())
+            return old->second;
+        if (names.size() >= maxStyles)
+            fail("Too many distinct styles for OpenDocument export");
+        const auto id = "WF" + std::to_string(names.size() + 1);
+        auto style = node.append_child("style:style");
+        style.append_attribute("style:name").set_value(id.c_str());
+        style.append_attribute("style:family").set_value(paragraph.empty() ? "text" : "paragraph");
+        if (!paragraph.empty())
+            writeAttributes(style.append_child("style:paragraph-properties"), paragraph);
+        writeAttributes(style.append_child("style:text-properties"), character);
+        names.emplace(std::move(key), id);
+        return id;
+    }
+};
+
+void writeText(pugi::xml_node node, std::u16string_view text, std::size_t &tokens) {
+    for (std::size_t start = 0; start < text.size();) {
+        if (++tokens >= maxNodes)
+            fail("OpenDocument text exceeds the XML structure limit");
+        auto end = start + 1;
+        if (text[start] == u'\t') {
+            node.append_child("text:tab");
+        } else if (text[start] == u' ') {
+            while (end < text.size() && text[end] == u' ')
+                ++end;
+            auto space = node.append_child("text:s");
+            if (end - start > 1)
+                space.append_attribute("text:c").set_value(static_cast<unsigned>(end - start));
+        } else {
+            while (end < text.size() && text[end] != u' ' && text[end] != u'\t')
+                ++end;
+            node.append_child(pugi::node_pcdata)
+                .set_value(utf8(std::u16string(text.substr(start, end - start))).c_str());
+        }
+        start = end;
+    }
+}
+
+void setNamespace(pugi::xml_node node, std::string_view prefix) {
+    const auto declaration = "xmlns:" + std::string(prefix);
+    const auto uri = expectedName(std::string(prefix) + ":").first;
+    node.append_attribute(declaration.c_str()).set_value(uri.data());
+}
+
+struct XmlWriter : pugi::xml_writer {
+    std::string bytes;
+    void write(const void *data, std::size_t size) override {
+        if (size > maxPackage - bytes.size())
+            fail("Generated OpenDocument XML exceeds 16 MiB");
+        bytes.append(static_cast<const char *>(data), size);
+    }
+};
+
+std::string renderXml(const pugi::xml_document &xml) {
+    std::size_t nodes = 0;
+    checkXml(xml, 0, nodes);
+    XmlWriter writer;
+    xml.save(writer, "", pugi::format_raw, pugi::encoding_utf8);
+    return std::move(writer.bytes);
+}
+
+std::string manifestXml() {
+    pugi::xml_document xml;
+    auto root = xml.append_child("manifest:manifest");
+    setNamespace(root, "manifest");
+    root.append_attribute("manifest:version") = "1.3";
+    auto entry = [&](const char *path, const char *mime) {
+        auto node = root.append_child("manifest:file-entry");
+        node.append_attribute("manifest:full-path") = path;
+        node.append_attribute("manifest:media-type") = mime;
+        return node;
+    };
+    entry("/", odtMime).append_attribute("manifest:version") = "1.3";
+    entry("content.xml", "text/xml");
+    return renderXml(xml);
+}
+
+void checkExport(const Document &document) {
+    if (!document.tables.empty() || !document.images.empty() || !document.footnotes.empty() ||
+        !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
+        !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
+        document.preserved || document.docxSource)
+        fail("ODT export would omit tables, objects, annotations, links to bookmarks, fields, "
+             "revisions, lists or preserved source data");
+    if (document.page != PageStyle{})
+        fail("ODT export does not support custom page geometry, columns, headers or footers");
+    if (document.styles != builtinStyles())
+        fail("ODT export does not preserve custom or modified named styles");
+    if (document.paragraphs.size() > maxParagraphs)
+        fail("Too many paragraphs for OpenDocument export");
+    std::size_t textUnits = 0, runs = 0;
+    for (const auto &p : document.paragraphs) {
+        if (p.cell || p.sectionBreak || p.list != ListKind::None || p.listId || p.listLevel ||
+            !p.tabs.empty() || p.contextualSpacing || p.widowControl ||
+            (p.style != "Normal" && p.style != "Heading1" && p.style != "Heading2"))
+            fail("ODT export does not support this paragraph's style, list, section or layout");
+        for (const auto &run : p.runs) {
+            if (run.atom() || run.tracked() || !run.characterStyle.empty() ||
+                run.style.theme.index || (run.style.color >> 24) != 0xff ||
+                (run.style.highlight && (run.style.highlight >> 24) != 0xff) ||
+                run.style.family.empty() ||
+                (run.text().empty() && (p.runs.size() > 1 || !run.link.empty())) ||
+                (!run.link.empty() && !safeLink(run.link)))
+                fail("ODT export does not support this run's object, style, color or hyperlink");
+            if (++runs > maxRuns || run.text().size() > maxText - textUnits)
+                fail("OpenDocument text or run count exceeds supported limits");
+            textUnits += run.text().size();
+        }
+    }
+    validateDocument(document);
+}
+} // namespace
+
+OdtImport parseOdt(const std::string &bytes, std::optional<OdtKind> expected) {
+    bool hasOtherParts = false;
+    const auto parts = readPackage(bytes, hasOtherParts);
+    const auto mime = parts.find("mimetype");
+    const auto manifest = parts.find("META-INF/manifest.xml");
+    const auto content = parts.find("content.xml");
+    const auto styles = parts.find("styles.xml");
+    if (mime == parts.end() || manifest == parts.end() || content == parts.end())
+        fail("OpenDocument package is missing mimetype, manifest or content");
+    const auto kind = mime->second == odtMime ? OdtKind::Document : OdtKind::Template;
+    if ((mime->second != odtMime && mime->second != ottMime) || (expected && *expected != kind))
+        fail("Unexpected OpenDocument package type");
+
+    try {
+        const auto manifestXml = parseXml(manifest->second, "manifest:manifest");
+        checkManifest(manifestXml.document_element(), mime->second, styles != parts.end());
+        const auto contentXml = parseXml(content->second, "office:document-content");
+        pugi::xml_document stylesXml;
+        Importer importer;
+        if (hasOtherParts)
+            importer.warnings.emplace("Additional OpenDocument package parts are omitted, "
+                                      "including any metadata, media, scripts or settings.");
+        if (styles != parts.end()) {
+            stylesXml = parseXml(styles->second, "office:document-styles");
+            warnRootContent(stylesXml.document_element(), importer.warnings);
+            importer.styles.add(stylesXml.document_element(), false);
+        }
+        warnRootContent(contentXml.document_element(), importer.warnings);
+        importer.styles.add(contentXml.document_element(), true);
+        importer.addBody(contentXml.document_element());
+        validateDocument(importer.document);
+        return {std::move(importer.document), {importer.warnings.begin(), importer.warnings.end()}};
+    } catch (const std::invalid_argument &error) {
+        throw std::runtime_error(std::string("Invalid OpenDocument data: ") + error.what());
+    }
+}
+
+std::string serializeOdt(const Document &document) {
+    checkExport(document);
+    pugi::xml_document xml;
+    auto root = xml.append_child("office:document-content");
+    for (const auto prefix : {"office", "text", "style", "fo", "xlink"})
+        setNamespace(root, prefix);
+    root.append_attribute("office:version") = "1.3";
+    AutomaticStyles styles{root.append_child("office:automatic-styles"), {}};
+    auto text = root.append_child("office:body").append_child("office:text");
+    std::size_t tokens = 0;
+    for (const auto &p : document.paragraphs) {
+        const bool heading = p.style == "Heading1" || p.style == "Heading2";
+        auto node = text.append_child(heading ? "text:h" : "text:p");
+        if (heading)
+            node.append_attribute("text:outline-level") = p.style == "Heading1" ? 1 : 2;
+        const auto &base = p.runs.front().style;
+        auto name = styles.name(paragraphAttributes(p), characterAttributes(base));
+        node.append_attribute("text:style-name").set_value(name.c_str());
+        pugi::xml_node target = node;
+        std::string_view previousLink;
+        for (const auto &run : p.runs) {
+            checkXmlCharacters(run.text());
+            if (run.link != previousLink) {
+                previousLink = run.link;
+                target = node;
+                if (!run.link.empty()) {
+                    target = node.append_child("text:a");
+                    target.append_attribute("xlink:type") = "simple";
+                    target.append_attribute("xlink:href").set_value(run.link.c_str());
+                }
+            }
+            auto span = target;
+            if (run.style != base) {
+                span = target.append_child("text:span");
+                name = styles.name({}, characterAttributes(run.style));
+                span.append_attribute("text:style-name").set_value(name.c_str());
+            }
+            writeText(span, run.text(), tokens);
+        }
+    }
+    return writePackage(renderXml(xml), manifestXml());
+}
+} // namespace wf

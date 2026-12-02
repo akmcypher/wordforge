@@ -395,6 +395,24 @@ void MainWindow::buildUi() {
             updateStatus();
         }
     });
+    auto *fromTemplate = commands->add(
+        named(file->addAction("New from template…"), "newFromTemplate"), "File");
+    connect(fromTemplate, &QAction::triggered, this, [this] {
+        if (!confirmDiscard())
+            return;
+        const auto path = QFileDialog::getOpenFileName(
+            this, "New from template", {}, "Document templates (*.dotx *.ott)");
+        if (path.isEmpty())
+            return;
+        try {
+            const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
+            if (!format || (format->format != DocumentFormat::Dotx && format->format != DocumentFormat::Ott))
+                throw std::runtime_error("Select a Word or OpenDocument template.");
+            openFile(path);
+        } catch (const std::exception &error) {
+            showError(QString::fromUtf8(error.what()));
+        }
+    });
     auto *open =
         commands->add(named(file->addAction("&Open…", QKeySequence::Open), "open"), "File");
     connect(open, &QAction::triggered, this, [this] {

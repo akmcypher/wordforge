@@ -1,6 +1,7 @@
 #include "core/formats/document_file.hpp"
 #include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
+#include "core/formats/odt.hpp"
 #include "core/formats/rtf.hpp"
 
 #include <algorithm>
@@ -19,6 +20,8 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Rtf, "rtf", "Rich Text Format", true, false},
     {DocumentFormat::Markdown, "md", "Markdown", true, false},
     {DocumentFormat::Markdown, "markdown", "Markdown", true, false},
+    {DocumentFormat::Odt, "odt", "OpenDocument text", true, false},
+    {DocumentFormat::Ott, "ott", "OpenDocument template", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -58,6 +61,11 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         auto imported = parseMarkdown(bytes);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
+    case DocumentFormat::Odt:
+    case DocumentFormat::Ott: {
+        auto imported = parseOdt(bytes, format == DocumentFormat::Ott ? OdtKind::Template : OdtKind::Document);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
     case DocumentFormat::PlainText: {
         auto decoded = decodePlainText(bytes, textEncoding);
         Editor editor;
@@ -95,7 +103,10 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeRtf(document);
     case DocumentFormat::Markdown:
         return serializeMarkdown(document);
+    case DocumentFormat::Odt:
+        return serializeOdt(document);
     case DocumentFormat::Dotx:
+    case DocumentFormat::Ott:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

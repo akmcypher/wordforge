@@ -9,6 +9,11 @@ formats, import and export direction, and outstanding editing targets.
 RTF and Markdown now have partial import and export coverage in the 0.6.22
 development branch. See the release ledger for the supported subsets.
 
+ODT paragraphs, headings, basic formatting, whitespace and web/mail hyperlinks
+have editable import and guarded export in the development branch. OTT imports
+as a copy. Lists, tables, images, notes, custom page layout and other unsupported
+features warn on import or refuse export. This is partial compatibility.
+
 The 0.6.22 development branch adds explicit TXT encoding selection and
 plain-text export with source encoding, byte-order mark and mixed line endings.
 See the release ledger for conversion limits.

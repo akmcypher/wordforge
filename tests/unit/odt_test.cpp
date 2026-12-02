@@ -1,0 +1,308 @@
+#include "core/formats/odt.hpp"
+#include "core/formats/document_file.hpp"
+#include "core/formats/zip_package.hpp"
+#include <algorithm>
+#include <gtest/gtest.h>
+#include <memory>
+#include <zip.h>
+
+namespace {
+constexpr auto odt = "application/vnd.oasis.opendocument.text";
+constexpr auto ott = "application/vnd.oasis.opendocument.text-template";
+constexpr auto office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+
+std::string package(const std::string &content, const std::string &kind = odt,
+                    const std::string &styles = {}, const std::string &manifestKind = {},
+                    const std::string &extraEntry = {}, bool encrypted = false) {
+    std::string manifest =
+        R"(<m:manifest xmlns:m="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">)"
+        R"(<m:file-entry m:full-path="/" m:media-type=")" +
+        (manifestKind.empty() ? kind : manifestKind) +
+        R"("/><m:file-entry m:full-path="content.xml" m:media-type="text/xml">)" +
+        (encrypted ? "<m:encryption-data/>" : "") + "</m:file-entry>";
+    if (!styles.empty())
+        manifest += R"(<m:file-entry m:full-path="styles.xml" m:media-type="text/xml"/>)";
+    manifest += "</m:manifest>";
+    using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
+    Source source(zip_source_buffer_create(nullptr, 0, 0, nullptr), zip_source_free);
+    auto *archive = zip_open_from_source(source.get(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+    if (!archive)
+        throw std::runtime_error("Fixture ZIP open failed");
+    zip_source_keep(source.get());
+    std::unique_ptr<zip_t, decltype(&zip_discard)> owner(archive, zip_discard);
+    auto add = [&](const char *name, const std::string &bytes) {
+        Source entry(zip_source_buffer(archive, bytes.data(), bytes.size(), 0), zip_source_free);
+        if (!entry || zip_file_add(archive, name, entry.get(), ZIP_FL_ENC_UTF_8) < 0)
+            throw std::runtime_error("Fixture ZIP entry failed");
+        entry.release();
+    };
+    add("mimetype", kind);
+    if (zip_set_file_compression(archive, 0, ZIP_CM_STORE, 0))
+        throw std::runtime_error("Fixture ZIP compression failed");
+    add("content.xml", content);
+    add("META-INF/manifest.xml", manifest);
+    if (!styles.empty())
+        add("styles.xml", styles);
+    if (!extraEntry.empty())
+        add(extraEntry.c_str(), kind);
+    if (zip_close(archive))
+        throw std::runtime_error("Fixture ZIP close failed");
+    owner.release();
+    zip_stat_t stat;
+    zip_stat_init(&stat);
+    if (zip_source_stat(source.get(), &stat) || zip_source_open(source.get()))
+        throw std::runtime_error("Fixture ZIP source failed");
+    std::string bytes(static_cast<std::size_t>(stat.size), '\0');
+    if (zip_source_read(source.get(), bytes.data(), bytes.size()) !=
+        static_cast<zip_int64_t>(bytes.size()))
+        throw std::runtime_error("Fixture ZIP read failed");
+    zip_source_close(source.get());
+    return bytes;
+}
+
+std::string content(const std::string &body, const std::string &automatic = {},
+                    const std::string &officeUri = office) {
+    return R"(<o:document-content xmlns:o=")" + officeUri +
+           R"(" xmlns="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:f="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+            xmlns:l="http://www.w3.org/1999/xlink">)" +
+           automatic + "<o:body><o:text>" + body + "</o:text></o:body></o:document-content>";
+}
+
+bool warns(const wf::OdtImport &result, std::string_view needle) {
+    return std::any_of(result.warnings.begin(), result.warnings.end(), [&](const auto &warning) {
+        return warning.find(needle) != std::string::npos;
+    });
+}
+
+TEST(Odt, ImportsTemplateWithInheritedFormattingAndWhitespace) {
+    const std::string styles = R"(
+      <o:document-styles xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+       xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+       xmlns:f="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+        <o:styles>
+          <s:default-style s:family="paragraph"><s:text-properties f:font-size="14pt"/></s:default-style>
+          <s:style s:name="Base" s:family="paragraph">
+            <s:paragraph-properties f:text-align="center" f:margin-left="0.5in"/>
+          </s:style>
+        </o:styles>
+      </o:document-styles>)";
+    const auto xml = content(
+        R"(<h t:outline-level="2" t:style-name="Child">  Hello
+             <span t:style-name="Em">世界</span><s t:c="2"/><tab/><a l:href="https://example.org/?a=1&amp;b=2">link</a> </h><p/>)",
+        R"(<o:automatic-styles>
+          <s:style s:name="Child" s:family="paragraph" s:parent-style-name="Base">
+            <s:paragraph-properties f:margin-top="6pt"/>
+          </s:style>
+          <s:style s:name="Em" s:family="text">
+            <s:text-properties f:font-weight="bold" f:font-style="italic" f:color="#1030fa"/>
+          </s:style>
+        </o:automatic-styles>)");
+    const auto bytes = package(xml, ott, styles);
+    const auto imported = wf::parseOdt(bytes, wf::OdtKind::Template);
+    EXPECT_EQ(wf::readDocumentFile(wf::DocumentFormat::Ott, bytes).document.text(),
+              imported.document.text());
+    EXPECT_THROW(wf::writeDocumentFile(wf::DocumentFormat::Ott, imported.document), std::invalid_argument);
+    EXPECT_THROW(wf::parseOdt(bytes, wf::OdtKind::Document), std::runtime_error);
+    ASSERT_EQ(imported.document.paragraphs.size(), 2u);
+    const auto &heading = imported.document.paragraphs[0];
+    EXPECT_EQ(heading.style, "Heading2");
+    EXPECT_EQ(heading.alignment, wf::Alignment::Center);
+    EXPECT_DOUBLE_EQ(heading.indentLeft, 36);
+    EXPECT_DOUBLE_EQ(heading.spaceBefore, 6);
+    EXPECT_EQ(heading.text(), u"Hello 世界  \tlink");
+    ASSERT_EQ(heading.runs.size(), 4u);
+    EXPECT_TRUE(heading.runs[1].style.bold);
+    EXPECT_TRUE(heading.runs[1].style.italic);
+    EXPECT_DOUBLE_EQ(heading.runs[1].style.size, 14);
+    EXPECT_EQ(heading.runs[1].style.color, 0xff1030fau);
+    EXPECT_EQ(heading.runs[3].link, "https://example.org/?a=1&b=2");
+    EXPECT_TRUE(imported.document.paragraphs[1].text().empty());
+    EXPECT_TRUE(warns(imported, "Named"));
+}
+
+TEST(Odt, ExportsStoredMimetypeAndEditableFormatting) {
+    wf::Document document;
+    auto &paragraph = document.paragraphs.edit(0);
+    paragraph.alignment = wf::Alignment::Right;
+    paragraph.pageBreakBefore = true;
+    paragraph.direct = wf::AllParagraphFields;
+    wf::CharacterStyle style;
+    style.family = "Font & Family";
+    style.size = 17.5;
+    style.strike = true;
+    style.underline = true;
+    style.underlineStyle = wf::UnderlineStyle::Double;
+    style.highlight = 0xfffedcbau;
+    paragraph.runs = {wf::Run(u"  Café & <😀>\t ", style)};
+    paragraph.runs[0].direct = wf::AllCharacterFields;
+    paragraph.runs[0].link = "mailto:hello@example.org";
+
+    const auto bytes = wf::serializeOdt(document);
+    EXPECT_EQ(bytes.substr(30, 8), "mimetype");
+    EXPECT_EQ(bytes.substr(8, 2), std::string(2, '\0'));  // ZIP store method
+    EXPECT_EQ(bytes.substr(28, 2), std::string(2, '\0')); // no local extra field
+    const auto entries = wf::opc::read(bytes);
+    EXPECT_EQ(entries.at("mimetype"), odt);
+    EXPECT_NE(entries.at("META-INF/manifest.xml").find(odt), std::string::npos);
+    EXPECT_NE(entries.at("content.xml").find("text:s"), std::string::npos);
+    const auto imported = wf::parseOdt(bytes, wf::OdtKind::Document);
+    EXPECT_TRUE(imported.warnings.empty());
+    EXPECT_THROW(wf::parseOdt(bytes, wf::OdtKind::Template), std::runtime_error);
+    ASSERT_EQ(imported.document.paragraphs.size(), 1u);
+    const auto &actual = imported.document.paragraphs[0];
+    EXPECT_EQ(actual.text(), paragraph.text());
+    EXPECT_EQ(actual.alignment, paragraph.alignment);
+    EXPECT_TRUE(actual.pageBreakBefore);
+    ASSERT_EQ(actual.runs.size(), 1u);
+    EXPECT_EQ(actual.runs[0].style, style);
+    EXPECT_EQ(actual.runs[0].link, paragraph.runs[0].link);
+}
+
+TEST(Odt, ReportsLossAndKeepsSafeEditableText) {
+    const auto result = wf::parseOdt(package(content(R"(
+      <p>One<line-break/>Two <a l:href="file:///private">local</a>
+      <span xmlns="urn:foreign">omitted</span><page-number>9</page-number></p>
+      <list><list-item><p>not imported</p></list-item></list>)")));
+    ASSERT_EQ(result.document.paragraphs.size(), 2u);
+    EXPECT_EQ(result.document.paragraphs[0].text(), u"One");
+    EXPECT_EQ(result.document.paragraphs[1].text(), u"Two local 9");
+    EXPECT_TRUE(warns(result, "line break"));
+    EXPECT_TRUE(warns(result, "Hyperlink"));
+    EXPECT_TRUE(warns(result, "inline"));
+    EXPECT_TRUE(warns(result, "field"));
+    EXPECT_TRUE(warns(result, "list"));
+    for (const auto &run : result.document.paragraphs[1].runs)
+        EXPECT_TRUE(run.link.empty());
+}
+
+TEST(Odt, RejectsMisidentifiedOrUnsafePackages) {
+    const auto xml = content("<p>ok</p>");
+    EXPECT_THROW(wf::parseOdt("not a ZIP"), std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(xml, "application/vnd.oasis.opendocument.spreadsheet")),
+                 std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(xml, odt, {}, ott)), std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(content("<p>ok</p>", {}, "urn:fake-office"))),
+                 std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(content("<p><unbound:span>bad</unbound:span></p>"))),
+                 std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package("<!DOCTYPE root SYSTEM 'https://example.org/x'>" + xml)),
+                 std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(xml, odt, {}, {}, "../outside")), std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(xml, odt, {}, {}, {}, true)), std::runtime_error);
+    EXPECT_THROW(wf::parseOdt(package(content(R"(<p><s t:c="999999999"/></p>)"))),
+                 std::runtime_error);
+    EXPECT_THROW(
+        wf::parseOdt(package(content("<list><list-item><p>only list</p></list-item></list>"))),
+        std::runtime_error);
+}
+
+TEST(Odt, RoundTripsMixedRunsAndHeadingSemantics) {
+    wf::Document document;
+    auto &p = document.paragraphs.edit(0);
+    p.style = "Heading1";
+    p.alignment = wf::Alignment::Justify;
+    p.indentLeft = 24;
+    p.indentFirstLine = -12;
+    p.keepWithNext = true;
+    p.keepLines = true;
+    p.direct = wf::AllParagraphFields;
+    wf::CharacterStyle base;
+    wf::CharacterStyle marked = base;
+    marked.bold = true;
+    marked.smallCaps = true;
+    marked.baseline = wf::TextBaseline::Superscript;
+    marked.spacing = -0.25;
+    p.runs = {wf::Run(u"A ", base), wf::Run(u" bold", marked), wf::Run(u" tail", base)};
+    for (auto &run : p.runs)
+        run.direct = wf::AllCharacterFields;
+    p.runs[0].link = p.runs[1].link = "https://example.org/";
+
+    const auto bytes = wf::serializeOdt(document);
+    EXPECT_EQ(bytes, wf::serializeOdt(document));
+    const auto imported = wf::parseOdt(bytes);
+    EXPECT_TRUE(imported.warnings.empty());
+    ASSERT_EQ(imported.document.paragraphs.size(), 1u);
+    const auto &actual = imported.document.paragraphs[0];
+    EXPECT_EQ(actual.style, p.style);
+    EXPECT_EQ(static_cast<const wf::ParagraphFormat &>(actual),
+              static_cast<const wf::ParagraphFormat &>(p));
+    EXPECT_EQ(actual.runs, p.runs);
+}
+
+TEST(Odt, UsesChildFontReferenceAndReportsUnresolvedStyles) {
+    const auto xml = content(
+        R"(<p t:style-name="Child"><span t:style-name="missing">body</span></p>)",
+        R"(<o:font-face-decls xmlns:v="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0">
+            <s:font-face s:name="Face" v:font-family="'Child Font'"/>
+          </o:font-face-decls>
+          <o:automatic-styles>
+            <s:style s:name="Parent" s:family="paragraph">
+              <s:text-properties f:font-family="Parent Font"/>
+            </s:style>
+            <s:style s:name="Child" s:family="paragraph" s:parent-style-name="Parent">
+              <s:text-properties s:font-name="Face"/>
+            </s:style>
+          </o:automatic-styles>)");
+    const auto imported = wf::parseOdt(package(xml));
+    ASSERT_EQ(imported.document.paragraphs.size(), 1u);
+    ASSERT_EQ(imported.document.paragraphs[0].runs.size(), 1u);
+    EXPECT_EQ(imported.document.paragraphs[0].runs[0].style.family, "Child Font");
+    EXPECT_TRUE(warns(imported, "could not be resolved"));
+}
+TEST(Odt, RefusesLossyExport) {
+    wf::Document list;
+    list.paragraphs.edit(0).list = wf::ListKind::Bullet;
+    list.paragraphs.edit(0).direct = wf::ListField;
+    EXPECT_THROW(wf::serializeOdt(list), std::runtime_error);
+
+    wf::Document page;
+    page.page.columns = 2;
+    EXPECT_THROW(wf::serializeOdt(page), std::runtime_error);
+}
+
+TEST(Odt, PartialUnderlinePropertiesKeepInheritedEnabledState) {
+    const auto xml = content(
+        R"(<p><span t:style-name="Double">plain</span><span t:style-name="On"><span t:style-name="Double">marked</span></span></p>)",
+        R"(<o:automatic-styles>
+          <s:style s:name="Double" s:family="text">
+            <s:text-properties s:text-underline-type="double"/>
+          </s:style>
+          <s:style s:name="On" s:family="text">
+            <s:text-properties s:text-underline-style="solid"/>
+          </s:style>
+        </o:automatic-styles>)");
+    const auto imported = wf::parseOdt(package(xml));
+    ASSERT_EQ(imported.document.paragraphs[0].runs.size(), 2u);
+    EXPECT_FALSE(imported.document.paragraphs[0].runs[0].style.underline);
+    EXPECT_TRUE(imported.document.paragraphs[0].runs[1].style.underline);
+    EXPECT_EQ(imported.document.paragraphs[0].runs[1].style.underlineStyle,
+              wf::UnderlineStyle::Double);
+}
+
+TEST(Odt, PartialUnderlineTypeOverridesDoubleAndCanDisableIt) {
+    const auto xml = content(
+        R"(<p><span t:style-name="On">double<span t:style-name="Single">single</span><span t:style-name="Off">plain</span></span></p>)",
+        R"(<o:automatic-styles>
+          <s:style s:name="On" s:family="text">
+            <s:text-properties s:text-underline-style="solid" s:text-underline-type="double"/>
+          </s:style>
+          <s:style s:name="Single" s:family="text">
+            <s:text-properties s:text-underline-type="single"/>
+          </s:style>
+          <s:style s:name="Off" s:family="text">
+            <s:text-properties s:text-underline-type="none"/>
+          </s:style>
+        </o:automatic-styles>)");
+    const auto imported = wf::parseOdt(package(xml));
+    ASSERT_EQ(imported.document.paragraphs[0].runs.size(), 3u);
+    const auto &runs = imported.document.paragraphs[0].runs;
+    EXPECT_EQ(runs[0].style.underlineStyle, wf::UnderlineStyle::Double);
+    EXPECT_TRUE(runs[1].style.underline);
+    EXPECT_EQ(runs[1].style.underlineStyle, wf::UnderlineStyle::Single);
+    EXPECT_FALSE(runs[2].style.underline);
+    EXPECT_EQ(runs[2].style.underlineStyle, wf::UnderlineStyle::Single);
+}
+} // namespace

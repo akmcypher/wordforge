@@ -758,7 +758,7 @@ class DesktopTest : public QObject {
         wf::MainWindow source;
         source.pageView()->setDocument({});
         source.pageView()->insertText("Editable document");
-        for (const auto *extension : {"rtf", "md", "markdown"}) {
+        for (const auto *extension : {"rtf", "md", "markdown", "odt"}) {
             const auto original = directory.filePath(QString("source.") + extension);
             const auto edited = directory.filePath(QString("edited.") + extension);
             source.saveFile(original);

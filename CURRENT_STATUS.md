@@ -34,6 +34,14 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- The interrupted ODT/OTT adapter is integrated with desktop and CLI dispatch.
+  Nine ODT tests and desktop open/edit/save/reopen passed on Windows ARM64.
+  Two regressions cover partial underline inheritance and disabling double
+  underline. The 114 original DOCX inputs round-trip without warnings or
+  layout errors. A Word-generated multilingual ODT converts with explicit
+  warnings for omitted structures. Fresh Word COM and WSL checks are blocked
+  by access denied in this session. See
+  `docs/evidence/2026-12-02-odt-checkpoint.md` for scope and validation limits.
 - RTF and Markdown can be opened, edited and saved from the desktop editor.
   Unsupported import features report warnings and open as copies. Export
   refuses unsupported model features before writing to the destination.
