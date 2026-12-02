@@ -611,7 +611,13 @@ void MainWindow::buildUi() {
     paletteAction->setIconText("Commands");
     paletteAction->setToolTip("Search all commands (Ctrl+K)");
     connect(paletteAction, &QAction::triggered, palette, &CommandPalette::showPalette);
+    auto *navigation = new NavigationPanel(view_, this);
+    addDockWidget(Qt::LeftDockWidgetArea, navigation);
+    navigation->hide();
+    auto *navigationAction =
+        commands->add(named(navigation->toggleViewAction(), "navigationPanel"), "View");
     auto *viewMenu = new QMenu("&View", this);
+    viewMenu->addAction(navigationAction);
     viewMenu->addAction(panelAction);
     viewMenu->addAction(commentsAction);
     viewMenu->addAction(paletteAction);
@@ -703,13 +709,17 @@ void MainWindow::buildUi() {
 
     auto *toolbar = new CompactToolbar(view_, *commands, insert, this);
     addToolBar(toolbar);
-    connect(focusAction, &QAction::toggled, this, [this, toolbar, panel](bool focus) {
-        if (focus)
-            panelBeforeFocus_ = panel->isVisible();
-        menuBar()->setVisible(!focus);
-        toolbar->setVisible(!focus);
-        panel->setVisible(!focus && panelBeforeFocus_);
-    });
+    connect(focusAction, &QAction::toggled, this,
+            [this, toolbar, panel, navigation, navigationWasVisible = false](bool focus) mutable {
+                if (focus) {
+                    panelBeforeFocus_ = panel->isVisible();
+                    navigationWasVisible = navigation->isVisible();
+                }
+                menuBar()->setVisible(!focus);
+                toolbar->setVisible(!focus);
+                panel->setVisible(!focus && panelBeforeFocus_);
+                navigation->setVisible(!focus && navigationWasVisible);
+            });
     addToolBarBreak();
     auto *search = new SearchBar(view_, this);
     addToolBar(search);

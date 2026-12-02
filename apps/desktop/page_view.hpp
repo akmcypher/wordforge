@@ -65,6 +65,8 @@ class PageView : public QAbstractScrollArea {
     bool goToBookmark(std::uint64_t);
     // One-based page navigation; scrolls without changing the caret or selection.
     bool goToPage(std::size_t);
+    // Raster preview of a zero-based page, fitted within the pixel bounds.
+    QImage pageThumbnail(std::size_t page, QSize bounds) const;
     bool insertPicture(const QString &);
     bool replacePicture(const QString &);
     bool compressPicture(int dpi);
@@ -152,6 +154,7 @@ class PageView : public QAbstractScrollArea {
     double writingWidth() const;
   signals:
     void contentChanged();
+    void layoutChanged();
     void selectionChanged();
     void zoomChanged(double);
     void errorOccurred(const QString &);

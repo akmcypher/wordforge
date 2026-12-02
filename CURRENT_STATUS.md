@@ -32,15 +32,16 @@ per-feature support table.
 
 Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.md`.
 
-## 0.6.23 started
+## 0.6.23 navigation
 
-- Local branch `codex/word-navigation-0623` adds Go to page through Edit,
+- Branch `codex/word-navigation-0623` adds Go to page through Edit,
   the command palette and Ctrl+G. It uses retained pagination and preserves
   the caret, selection and document. The new desktop regression failed
   before implementation and passed afterward, including first/last page
   navigation and invalid-range rejection. The ODT edit/save/reopen regression
-  still passes. See `docs/compat/0.6.23.md` for carried-forward scope.
-- All six Windows ARM64 CTest suites passed once filesystem access was restored.
+  still passes. The View menu also opens a Navigation pane with a live heading
+  tree and page thumbnails. See `docs/compat/0.6.23.md` for carried-forward scope.
+- All six CTest suites passed on Windows and Ubuntu ARM64.
 - The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
   remain in development.
 
