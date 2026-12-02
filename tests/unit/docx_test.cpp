@@ -2776,6 +2776,23 @@ TEST(Docx, OpaqueRetentionIsExplicitAndOtherEditsRemainGuarded) {
     EXPECT_NO_THROW(serializeDocx(approximate.document));
 }
 
+TEST(Docx, KeepsOpaqueFormattingAndParagraphMarkRevisions) {
+    for (const auto *body : {
+        "<w:p><w:pPr><w:pPrChange w:id='1' w:author='Corpus'><w:pPr><w:jc w:val='right'/>"
+        "</w:pPr></w:pPrChange></w:pPr><w:r><w:t>Text</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id='1' w:author='Corpus'><w:rPr/>"
+        "</w:rPrChange></w:rPr><w:t>Text</w:t></w:r></w:p>",
+        "<w:p><w:pPr><w:rPr><w:del w:id='1' w:author='Corpus'/></w:rPr></w:pPr>"
+        "<w:r><w:t>Text</w:t></w:r></w:p>"}) {
+        SCOPED_TRACE(body);
+        const auto bytes = opc::write(wordDocument(body));
+        const auto imported = parseDocx(bytes);
+        ASSERT_TRUE(imported.document.docxSource);
+        EXPECT_FALSE(imported.warnings.empty());
+        EXPECT_EQ(serializeDocx(imported.document), bytes);
+    }
+}
+
 TEST(Docx, OpaquePackageRelationshipEnablesRetentionWithoutBodyWarnings) {
     auto parts = wordDocument("<w:p><w:r><w:t>package text</w:t></w:r></w:p>",
         "<Relationship Id='opaque1' Type='urn:vendor:opaque' Target='../vendor/data.bin'/>");

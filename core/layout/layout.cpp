@@ -1093,8 +1093,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 return std::max(y + groupHeight, sectionBottom) + notesHeight +
                     notesNeed(groupNotes) <= page.height - page.marginBottom;
             };
-            // Word starts an oversized cantSplit row in a fresh writing area,
-            // then lets it continue once it cannot fit on an otherwise empty page.
+            // Start an oversized kept row in a fresh writing area and keep its
+            // remaining text visible in continuation fragments.
             if (canSplit && keepRow && y > sectionTop)
                 advanceTable();
             if (!canSplit && !groupFits() && (y > sectionTop || sectionBottom > sectionTop)) {

@@ -42,11 +42,14 @@ Published channels read WFG1–22. Release notes are in `docs/releases/v0.6.20.m
   controlled edit to uniquely mapped plain text preserves the opaque payloads
   and relationships. Tests cover exact saves, a safe edit, rejected ambiguous
   edits and undo. Microsoft Word reopened the source and controlled edit and
-  exported four pages for each. Broader edit coverage and automated repair-prompt
+  exported four pages for each. Formatting and paragraph-mark revisions use
+  the guarded DOCX path. Broader edit coverage and automated repair-prompt
   detection remain open. See `docs/evidence/2026-12-02-opaque-docx-preservation.md`.
 - The expanded corpus adds 400 inputs across 20 scenario families. Word
   16.0.20625 produced 396 checksum-verified references on the first pass and
   four on retry. There are now 514 verified references including the original 114.
+  All 514 completed PDF geometry comparison, with 405 matching Word's page
+  count. The three-resolution pixel comparisons covered ten targeted fixtures.
 - Floating pictures have basic body wrapping and an editable placement command.
   Word comparisons show remaining line breaking and pagination differences.
   See `docs/evidence/2026-12-02-floating-pictures.md`.

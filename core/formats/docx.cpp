@@ -1964,6 +1964,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         paragraph.runs.clear();
         auto base = defaultRun;
         auto properties = child(node, "pPr");
+        const auto markProperties = child(properties, "rPr");
+        if (child(properties, "pPrChange") || child(markProperties, "rPrChange") ||
+            child(markProperties, "ins") || child(markProperties, "del") ||
+            child(markProperties, "moveFrom") || child(markProperties, "moveTo"))
+            opaqueWarning("Paragraph formatting or paragraph-mark revisions are retained in the original DOCX.");
         auto styleId = val(child(properties, "pStyle"));
         if (styleId.empty())
             styleId = defaultStyle;
@@ -2168,8 +2173,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     // style) is Wordforge's to draw, so it is not reported or imported.
                     const bool noteRun =
                         child(run, "footnoteReference") || child(run, "endnoteReference");
+                    const auto properties = child(run, "rPr");
+                    if (child(properties, "rPrChange"))
+                        opaqueWarning("Character formatting revisions are retained in the original DOCX.");
                     std::vector<std::string> ignored;
-                    runProperties(child(run, "rPr"), style, noteRun ? ignored : warnings);
+                    runProperties(properties, style, noteRun ? ignored : warnings);
                     std::u16string text;
                     const auto characterStyle =
                             noteRun

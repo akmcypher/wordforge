@@ -31,7 +31,24 @@ The separate expansion generated 400 inputs across 20 families with
 checksum verification on the first pass and four on retry, for 514 verified
 references including the original 114. The first integrated candidate rendered
 484 of the 514 and matched Word's page count in 404. All 30 render failures
-involved a row taller than the page. In Word, an ordinary row with a split
-restriction starts on a fresh page and can still split if it exceeds the full
-page. The follow-up implements that behavior for ordinary non-exact rows and
-adds a regression test.
+involved a row taller than the page. The follow-up starts ordinary oversized
+kept rows in a fresh writing area and continues their text across pages.
+
+The updated PDF geometry run completed 514 of 514 with no render errors.
+Wordforge and Word had matching page counts in 405 documents. The corpus
+pixel comparison covered the five table fixtures above and five floating
+picture fixtures at 150, 200 and 300 DPI.
+
+| Corpus subset | Documents with matching page counts |
+| --- | ---: |
+| Original | 112 / 114 |
+| Row splitting | 46 / 80 |
+| Repeating headers | 63 / 80 |
+| Floating pictures | 92 / 120 |
+| Preservation | 92 / 120 |
+
+Oversized kept rows account for 20 of the page-count mismatches. In
+`expanded-split-oversize-g0-v0`, both renderers start the long second row on
+page 2. The Word PDF starts row 3 on page 3. Wordforge continues the text of
+row 2 through page 39. Total page counts are 22 in Word and 60 in Wordforge.
+This is a pagination difference in how oversized kept rows are handled.

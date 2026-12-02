@@ -102,6 +102,6 @@ directive's production-grade model, layout, interoperability or feature scope.
 | `drawings-textboxes` | — | — | — | — | — | — | — |  |
 | `charts-smartart` | — | — | — | — | — | — | — |  |
 | `package.preserved-parts` | yes | partial | — | — | yes | ? | — | supported package parts kept byte for byte; Track Changes settings may be rewritten |
-| `package.unsupported-content` | partial | partial | — | — | partial | ? | — | detected opaque content retains its original package for unchanged DOCX export and a narrowly verified text edit; both versions reopened in Word for one content-control fixture |
+| `package.unsupported-content` | partial | partial | — | — | partial | ? | — | detected opaque content, including formatting and paragraph-mark revisions, retains its original package for unchanged DOCX export and a narrowly verified text edit; Word reopened both versions of one content-control fixture |
 | `render.pdf-page-size` | yes | yes | partial | yes | yes | partial | — | Wordforge's PDF MediaBox is whole points (595 x 842 for A4; Word 595.32 x 841.92); layout uses the exact size |
 <!-- docx-matrix:end -->
