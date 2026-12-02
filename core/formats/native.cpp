@@ -500,10 +500,13 @@ std::string serializeNative(const Document &document) {
             return table.headerRows != 0 || std::any_of(table.rowCantSplit.begin(),
                 table.rowCantSplit.end(), [](bool value) { return value; });
         });
-    const bool semantic = styled || banded || preserving || noted || reviewed || decorated ||
+    const bool floating = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+        [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
+            [](const Run &r) { return r.image() && r.image()->floating.has_value(); }); });
+    const bool semantic = floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -777,6 +780,22 @@ std::string serializeNative(const Document &document) {
                 run.append_attribute("width") = image->width;
                 run.append_attribute("height") = image->height;
                 run.append_attribute("description") = image->description.c_str();
+                if (const auto &f = image->floating) {
+                    run.append_attribute("floatH") = static_cast<unsigned>(f->horizontal);
+                    run.append_attribute("floatV") = static_cast<unsigned>(f->vertical);
+                    run.append_attribute("floatX") = f->x;
+                    run.append_attribute("floatY") = f->y;
+                    run.append_attribute("wrap") = static_cast<unsigned>(f->wrap);
+                    run.append_attribute("behindText") = f->behindText;
+                    run.append_attribute("distT") = f->distanceTop;
+                    run.append_attribute("distB") = f->distanceBottom;
+                    run.append_attribute("distL") = f->distanceLeft;
+                    run.append_attribute("distR") = f->distanceRight;
+                    run.append_attribute("zOrder") = f->relativeHeight;
+                    run.append_attribute("overlap") = f->allowOverlap;
+                    run.append_attribute("inCell") = f->layoutInCell;
+                    run.append_attribute("locked") = f->locked;
+                }
             }
             run.append_attribute("family") = r.style.family.c_str();
             run.append_attribute("size") = r.style.size;
@@ -1391,7 +1410,21 @@ Document parseNative(const std::string &input) {
                                v10 ? "ins" : "resource", v10 ? "del" : "resource",
                                v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource",
                                v18 ? "spacing" : "resource", v21 ? "underlineStyle" : "resource",
-                               v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource"});
+                               v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource",
+                               v23 ? "floatH" : "resource",
+                               v23 ? "floatV" : "resource",
+                               v23 ? "floatX" : "resource",
+                               v23 ? "floatY" : "resource",
+                               v23 ? "wrap" : "resource",
+                               v23 ? "behindText" : "resource",
+                               v23 ? "distT" : "resource",
+                               v23 ? "distB" : "resource",
+                               v23 ? "distL" : "resource",
+                               v23 ? "distR" : "resource",
+                               v23 ? "zOrder" : "resource",
+                               v23 ? "overlap" : "resource",
+                               v23 ? "inCell" : "resource",
+                               v23 ? "locked" : "resource"});
             else
                 attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
                                "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
@@ -1438,11 +1471,38 @@ Document parseNative(const std::string &input) {
                     parseThemeColorText(r.attribute("theme").value(), run.style.color);
             if (note)
                 run = Run::fromNote({identifier(r, "id"), boolean(r, "endnote")}, run.style);
-            if (image)
-                run = Run::fromImage({identifier(r, "resource"), number(r, "width", 0, 0, 2880),
-                                      number(r, "height", 0, 0, 2880),
-                                      r.attribute("description").value()},
-                                     run.style);
+            if (image) {
+                InlineImage value{identifier(r, "resource"), number(r, "width", 0, 0, 2880),
+                                  number(r, "height", 0, 0, 2880), r.attribute("description").value()};
+                const char *placement[] = {"floatH", "floatV", "floatX", "floatY", "wrap", "behindText",
+                    "distT", "distB", "distL", "distR", "zOrder", "overlap", "inCell", "locked"};
+                bool any = false, all = true;
+                for (auto key : placement) {
+                    any = any || bool(r.attribute(key));
+                    all = all && bool(r.attribute(key));
+                }
+                if (any && (!v23 || !all))
+                    throw std::runtime_error("Incomplete floating image placement");
+                if (any) {
+                    FloatingImage f;
+                    f.horizontal = static_cast<ImageHorizontalOrigin>(*whole<unsigned>(r, "floatH", 2));
+                    f.vertical = static_cast<ImageVerticalOrigin>(*whole<unsigned>(r, "floatV", 2));
+                    f.x = number(r, "floatX", 0, -2880, 2880);
+                    f.y = number(r, "floatY", 0, -2880, 2880);
+                    f.wrap = static_cast<ImageWrap>(*whole<unsigned>(r, "wrap", 2));
+                    f.behindText = boolean(r, "behindText");
+                    f.distanceTop = number(r, "distT", 0, 0, 2880);
+                    f.distanceBottom = number(r, "distB", 0, 0, 2880);
+                    f.distanceLeft = number(r, "distL", 0, 0, 2880);
+                    f.distanceRight = number(r, "distR", 0, 0, 2880);
+                    f.relativeHeight = *whole<std::uint32_t>(r, "zOrder", UINT32_MAX);
+                    f.allowOverlap = boolean(r, "overlap");
+                    f.layoutInCell = boolean(r, "inCell");
+                    f.locked = boolean(r, "locked");
+                    value.floating = f;
+                }
+                run = Run::fromImage(std::move(value), run.style);
+            }
             if (v6 && r.attribute("direct"))
                 run.direct = mask(r, v21 ? AllCharacterFields : v18 ? 0x3ff : v17 ? 0x1ff : 0xff);
             if (r.attribute("link")) {

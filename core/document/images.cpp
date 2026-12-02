@@ -46,6 +46,15 @@ void validateInlineImage(const InlineImage &image) {
         image.width < 1 || image.height < 1 || image.width > 2880 || image.height > 2880 ||
         image.description.size() > 4096)
         throw std::invalid_argument("Invalid image reference or dimensions");
+    if (const auto &f = image.floating) {
+        if (static_cast<unsigned>(f->horizontal) > 2 || static_cast<unsigned>(f->vertical) > 2 ||
+            static_cast<unsigned>(f->wrap) > 2 || !std::isfinite(f->x) || !std::isfinite(f->y) ||
+            std::abs(f->x) > 2880 || std::abs(f->y) > 2880)
+            throw std::invalid_argument("Invalid floating image position");
+        for (double d : {f->distanceTop, f->distanceBottom, f->distanceLeft, f->distanceRight})
+            if (!std::isfinite(d) || d < 0 || d > 2880)
+                throw std::invalid_argument("Invalid floating image distance");
+    }
     for (auto ch : utf16(image.description))
         if (ch < 32)
             throw std::invalid_argument("Image description contains a control character");
@@ -192,6 +201,31 @@ std::optional<InlineImage> Editor::selectedImage() const {
         return {};
     return *document.paragraphs[location->first].runs[location->second].image();
 }
+void Editor::setImagePlacement(std::optional<FloatingImage> placement) {
+    auto command = [&](Editor &editor) {
+        const auto location = selected(editor);
+        if (!location)
+            throw std::invalid_argument("Select a picture first");
+        const auto &old = editor.document.paragraphs[location->first].runs[location->second];
+        auto image = *old.image();
+        if (image.floating == placement)
+            return;
+        image.floating = placement;
+        auto replacement = Run::fromImage(std::move(image), old.style);
+        replacement.direct = old.direct;
+        replacement.characterStyle = old.characterStyle;
+        replacement.link = old.link;
+        replacement.inserted = old.inserted;
+        replacement.deleted = old.deleted;
+        auto &paragraph = editor.document.paragraphs.edit(location->first);
+        paragraph.runs[location->second] = std::move(replacement);
+        paragraph.revision = editor.document.revision = ++editor.serial_;
+    };
+    if (inTransaction_)
+        command(*this);
+    else
+        transact(command);
+}
 void Editor::resizeImage(double width, double height) {
     auto command = [&](Editor &editor) {
         const auto location = selected(editor);
@@ -204,11 +238,13 @@ void Editor::resizeImage(double width, double height) {
             return;
         image.width = width;
         image.height = height;
-        const auto direct = run.direct;
-        auto characterStyle = run.characterStyle;
-        run = Run::fromImage(std::move(image), run.style);
-        run.direct = direct;
-        run.characterStyle = std::move(characterStyle);
+        auto replacement = Run::fromImage(std::move(image), run.style);
+        replacement.direct = run.direct;
+        replacement.characterStyle = run.characterStyle;
+        replacement.link = run.link;
+        replacement.inserted = run.inserted;
+        replacement.deleted = run.deleted;
+        run = std::move(replacement);
         paragraph.revision = editor.document.revision = ++editor.serial_;
     };
     if (inTransaction_)

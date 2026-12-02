@@ -141,6 +141,17 @@ std::string pageKey(const Layout &layout, std::size_t page) {
     keyValue(key, layout.pageStyle(page).marginBottom);
     keyValue(key, layout.pageStyle(page).marginLeft);
     keyValue(key, layout.pageStyle(page).marginRight);
+    for (const auto &box : layout.floatingImages) {
+        if (box.page != page) continue;
+        keyValue(key, box.x); keyValue(key, box.y);
+        keyValue(key, box.image.width); keyValue(key, box.image.height);
+        keyValue(key, box.image.resourceId);
+        keyValue(key, box.image.floating->behindText);
+        keyValue(key, box.image.floating->relativeHeight);
+        const auto resource = layout.images.find(box.image.resourceId);
+        if (resource != layout.images.end())
+            keyValue(key, reinterpret_cast<std::uintptr_t>(resource->second.get()));
+    }
     for (const auto &[notePage, noteY] : layout.noteSeparators)
         if (notePage == page)
             keyValue(key, noteY);
@@ -291,6 +302,20 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
         auto *canvas = recorder.beginRecording(static_cast<float>(layout.pageStyle(page).width),
                                                static_cast<float>(layout.pageStyle(page).height));
         canvas->clear(SK_ColorWHITE);
+        auto paintFloating = [&](bool behind) {
+            std::vector<const FloatingBox *> boxes;
+            for (const auto &box : layout.floatingImages)
+                if (box.page == page && box.image.floating->behindText == behind) boxes.push_back(&box);
+            std::stable_sort(boxes.begin(), boxes.end(), [](const auto *a, const auto *b) {
+                return a->image.floating->relativeHeight < b->image.floating->relativeHeight;
+            });
+            for (const auto *box : boxes) {
+                auto image = impl_->image(box->image.resourceId, layout.images);
+                canvas->drawImageRect(image.get(), SkRect::MakeXYWH(box->x, box->y, box->image.width, box->image.height),
+                    SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+            }
+        };
+        paintFloating(true);
         // Cell fills first, then every border over them.
         for (const auto &cell : layout.cells)
             if (cell.page == page && cell.fill) {
@@ -417,6 +442,7 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
                 }
             });
         }
+        paintFloating(false);
         cached = {std::move(key), recorder.finishRecordingAsPicture(), stamp};
         ++rebuilt;
     }

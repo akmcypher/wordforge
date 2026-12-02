@@ -386,3 +386,45 @@ TEST(Rendering, ExportsPdfAndPagePngsFromTheSameScene) {
     EXPECT_THROW(renderPagePng(layout, 2, 72), std::out_of_range);
     EXPECT_THROW(renderPagePng(layout, 0, 5), std::invalid_argument);
 }
+TEST(Rendering, FloatingPicturesUseExplicitPageCoordinatesAndInvalidateWithoutStamps) {
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path()/"fixtures/red-blue.png", std::ios::binary);
+    auto resource = std::make_shared<const ImageResource>(ImageResource{4,2,std::string((std::istreambuf_iterator<char>(file)), {})});
+    Editor e; e.insertImage(resource, 72, 36, "floating");
+    FloatingImage f; f.horizontal = ImageHorizontalOrigin::Page; f.vertical = ImageVerticalOrigin::Page;
+    f.x = 10; f.y = 15;
+    e.setImagePlacement(f);
+    Shaper shaper(systemFontFiles()); LayoutEngine engine(shaper); PageRenderer renderer;
+    auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.floatingImages.size(), 1u);
+    renderer.synchronize(layout);
+    auto color = [&](int x, int y) {
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600,850));
+        renderer.drawPage(*surface->getCanvas(), 0);
+        SkPixmap pixels; surface->peekPixels(&pixels);
+        return pixels.getColor(x,y) & 0xffffff;
+    };
+    EXPECT_EQ(color(15,20), 0xff0000);
+    EXPECT_EQ(color(70,20), 0x0000ff);
+    EXPECT_EQ(color(100,20), 0xffffff);
+    layout.pageStamps.clear();
+    layout.floatingImages[0].x = 100;
+    EXPECT_EQ(renderer.synchronize(layout), 1u);
+    EXPECT_EQ(color(15,20), 0xffffff);
+    EXPECT_EQ(color(105,20), 0xff0000);
+}
+TEST(Rendering, FloatingBehindTextLayerIsBelowForegroundImage) {
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path()/"fixtures/red-blue.png", std::ios::binary);
+    auto resource = std::make_shared<const ImageResource>(ImageResource{4,2,std::string((std::istreambuf_iterator<char>(file)), {})});
+    Editor e; e.insertImage(resource,72,36,"back");
+    FloatingImage f; f.horizontal = ImageHorizontalOrigin::Page; f.vertical = ImageVerticalOrigin::Page;
+    f.x = 10; f.y = 10; f.behindText = true; f.relativeHeight = 100;
+    e.setImagePlacement(f);
+    e.selection = {{0,1},{0,1}}; e.insertImage(resource,72,36,"front");
+    f.x = 46; f.behindText = false; f.relativeHeight = 0; e.setImagePlacement(f);
+    Shaper shaper(systemFontFiles()); auto layout = LayoutEngine(shaper).compose(e.document);
+    PageRenderer renderer; renderer.synchronize(layout);
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600,850));
+    renderer.drawPage(*surface->getCanvas(),0);
+    SkPixmap pixels; surface->peekPixels(&pixels);
+    EXPECT_EQ(pixels.getColor(60,20) & 0xffffff, 0xff0000); // front red covers back blue
+}

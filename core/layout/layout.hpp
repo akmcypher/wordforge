@@ -24,9 +24,22 @@ struct CellRectangle {
     bool clipContent = false; // exact row heights can be shorter than their text
     bool repeatedHeader = false; // linked rendering of a source header cell
 };
+struct FloatingBox {
+    Anchor anchor;
+    InlineImage image;
+    std::size_t page = 0;
+    double x = 0, y = 0;
+};
+struct UnresolvedImage {
+    Anchor anchor;
+    std::string reason;
+};
 struct Layout {
     std::vector<Line> lines;
     std::vector<CellRectangle> cells;
+    // Page-local resolved rectangles, in document anchor order. Original offsets stay in image.
+    std::vector<FloatingBox> floatingImages;
+    std::vector<UnresolvedImage> unresolvedImages;
     // Header, footer and footnote lines, sorted by page; not hit-tested.
     std::vector<Line> furniture;
     // The rule above each page's footnotes: (page, y).
@@ -73,6 +86,7 @@ class LayoutEngine {
     struct Cached {
         std::uint64_t revision;
         double width;
+        std::size_t start = 0;
         std::vector<Line> lines;
         std::u16string label; // the list label it was measured with
         std::size_t firstNote = 1, firstEndnote = 1;

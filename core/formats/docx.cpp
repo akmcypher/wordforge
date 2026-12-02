@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <zip.h>
 namespace wf {
 // Baseline has no source pointer, avoiding a cycle. Shared by editor snapshots.
@@ -1734,7 +1735,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                  "A document style could not be kept; its formatting is applied directly.");
         }
     }
-    // Inline (and floating, placed inline) pictures: PNG directly, other formats through
+    // Inline and supported explicitly positioned pictures: PNG directly, other formats through
     // the converter. Sizes come from the drawing's extent and are fitted to the page later.
     std::size_t pictureBytes = 0;
     auto readPicture = [&](pugi::xml_node drawing,
@@ -1743,8 +1744,91 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (!frame) {
             frame = childIn(drawing, "anchor", placementNs);
             if (frame)
-                warn(warnings, "Floating pictures are placed inline with the text.");
+                warn(warnings, "Floating pictures retain supported placement metadata; wrapping preview is limited for backward and table-cell anchors.");
         }
+        std::optional<FloatingImage> placement;
+        if (frame && local(frame.name()) == "anchor") {
+            FloatingImage f;
+            bool supported = true;
+            auto offset = [&](const char *tag, const char *third, auto &origin, double &value) {
+                const auto pos = childIn(frame, tag, placementNs);
+                const auto relative = std::string(pos.attribute("relativeFrom").value());
+                const auto node = childIn(pos, "posOffset", placementNs);
+                if (!pos || !node || childIn(pos, "align", placementNs) ||
+                    (relative != "page" && relative != "margin" && relative != third)) {
+                    supported = false;
+                    return;
+                }
+                origin = static_cast<std::remove_reference_t<decltype(origin)>>(
+                    relative == "page" ? 0 : relative == "margin" ? 1 : 2);
+                char *end = nullptr;
+                const std::string text = node.text().get();
+                value = std::strtod(text.c_str(), &end) / 12700;
+                if (end == text.c_str() || *end || !std::isfinite(value) || std::abs(value) > 2880)
+                    supported = false;
+            };
+            offset("positionH", "column", f.horizontal, f.x);
+            offset("positionV", "paragraph", f.vertical, f.y);
+            unsigned wraps = 0;
+            for (auto node : frame.children()) {
+                if (node.type() != pugi::node_element) continue;
+                const auto name = local(node.name());
+                if (name.starts_with("wrap")) {
+                    ++wraps;
+                    if (name == "wrapNone") f.wrap = ImageWrap::None;
+                    else if (name == "wrapTopAndBottom") f.wrap = ImageWrap::TopBottom;
+                    else if (name == "wrapSquare" && std::string(node.attribute("wrapText").value()) == "bothSides")
+                        f.wrap = ImageWrap::Square;
+                    else supported = false;
+                }
+            }
+            if (wraps != 1) supported = false;
+            auto booleanAttribute = [&](const char *key, bool fallback) {
+                const auto text = std::string(frame.attribute(key).value());
+                if (text.empty()) return fallback;
+                if (text == "1" || text == "true" || text == "on") return true;
+                if (text == "0" || text == "false" || text == "off") return false;
+                supported = false;
+                return fallback;
+            };
+            if (booleanAttribute("simplePos", false)) supported = false;
+            f.behindText = booleanAttribute("behindDoc", false);
+            f.allowOverlap = booleanAttribute("allowOverlap", true);
+            f.layoutInCell = booleanAttribute("layoutInCell", true);
+            f.locked = booleanAttribute("locked", false);
+            const char *names[] = {"distT", "distB", "distL", "distR"};
+            double *distances[] = {&f.distanceTop, &f.distanceBottom, &f.distanceLeft, &f.distanceRight};
+            for (int i = 0; i < 4; ++i) {
+                const auto text = std::string(frame.attribute(names[i]).value());
+                if (text.empty()) continue;
+                char *end = nullptr;
+                *distances[i] = std::strtod(text.c_str(), &end) / 12700;
+                if (end == text.c_str() || *end || !std::isfinite(*distances[i]) ||
+                    *distances[i] < 0 || *distances[i] > 2880) supported = false;
+            }
+            const auto order = std::string(frame.attribute("relativeHeight").value());
+            if (!order.empty()) {
+                const auto result = std::from_chars(order.data(), order.data() + order.size(), f.relativeHeight);
+                if (result.ec != std::errc{} || result.ptr != order.data() + order.size()) supported = false;
+            }
+            for (auto node : frame.children()) {
+                if (node.type() != pugi::node_element) continue;
+                const auto name = local(node.name());
+                if (name != "simplePos" && name != "positionH" && name != "positionV" &&
+                    name != "extent" && name != "effectExtent" && name != "docPr" &&
+                    name != "cNvGraphicFramePr" && name != "graphic" && !name.starts_with("wrap"))
+                    supported = false;
+                if (name == "effectExtent")
+                    for (auto a : node.attributes())
+                        if (std::string_view(a.value()) != "0") supported = false;
+            }
+            if (supported) placement = f;
+            else warn(warnings, "Unsupported floating picture positioning or wrapping is placed inline and not preserved.");
+        }
+        const auto crop = findIn(frame, "srcRect", drawingNs);
+        const auto transform = findIn(frame, "xfrm", drawingNs);
+        if (crop || transform.attribute("rot") || transform.attribute("flipH") || transform.attribute("flipV"))
+            warn(warnings, "Picture cropping, rotation and reflection are not preserved.");
         const auto blip = findIn(frame, "blip", drawingNs);
         const auto embed = attrIn(blip, "embed", relationshipsNs);
         if (!frame || embed.empty()) {
@@ -1810,7 +1894,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         const auto id = document.allocateId();
         document.images[id] = std::move(resource);
         return Run::fromImage(
-            {id, std::max(1.0, width * scale), std::max(1.0, height * scale), description}, style);
+            {id, std::max(1.0, width * scale), std::max(1.0, height * scale), description, placement}, style);
     };
     // A page break that ended a paragraph starts the next body paragraph on a new page.
     bool pendingBreak = false;
@@ -3011,7 +3095,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                                          std::max(1.0, paragraph.lineSpacing) -
                                      tallest - 1;
             for (auto &run : paragraph.runs)
-                if (const auto *image = run.image()) {
+                if (const auto *image = run.image(); image && !image->floating) {
                     const auto scale =
                         std::min({1.0, available / image->width, maxHeight / image->height});
                     if (scale >= 1)
@@ -3932,12 +4016,41 @@ std::string serializeDocx(const Document &document) {
                 const auto height =
                     static_cast<unsigned long long>(std::llround(image->height * 12700));
                 const auto name = "Picture " + std::to_string(++drawingId);
-                auto inlinePicture = element(r, "drawing").append_child("wp:inline");
-                for (const auto *side : {"distT", "distB", "distL", "distR"})
-                    inlinePicture.append_attribute(side) = 0;
+                auto inlinePicture = element(r, "drawing").append_child(image->floating ? "wp:anchor" : "wp:inline");
+                const auto emu = [](double points) { return static_cast<long long>(std::llround(points * 12700)); };
+                if (const auto &f = image->floating) {
+                    inlinePicture.append_attribute("distT") = emu(f->distanceTop);
+                    inlinePicture.append_attribute("distB") = emu(f->distanceBottom);
+                    inlinePicture.append_attribute("distL") = emu(f->distanceLeft);
+                    inlinePicture.append_attribute("distR") = emu(f->distanceRight);
+                    inlinePicture.append_attribute("simplePos") = "0";
+                    inlinePicture.append_attribute("relativeHeight") = f->relativeHeight;
+                    inlinePicture.append_attribute("behindDoc") = f->behindText;
+                    inlinePicture.append_attribute("locked") = f->locked;
+                    inlinePicture.append_attribute("layoutInCell") = f->layoutInCell;
+                    inlinePicture.append_attribute("allowOverlap") = f->allowOverlap;
+                    auto simple = inlinePicture.append_child("wp:simplePos");
+                    simple.append_attribute("x") = 0;
+                    simple.append_attribute("y") = 0;
+                    const char *horizontal[] = {"page", "margin", "column"};
+                    const char *vertical[] = {"page", "margin", "paragraph"};
+                    auto h = inlinePicture.append_child("wp:positionH");
+                    h.append_attribute("relativeFrom") = horizontal[static_cast<unsigned>(f->horizontal)];
+                    h.append_child("wp:posOffset").text() = emu(f->x);
+                    auto v = inlinePicture.append_child("wp:positionV");
+                    v.append_attribute("relativeFrom") = vertical[static_cast<unsigned>(f->vertical)];
+                    v.append_child("wp:posOffset").text() = emu(f->y);
+                } else
+                    for (const auto *side : {"distT", "distB", "distL", "distR"})
+                        inlinePicture.append_attribute(side) = 0;
                 auto extent = inlinePicture.append_child("wp:extent");
                 extent.append_attribute("cx") = width;
                 extent.append_attribute("cy") = height;
+                if (const auto &f = image->floating) {
+                    auto wrap = inlinePicture.append_child(f->wrap == ImageWrap::None ? "wp:wrapNone" :
+                        f->wrap == ImageWrap::TopBottom ? "wp:wrapTopAndBottom" : "wp:wrapSquare");
+                    if (f->wrap == ImageWrap::Square) wrap.append_attribute("wrapText") = "bothSides";
+                }
                 auto properties = inlinePicture.append_child("wp:docPr");
                 properties.append_attribute("id") = drawingId;
                 properties.append_attribute("name") = name.c_str();

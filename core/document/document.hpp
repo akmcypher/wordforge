@@ -62,10 +62,26 @@ struct ImageResource {
     std::string png;
     bool operator==(const ImageResource &) const = default;
 };
+// Offset coordinate systems supported by the format contract (points).
+enum class ImageHorizontalOrigin { Page, Margin, Column };
+enum class ImageVerticalOrigin { Page, Margin, Paragraph };
+enum class ImageWrap { None, TopBottom, Square };
+struct FloatingImage {
+    ImageHorizontalOrigin horizontal = ImageHorizontalOrigin::Column;
+    ImageVerticalOrigin vertical = ImageVerticalOrigin::Paragraph;
+    double x = 0, y = 0;
+    ImageWrap wrap = ImageWrap::None;
+    bool behindText = false;
+    double distanceTop = 0, distanceBottom = 0, distanceLeft = 0, distanceRight = 0;
+    std::uint32_t relativeHeight = 0;
+    bool allowOverlap = true, layoutInCell = true, locked = false;
+    bool operator==(const FloatingImage &) const = default;
+};
 struct InlineImage {
     std::uint64_t resourceId = 0;
     double width = 0, height = 0;
     std::string description;
+    std::optional<FloatingImage> floating; // absent = inline; atom anchors to its containing paragraph
     bool operator==(const InlineImage &) const = default;
 };
 struct TextContent {
@@ -765,6 +781,8 @@ class Editor {
     std::optional<Selection> changeAtCaret() const;
     bool selectionHasChanges() const;
     void resizeImage(double width, double height);
+    // Sets placement of the selected image; nullopt returns it to inline. Undoable.
+    void setImagePlacement(std::optional<FloatingImage>);
     std::optional<TableCell> selectedCell() const;
     void insertTable(std::size_t rows, std::size_t columns);
     void tableRow(bool insert, bool before = false);

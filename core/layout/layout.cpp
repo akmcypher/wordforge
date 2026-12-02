@@ -355,7 +355,12 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     // Incremental composition: resume at the checkpoint before the first changed paragraph
     // (and before any keep-with-next chain running into it); after the changed range, stop
     // when the state matches the previous composition's at the same paragraph.
-    const bool incremental = previous && generation_ && previous->generation == generation_ &&
+    const bool floating = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+        [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
+            [](const Run &r) { return r.image() && r.image()->floating.has_value(); }); });
+    // Exclusion geometry reaches across paragraph checkpoints. Until it is part of State,
+    // recompose floating documents (and removal of their final float) with fresh stamps.
+    const bool incremental = !floating && (!previous || previous->floatingImages.empty()) && previous && generation_ && previous->generation == generation_ &&
                              globalKey == globalKey_ && checkpoints_.size() == keys_.size() + 1;
     const auto oldCount = keys_.size();
     std::size_t resume = 0, firstChanged = 0, suffixStart = count, oldSuffixStart = oldCount;
@@ -475,12 +480,12 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     validateTables(document);
     auto measure = [&](const Paragraph &paragraph, double width, const std::u16string &label,
                        std::size_t firstNote,
-                       std::size_t firstEndnote = 1) -> const std::vector<Line> & {
+                       std::size_t firstEndnote = 1, std::size_t from = 0) -> const std::vector<Line> & {
         validateParagraphFormat(paragraph);
         liveIds.insert(paragraph.id);
         auto found = cache_.find(paragraph.id);
         if (found == cache_.end() || found->second.revision != paragraph.revision ||
-            found->second.width != width || found->second.label != label ||
+            found->second.width != width || found->second.start != from || found->second.label != label ||
             found->second.firstNote != firstNote || found->second.firstEndnote != firstEndnote) {
             ++result.measuredParagraphs;
             std::vector<Line> lines;
@@ -517,7 +522,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             auto lineWidth = [&](std::size_t from) { return right - lineLeft(from); };
             const double textWidth = std::min(right - firstLeft, right - otherLeft);
             for (const auto &run : paragraph.runs)
-                if (run.image() && run.image()->width > textWidth)
+                if (run.image() && !run.image()->floating && run.image()->width > textWidth)
                     throw std::runtime_error("Picture is wider than this paragraph's writing area");
             // Cells can legitimately have less than half an inch after their
             // padding and paragraph indents; Word wraps inside that remaining width.
@@ -530,9 +535,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 ubrk_close);
             if (U_FAILURE(error))
                 throw std::runtime_error(u_errorName(error));
-            std::size_t start = 0;
-            auto complete = shapeRange(0, text.size());
-            const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(0);
+            std::size_t start = from;
+            auto complete = shapeRange(from, text.size());
+            const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(from);
             do {
                 const double available = lineWidth(start);
                 std::size_t fit = start;
@@ -614,7 +619,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 start = fit;
             } while (start < text.size());
             cache_.insert_or_assign(paragraph.id,
-                                    Cached{paragraph.revision, width, std::move(lines), label,
+                                    Cached{paragraph.revision, width, from, std::move(lines), label,
                                            firstNote, firstEndnote});
             found = cache_.find(paragraph.id);
         }
@@ -1308,9 +1313,78 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         notesSoFar += countNotes(paragraph);
         const auto firstEndnote = endnoteIds.size() + 1;
         collectEndnotes(paragraph);
-        const auto &paragraphLines = measure(paragraph, columnWidth, labels[index], firstNote, firstEndnote);
+        // Resolve at the paragraph opening before its own exclusion moves visible text.
+        // Never clamp/normalize explicit page, margin or column coordinates.
+        const auto firstFloating = result.floatingImages.size();
+        std::size_t atomOffset = 0;
+        for (const auto &run : paragraph.runs) {
+            if (const auto *image = run.image(); image && image->floating) {
+                const auto &f = *image->floating;
+                FloatingBox box{{paragraph.id, atomOffset, Affinity::After}, *image, pageIndex};
+                box.x = f.x + (f.horizontal == ImageHorizontalOrigin::Page ? 0 :
+                    f.horizontal == ImageHorizontalOrigin::Margin ? page.marginLeft : columnLeft());
+                box.y = f.y + (f.vertical == ImageVerticalOrigin::Page ? 0 :
+                    f.vertical == ImageVerticalOrigin::Margin ? page.marginTop : y);
+                // A later anchor can point above already composed text. Retain the box,
+                // but report the unsupported backward exclusion rather than moving it.
+                if (!f.behindText && f.wrap != ImageWrap::None && box.y - f.distanceTop < y && index)
+                    result.unresolvedImages.push_back({box.anchor, "Wrapping reaches text before this paragraph anchor"});
+                result.floatingImages.push_back(std::move(box));
+            }
+            atomOffset += run.text().size();
+        }
+        auto paragraphLines = measure(paragraph, columnWidth, labels[index], firstNote, firstEndnote);
         std::size_t segmentStart = 0;
-        for (std::size_t n = 0; n < paragraphLines.size(); ++n) {
+        double measuredWidth = columnWidth;
+        for (std::size_t n = 0; n < paragraphLines.size();) {
+            double exclusionLeft = 0;
+            if (floating) {
+                // The rectangle excludes full line height. Choose the widest surviving
+                // interval for square wrapping; top-bottom excludes the whole column.
+                for (;;) {
+                    const double height = paragraphLines[n].height;
+                    std::vector<std::pair<double, double>> intervals{{columnLeft(), columnLeft() + columnWidth}};
+                    double below = y;
+                    for (const auto &box : result.floatingImages) {
+                        const auto &f = *box.image.floating;
+                        if (box.page != pageIndex || f.behindText || f.wrap == ImageWrap::None) continue;
+                        const double left = box.x - f.distanceLeft, right = box.x + box.image.width + f.distanceRight;
+                        const double top = box.y - f.distanceTop, bottom = box.y + box.image.height + f.distanceBottom;
+                        if (y + height <= top || y >= bottom || right <= columnLeft() || left >= columnLeft() + columnWidth) continue;
+                        below = std::max(below, bottom);
+                        if (f.wrap == ImageWrap::TopBottom) { intervals.clear(); break; }
+                        std::vector<std::pair<double, double>> remaining;
+                        for (const auto &[a, b] : intervals) {
+                            if (right <= a || left >= b) remaining.emplace_back(a, b);
+                            else {
+                                if (left > a) remaining.emplace_back(a, left);
+                                if (right < b) remaining.emplace_back(right, b);
+                            }
+                        }
+                        intervals = std::move(remaining);
+                    }
+                    auto best = std::max_element(intervals.begin(), intervals.end(), [](const auto &a, const auto &b) {
+                        return a.second - a.first < b.second - b.first;
+                    });
+                    const double indent = paragraph.indentLeft + std::max(0.0, paragraph.indentFirstLine) + paragraph.indentRight +
+                        (paragraph.list != ListKind::None ? 40 : 0);
+                    if (best != intervals.end() && best->second - best->first >= 36 + indent) {
+                        exclusionLeft = best->first - columnLeft();
+                        const double width = best->second - best->first;
+                        if (width != measuredWidth) {
+                            measuredWidth = width;
+                            const auto from = paragraphLines[n].start;
+                            auto tail = measure(paragraph, width, labels[index], firstNote, firstEndnote, from);
+                            paragraphLines.resize(n);
+                            paragraphLines.insert(paragraphLines.end(), tail.begin(), tail.end());
+                        }
+                        break;
+                    }
+                    if (below <= y) break;
+                    y = below;
+                    if (y + height > page.height - page.marginBottom - notesHeight) advance();
+                }
+            }
             auto line = paragraphLines[n];
             auto reservation = [&](std::size_t from, std::size_t count) {
                 double height = 0, noteHeight = 0;
@@ -1372,6 +1446,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 advance();
                 if (!fits()) newPage();
                 segmentStart = n;
+                if (floating) continue;
             }
             if (line.height > availableHeight)
                 throw std::runtime_error("A line is taller than the page writing area");
@@ -1380,15 +1455,31 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     page.height - page.marginBottom && (y > page.marginTop || sectionBottom > page.marginTop)) {
                 advance();
                 segmentStart = n;
+                if (floating) continue;
             }
             addNotes(blocks);
+            if (n == 0)
+                for (auto i = firstFloating; i < result.floatingImages.size(); ++i) {
+                    auto &box = result.floatingImages[i];
+                    const auto &f = *box.image.floating;
+                    if (f.wrap == ImageWrap::None || f.behindText) {
+                        box.page = pageIndex;
+                        box.x = f.x + (f.horizontal == ImageHorizontalOrigin::Page ? 0 :
+                            f.horizontal == ImageHorizontalOrigin::Margin ? page.marginLeft : columnLeft());
+                        box.y = f.y + (f.vertical == ImageVerticalOrigin::Page ? 0 :
+                            f.vertical == ImageVerticalOrigin::Margin ? page.marginTop : y);
+                    } else if (box.page != pageIndex)
+                        result.unresolvedImages.push_back({box.anchor,
+                            "Wrapping moved anchor text to a later page; box remains on its opening page"});
+                }
             line.paragraph = index;
             line.page = pageIndex;
-            line.x += columnLeft();
-            line.markerX += columnLeft();
+            line.x += columnLeft() + exclusionLeft;
+            line.markerX += columnLeft() + exclusionLeft;
             line.baseline = y + line.shaped.ascent;
             result.lines.push_back(std::move(line));
             y += result.lines.back().height;
+            ++n;
             sectionBottom = std::max(sectionBottom, y);
         }
         y += spaceAfter(index);
@@ -1420,6 +1511,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     flushNotes();
     if (!incremental)
         std::erase_if(cache_, [&](const auto &entry) { return !liveIds.contains(entry.first); });
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.cell) {
+            std::size_t offset = 0;
+            for (const auto &run : paragraph.runs) {
+                if (const auto *image = run.image(); image && image->floating)
+                    result.unresolvedImages.push_back({{paragraph.id, offset, Affinity::After},
+                        "Floating anchors inside table cells are not resolved by this slice"});
+                offset += run.text().size();
+            }
+        }
     result.pageCount = pageIndex + 1;
     result.pageStyles.resize(result.pageCount, page);
     // Headers and footers sit centred in the top and bottom margins (when there is room).

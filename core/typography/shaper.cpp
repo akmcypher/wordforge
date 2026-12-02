@@ -406,6 +406,15 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
                 continue;
             }
             if (span.image) {
+                // Keep the logical atom/caret range; floating geometry is placed by layout.
+                if (span.image->floating) {
+                    Paragraph probe;
+                    probe.runs = {{u" ", span.style}};
+                    const auto metrics = shape(probe, 0, 1);
+                    result.ascent = std::max(result.ascent, metrics.ascent);
+                    result.descent = std::max(result.descent, metrics.descent);
+                    continue;
+                }
                 GlyphRun shaped;
                 shaped.image = *span.image;
                 shaped.style = span.style;
