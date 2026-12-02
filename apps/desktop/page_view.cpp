@@ -1,11 +1,11 @@
 #include "apps/desktop/page_view.hpp"
 #include "apps/desktop/clipboard.hpp"
+#include "apps/desktop/pictures.hpp"
 #include "apps/desktop/spelling.hpp"
 #include "core/rendering/page_export.hpp"
 #include <QApplication>
 #include <QDateTime>
 #include <QTime>
-#include <QBuffer>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDesktopServices>
@@ -13,10 +13,8 @@
 #include <QUrl>
 #include <QMenu>
 #include <QPainterPath>
-#include <QFile>
 #include <QFileInfo>
 #include <QFocusEvent>
-#include <QImageReader>
 #include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
@@ -266,35 +264,13 @@ void PageView::insertText(const QString &text) {
 }
 bool PageView::insertPicture(const QString &path) {
     try {
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly) || file.size() > 16 * 1024 * 1024)
-            throw std::runtime_error(
-                "Could not open picture, or file exceeds the 16 MiB preview limit");
-        QImageReader::setAllocationLimit(128);
-        QImageReader reader(&file);
-        reader.setAutoTransform(true);
-        const auto size = reader.size();
-        if (!size.isValid() || size.width() > 16384 || size.height() > 16384 ||
-            static_cast<std::uint64_t>(size.width()) * size.height() > 25000000)
-            throw std::runtime_error(
-                "Picture exceeds the 25 megapixel preview limit or is invalid");
-        const auto pixels = reader.read();
-        if (pixels.isNull())
-            throw std::runtime_error(reader.errorString().toStdString());
-        QByteArray png;
-        QBuffer output(&png);
-        if (!output.open(QIODevice::WriteOnly) || !pixels.save(&output, "PNG"))
-            throw std::runtime_error("Could not normalize picture pixels");
-        auto resource = std::make_shared<const ImageResource>(
-            ImageResource{static_cast<std::uint32_t>(pixels.width()),
-                          static_cast<std::uint32_t>(pixels.height()), png.toStdString()});
-        validateImageResource(*resource);
+        auto resource = std::make_shared<const ImageResource>(loadPicture(path));
         const auto page = sectionPage();
         const auto &paragraph = document().paragraphs[selection().focus.paragraph];
         const auto maxWidth = writingWidth();
         const auto maxHeight =
             page.contentHeight() / paragraph.lineSpacing - typingStyle().size;
-        double width = pixels.width() * 0.75, height = pixels.height() * 0.75;
+        double width = resource->pixelWidth * 0.75, height = resource->pixelHeight * 0.75;
         const auto fit = std::min({1.0, 360.0 / width, maxWidth / width, maxHeight / height});
         width *= fit;
         height *= fit;
@@ -302,6 +278,35 @@ bool PageView::insertPicture(const QString &path) {
             candidate.insertImage(resource, width, height,
                                   QFileInfo(path).fileName().toStdString());
         });
+    } catch (const std::exception &error) {
+        emit errorOccurred(QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+bool PageView::replacePicture(const QString &path) {
+    try {
+        auto image = loadPicture(path);
+        return change([&](Editor &candidate) { candidate.replaceImage(std::move(image)); });
+    } catch (const std::exception &error) {
+        emit errorOccurred(QString::fromUtf8(error.what()));
+        return false;
+    }
+}
+bool PageView::compressPicture(int dpi) {
+    const auto picture = selectedImage();
+    if (!picture)
+        return false;
+    try {
+        if (dpi < 36 || dpi > 600)
+            throw std::invalid_argument("Picture resolution must be between 36 and 600 DPI");
+        const auto pixels = [dpi](double points) {
+            return std::max(1, static_cast<int>(std::round(points * dpi / 72)));
+        };
+        auto image = downsamplePicture(*document().images.at(picture->resourceId),
+                                       pixels(picture->width), pixels(picture->height));
+        if (!image)
+            return false;
+        return change([&](Editor &candidate) { candidate.replaceImage(std::move(*image)); });
     } catch (const std::exception &error) {
         emit errorOccurred(QString::fromUtf8(error.what()));
         return false;

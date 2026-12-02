@@ -16,6 +16,10 @@ plain-text edit, using the matching extension. Word reopened one unchanged
 DOCM and one unchanged DOTM without installed VBA projects. Reopen with a
 VBA project remains unverified.
 
+Picture replacement and resolution-based compression in 0.6.22 preserve the
+selected picture's dimensions and floating placement. PNG resource changes
+use the existing WFG and DOCX representations.
+
 2026-11-19 addition (PR #40, merged in v0.6.9): left/centre/right paragraph tab stops
 and dots through styles, WFG14 and DOCX; TOCs use right-aligned page numbers.
 Custom automatic intervals stay in DOCX settings but display at 36 pt with a warning.

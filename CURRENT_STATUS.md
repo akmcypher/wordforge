@@ -34,6 +34,11 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- Picture replacement and DPI-based compression are available in Format.
+  Both are undoable and preserve the selected picture's size and floating
+  placement. Compression only applies if the PNG payload gets smaller.
+  The desktop test reopens compressed pictures in WFG and DOCX. All six
+  Windows CTest suites passed and 114 DOCX fixtures reported zero warnings.
 - DOCM and DOTM open as warned copies and save back to their corresponding
   formats for an unchanged package or a uniquely mapped plain-text edit.
   VBA parts stay inert. Tests use synthetic macro bytes and check that payloads,

@@ -19,6 +19,7 @@
 #include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -521,6 +522,62 @@ class DesktopTest : public QObject {
         QVERIFY(!view.resizePicture(0, 10));
         QCOMPARE(view.selectedImage()->width, width);
         QCOMPARE(errors.count(), 2);
+    }
+    void pictureReplacementAndCompressionKeepPlacementAndUndo() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto first = directory.filePath("first.png");
+        const auto second = directory.filePath("second.png");
+        QImage pixels(480, 240, QImage::Format_RGB32);
+        pixels.fill(Qt::red);
+        QVERIFY(pixels.save(first));
+        pixels.fill(Qt::blue);
+        QVERIFY(pixels.save(second));
+        QVERIFY(view->insertPicture(first));
+        QVERIFY(view->resizePicture(72, 36));
+        wf::FloatingImage placement;
+        placement.wrap = wf::ImageWrap::Square;
+        QVERIFY(view->setPicturePlacement(placement));
+        const auto before = *view->selectedImage();
+        const auto *replace = window.findChild<QAction *>("pictureReplaceAction");
+        const auto *compress = window.findChild<QAction *>("pictureCompressAction");
+        QVERIFY(replace && replace->isEnabled());
+        QVERIFY(compress && compress->isEnabled());
+        QVERIFY(view->replacePicture(second));
+        const auto replaced = *view->selectedImage();
+        QVERIFY(replaced.resourceId != before.resourceId);
+        QCOMPARE(replaced.width, before.width);
+        QCOMPARE(replaced.height, before.height);
+        QVERIFY(replaced.floating == before.floating);
+        QCOMPARE(view->document().images.size(), std::size_t{1});
+        QTimer::singleShot(0, &window, [] {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                dialog->reject();
+        });
+        QVERIFY(!view->replacePicture(directory.filePath("missing.png")));
+        QVERIFY(*view->selectedImage() == replaced);
+        QVERIFY(view->compressPicture(96));
+        const auto compressed = *view->selectedImage();
+        const auto &resource = *view->document().images.at(compressed.resourceId);
+        QCOMPARE(resource.pixelWidth, std::uint32_t{96});
+        QCOMPARE(resource.pixelHeight, std::uint32_t{48});
+        QVERIFY(compressed.floating == before.floating);
+        QVERIFY(!view->compressPicture(96));
+        for (const auto *name : {"compressed.wfg", "compressed.docx"}) {
+            const auto saved = directory.filePath(name);
+            window.saveFile(saved);
+            wf::MainWindow reopened;
+            reopened.openFile(saved);
+            const auto &images = reopened.pageView()->document().images;
+            QCOMPARE(images.size(), std::size_t{1});
+            QCOMPARE(images.begin()->second->pixelWidth, std::uint32_t{96});
+        }
+        view->undo();
+        QVERIFY(*view->selectedImage() == replaced);
+        view->undo();
+        QVERIFY(*view->selectedImage() == before);
     }
     void picturesInsertResizeSaveReopenAndExportRealImageData() {
         wf::MainWindow window;

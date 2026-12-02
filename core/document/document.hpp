@@ -122,6 +122,8 @@ class Run {
     bool operator==(const Run &) const = default;
 
   private:
+    friend class Editor;
+    void setImage(InlineImage);
     std::variant<TextContent, InlineImage, NoteReference> content_;
 };
 void validateImageResource(const ImageResource &);
@@ -781,6 +783,7 @@ class Editor {
     std::optional<Selection> changeAtCaret() const;
     bool selectionHasChanges() const;
     void resizeImage(double width, double height);
+    void replaceImage(ImageResource);
     // Sets placement of the selected image; nullopt returns it to inline. Undoable.
     void setImagePlacement(std::optional<FloatingImage>);
     std::optional<TableCell> selectedCell() const;

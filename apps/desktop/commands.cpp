@@ -868,6 +868,10 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
            [this, view] { pictureSizeDialog(view, window_); });
     create("picturePlacement", "Picture placement…", "Format",
            [this, view] { picturePlacementDialog(view, window_); });
+    create("pictureReplace", "Replace picture…", "Format",
+           [this, view] { replacePictureDialog(view, window_); });
+    create("pictureCompress", "Compress picture…", "Format",
+           [this, view] { compressPictureDialog(view, window_); });
 
     // Tables. Structural commands are enabled only with the caret in a table.
     create("table", "Table…", "Insert", [this, view] { insertTableDialog(view, window_); })
@@ -1100,8 +1104,11 @@ void Commands::sync() {
                              (p.list == ListKind::None ? 0 : 18) >=
                          54 &&
                      p.indentLeft < 360);
-    get("pictureSize")->setEnabled(view_->selectedImage().has_value());
-    get("picturePlacement")->setEnabled(view_->selectedImage().has_value());
+    const bool pictureSelected = view_->selectedImage().has_value();
+    get("pictureSize")->setEnabled(pictureSelected);
+    get("picturePlacement")->setEnabled(pictureSelected);
+    get("pictureReplace")->setEnabled(pictureSelected);
+    get("pictureCompress")->setEnabled(pictureSelected);
     get("editFootnote")->setEnabled(view_->selectedFootnote().has_value());
     get("updateTableOfContents")->setEnabled(view_->hasTableOfContents());
     {

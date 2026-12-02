@@ -84,6 +84,11 @@ Run Run::fromImage(InlineImage image, CharacterStyle style) {
     run.content_ = std::move(image);
     return run;
 }
+void Run::setImage(InlineImage image) {
+    validateInlineImage(image);
+    content_ = std::move(image);
+}
+
 Run Run::slice(std::size_t start, std::size_t end) const {
     if (start > end || end > text().size())
         throw std::out_of_range("Invalid inline slice");
@@ -213,14 +218,8 @@ void Editor::setImagePlacement(std::optional<FloatingImage> placement) {
         if (image.floating == placement)
             return;
         image.floating = placement;
-        auto replacement = Run::fromImage(std::move(image), old.style);
-        replacement.direct = old.direct;
-        replacement.characterStyle = old.characterStyle;
-        replacement.link = old.link;
-        replacement.inserted = old.inserted;
-        replacement.deleted = old.deleted;
         auto &paragraph = editor.document.paragraphs.edit(location->first);
-        paragraph.runs[location->second] = std::move(replacement);
+        paragraph.runs[location->second].setImage(std::move(image));
         paragraph.revision = editor.document.revision = ++editor.serial_;
     };
     if (inTransaction_)
@@ -240,13 +239,7 @@ void Editor::resizeImage(double width, double height) {
             return;
         image.width = width;
         image.height = height;
-        auto replacement = Run::fromImage(std::move(image), run.style);
-        replacement.direct = run.direct;
-        replacement.characterStyle = run.characterStyle;
-        replacement.link = run.link;
-        replacement.inserted = run.inserted;
-        replacement.deleted = run.deleted;
-        run = std::move(replacement);
+        run.setImage(std::move(image));
         paragraph.revision = editor.document.revision = ++editor.serial_;
     };
     if (inTransaction_)
@@ -254,6 +247,30 @@ void Editor::resizeImage(double width, double height) {
     else
         transact(command);
 }
+
+void Editor::replaceImage(ImageResource resource) {
+    validateImageResource(resource);
+    auto frozen = std::make_shared<const ImageResource>(std::move(resource));
+    auto command = [&](Editor &editor) {
+        const auto location = selected(editor);
+        if (!location)
+            throw std::invalid_argument("Select a picture first");
+        auto image = *editor.document.paragraphs[location->first].runs[location->second].image();
+        if (*editor.document.images.at(image.resourceId) == *frozen)
+            return;
+        editor.document.nextId = std::max(editor.document.nextId, editor.idHighWater_);
+        image.resourceId = editor.document.allocateId();
+        editor.document.images.emplace(image.resourceId, frozen);
+        auto &paragraph = editor.document.paragraphs.edit(location->first);
+        paragraph.runs[location->second].setImage(std::move(image));
+        paragraph.revision = editor.document.revision = ++editor.serial_;
+    };
+    if (inTransaction_)
+        command(*this);
+    else
+        transact(command);
+}
+
 namespace {
 // The footnote reference at, just before, or selected at the caret.
 std::optional<std::uint64_t> noteAt(const Editor &editor) {

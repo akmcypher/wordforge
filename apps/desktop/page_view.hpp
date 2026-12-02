@@ -64,6 +64,8 @@ class PageView : public QAbstractScrollArea {
     void removeBookmark(std::uint64_t);
     bool goToBookmark(std::uint64_t);
     bool insertPicture(const QString &);
+    bool replacePicture(const QString &);
+    bool compressPicture(int dpi);
     bool resizePicture(double width, double height);
     bool setPicturePlacement(std::optional<FloatingImage>);
     std::optional<std::uint64_t> selectedFootnote() const {

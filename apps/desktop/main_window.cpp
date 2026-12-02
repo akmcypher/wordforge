@@ -517,6 +517,8 @@ void MainWindow::buildUi() {
     format->addSeparator();
     format->addAction(commands->get("pictureSize"));
     format->addAction(commands->get("picturePlacement"));
+    format->addAction(commands->get("pictureReplace"));
+    format->addAction(commands->get("pictureCompress"));
     fill(format->addMenu("Table"), {"tableRowAbove", "tableRowBelow", "tableColumnLeft",
                                     "tableColumnRight", "", "tableDeleteRow",
                                     "tableDeleteColumn", "tableDelete", "", "tableMerge",
