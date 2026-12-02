@@ -10,6 +10,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   and arm64 121, verified by run 46870715476. Development for 0.6.22 is on
   `codex/word-fidelity-0622`. The owner requires all 22 compatibility and
   editing targets before release. Track progress in `docs/compat/0.6.22.md`.
+  The navigation target now includes the heading tree, page thumbnails,
+  and Go to page. The remaining compatibility work stays open.
   The first table fix removes the shared-cut failure on mixed-spacing rows.
   The TXT increment adds encoding selection and source line-ending preservation.
   Add new file adapters through `core/formats/document_file.*`, shared by the

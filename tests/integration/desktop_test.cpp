@@ -20,9 +20,12 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QImage>
+#include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QPushButton>
@@ -37,6 +40,7 @@
 #include <QScrollBar>
 #include <QStandardPaths>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
@@ -45,6 +49,111 @@
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
+    void navigationPaneFollowsTheDocument() {
+        wf::MainWindow window;
+        window.resize(1000, 700);
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("Chapter");
+        view->applyPreset(wf::ParagraphPreset::Heading1);
+        view->insertPageBreak();
+        view->insertText("Topic");
+        view->applyPreset(wf::ParagraphPreset::Heading2);
+        const auto heading = view->selection().focus.paragraph;
+        const auto revision = view->document().revision;
+        view->selectRange({{0, 0}, {0, 3}});
+        window.show();
+
+        auto *action = window.findChild<QAction *>("navigationPanelAction");
+        QVERIFY(action);
+        action->trigger();
+        auto *tabs = window.findChild<QTabWidget *>("navigationTabs");
+        auto *headings = window.findChild<QTreeWidget *>("navigationHeadings");
+        auto *pages = window.findChild<QListView *>("navigationPages");
+        QVERIFY(tabs && headings && pages);
+        QVERIFY(tabs->isVisible());
+        QCOMPARE(headings->topLevelItemCount(), 1);
+        auto *chapter = headings->topLevelItem(0);
+        QCOMPARE(chapter->text(0), QString("Chapter"));
+        QCOMPARE(chapter->childCount(), 1);
+        QCOMPARE(chapter->child(0)->text(0), QString("Topic"));
+        QTest::mouseClick(headings->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          headings->visualItemRect(chapter->child(0)).center());
+        QCOMPARE(view->selection().focus, (wf::Position{heading, 0}));
+        QVERIFY(view->verticalScrollBar()->value() > 0);
+
+        tabs->setCurrentWidget(pages);
+        QCOMPARE(pages->model()->rowCount(), 2);
+        auto first = pages->model()->index(0, 0);
+        const auto preview = first.data(Qt::DecorationRole).value<QIcon>();
+        QVERIFY(!preview.isNull());
+        const auto image = preview.pixmap(pages->iconSize()).toImage();
+        QVERIFY(!image.isNull());
+        bool containsInk = false;
+        for (int y = 0; y < image.height() && !containsInk; ++y)
+            for (int x = 0; x < image.width() && !containsInk; ++x)
+                containsInk = qGray(image.pixel(x, y)) < 200;
+        QVERIFY(containsInk);
+        const auto selection = view->selection();
+        QTest::mouseClick(pages->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          pages->visualRect(first).center());
+        QCOMPARE(view->verticalScrollBar()->value(), 0);
+        QCOMPARE(view->selection().focus, selection.focus);
+        QCOMPARE(view->document().revision, revision);
+
+        view->insertText("Updated ");
+        const auto afterEdit = pages->model()->index(0, 0).data(Qt::DecorationRole).value<QIcon>();
+        QVERIFY(afterEdit.cacheKey() != preview.cacheKey());
+        tabs->setCurrentWidget(headings);
+        QCOMPARE(headings->topLevelItem(0)->child(0)->text(0), QString("Updated Topic"));
+        view->setDocument({});
+        QCOMPARE(headings->topLevelItemCount(), 0);
+        QCOMPARE(pages->model()->rowCount(), 1);
+        auto *focusMode = window.findChild<QAction *>("focusModeAction");
+        QVERIFY(focusMode);
+        focusMode->trigger();
+        QVERIFY(!tabs->isVisible());
+        focusMode->trigger();
+        QVERIFY(tabs->isVisible());
+    }
+
+    void goToPageNavigatesWithoutChangingTheSelection() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->resize(640, 480);
+        view->insertText("First");
+        view->insertPageBreak();
+        view->insertText("Second");
+        view->insertPageBreak();
+        view->insertText("Third");
+        QCOMPARE(view->layout().pageCount, std::size_t(3));
+        view->selectAll();
+        const auto selection = view->selection();
+        const auto revision = view->document().revision;
+        auto *action = window.findChild<QAction *>("goToPageAction");
+        QVERIFY(action);
+        QCOMPARE(action->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_G));
+        QTimer::singleShot(0, [] {
+            auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+            if (dialog) {
+                dialog->setIntValue(3);
+                dialog->accept();
+            }
+        });
+        view->verticalScrollBar()->setValue(0);
+        action->trigger();
+        QVERIFY(view->verticalScrollBar()->value() > 0);
+        const auto scroll = view->verticalScrollBar()->value();
+        QVERIFY(!view->goToPage(0));
+        QVERIFY(!view->goToPage(4));
+        QCOMPARE(view->verticalScrollBar()->value(), scroll);
+        QVERIFY(view->goToPage(1));
+        QCOMPARE(view->verticalScrollBar()->value(), 0);
+        QCOMPARE(view->selection().anchor, selection.anchor);
+        QCOMPARE(view->selection().focus, selection.focus);
+        QCOMPARE(view->document().revision, revision);
+    }
     void baselineModesToggleExclusivelyAndPersist() {
         QTemporaryDir directory;
         wf::MainWindow window;

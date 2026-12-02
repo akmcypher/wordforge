@@ -23,6 +23,10 @@ class CommentsPanel : public QDockWidget {
   public:
     CommentsPanel(PageView *, Commands &, QWidget *parent = nullptr);
 };
+class NavigationPanel : public QDockWidget {
+  public:
+    explicit NavigationPanel(PageView *, QWidget *parent = nullptr);
+};
 // Ctrl+K search over every registered command.
 class CommandPalette : public QDialog {
   public:

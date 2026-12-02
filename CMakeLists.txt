@@ -30,7 +30,7 @@ if(NOT WIN32)
   pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
   target_link_libraries(wordforge_rendering PRIVATE PkgConfig::FONTCONFIG)
 endif()
-add_library(wordforge_desktop apps/desktop/page_view.cpp apps/desktop/page_view.hpp apps/desktop/main_window.cpp apps/desktop/main_window.hpp apps/desktop/appearance.cpp apps/desktop/search_bar.cpp apps/desktop/recovery_file.cpp apps/desktop/bookmarks_dialog.cpp apps/desktop/pictures.cpp apps/desktop/commands.cpp apps/desktop/icons.cpp apps/desktop/shell.cpp apps/desktop/clipboard.cpp apps/desktop/spelling.cpp apps/desktop/self_test.cpp)
+add_library(wordforge_desktop apps/desktop/page_view.cpp apps/desktop/page_view.hpp apps/desktop/main_window.cpp apps/desktop/main_window.hpp apps/desktop/appearance.cpp apps/desktop/search_bar.cpp apps/desktop/recovery_file.cpp apps/desktop/bookmarks_dialog.cpp apps/desktop/pictures.cpp apps/desktop/commands.cpp apps/desktop/icons.cpp apps/desktop/shell.cpp apps/desktop/navigation_panel.cpp apps/desktop/clipboard.cpp apps/desktop/spelling.cpp apps/desktop/self_test.cpp)
 set_target_properties(wordforge_desktop PROPERTIES AUTOMOC ON)
 # Build identifier shown in About and the Windows file properties; recorded at configure time.
 set(WORDFORGE_BUILD_ID "" CACHE STRING "Build identifier (default: current git commit)")

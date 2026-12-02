@@ -34,6 +34,13 @@
 #include <include/core/SkSurface.h>
 #include <stdexcept>
 namespace wf {
+namespace {
+sk_sp<SkSurface> wrapImage(QImage &image) {
+    return SkSurfaces::WrapPixels(SkImageInfo::Make(image.width(), image.height(),
+                                                    kBGRA_8888_SkColorType, kPremul_SkAlphaType),
+                                  image.bits(), image.bytesPerLine());
+}
+} // namespace
 PageView::PageView(QWidget *parent)
     : QAbstractScrollArea(parent), shaper_(systemFontFiles()), engine_(shaper_) {
     setFocusPolicy(Qt::StrongFocus);
@@ -140,6 +147,7 @@ void PageView::refresh(bool content) {
     }
     renderer_.synchronize(layout_);
     invalidateScene();
+    emit layoutChanged();
     present(content);
 }
 void PageView::present(bool content) {
@@ -183,6 +191,7 @@ bool PageView::change(const std::function<void(Editor &)> &command) {
         layout_ = std::move(nextLayout);
         preedit_.clear();
         displayCaret_ = editor_.selection.focus;
+        emit layoutChanged();
         present(revision != editor_.document.revision);
         return true;
     } catch (const std::exception &error) {
@@ -203,6 +212,7 @@ void PageView::setDocument(Document d) {
         layout_ = std::move(nextLayout);
         preedit_.clear();
         displayCaret_ = editor_.selection.focus;
+        emit layoutChanged();
         present(true);
         verticalScrollBar()->setValue(0);
         horizontalScrollBar()->setValue(0);
@@ -561,6 +571,31 @@ bool PageView::goToBookmark(std::uint64_t id) {
     setFocus();
     return true;
 }
+bool PageView::goToPage(std::size_t number) {
+    if (!number || number > layout_.pageCount)
+        return false;
+    const auto target = pageTop(number - 1) + verticalScrollBar()->value() - 24;
+    verticalScrollBar()->setValue(static_cast<int>(
+        std::clamp(target, 0.0, static_cast<double>(verticalScrollBar()->maximum()))));
+    setFocus();
+    return true;
+}
+QImage PageView::pageThumbnail(std::size_t page, QSize bounds) const {
+    if (page >= layout_.pageCount || bounds.isEmpty())
+        return {};
+    const auto &sheet = layout_.pageStyle(page);
+    const auto factor = std::min(bounds.width() / sheet.width, bounds.height() / sheet.height);
+    QImage image(std::max(1, qRound(sheet.width * factor)),
+                 std::max(1, qRound(sheet.height * factor)), QImage::Format_ARGB32_Premultiplied);
+    if (auto surface = wrapImage(image)) {
+        auto *canvas = surface->getCanvas();
+        canvas->clear(SK_ColorWHITE);
+        canvas->scale(factor, factor);
+        renderer_.drawPage(*canvas, page);
+        return image;
+    }
+    return {};
+}
 void PageView::format(const std::function<void(CharacterStyle &)> &command) {
     change([&](Editor &candidate) { candidate.format(command); });
 }
@@ -702,14 +737,8 @@ void PageView::paintEvent(QPaintEvent *) {
     if (paintScene || paintSelection) {
         if (paintSelection && selectionBuffer_.size() != dimensions)
             selectionBuffer_ = QImage(dimensions, QImage::Format_ARGB32_Premultiplied);
-        auto wrap = [](QImage &image) {
-            return SkSurfaces::WrapPixels(SkImageInfo::Make(image.width(), image.height(),
-                                                            kBGRA_8888_SkColorType,
-                                                            kPremul_SkAlphaType),
-                                          image.bits(), image.bytesPerLine());
-        };
-        auto surface = paintScene ? wrap(buffer_) : nullptr;
-        auto overlay = paintSelection ? wrap(selectionBuffer_) : nullptr;
+        auto surface = paintScene ? wrapImage(buffer_) : nullptr;
+        auto overlay = paintSelection ? wrapImage(selectionBuffer_) : nullptr;
         if ((paintScene && !surface) || (paintSelection && !overlay)) {
             emit errorOccurred("Cannot allocate the Skia viewport surface");
             return;
