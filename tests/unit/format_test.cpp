@@ -729,10 +729,10 @@ TEST(PlainText, DecodesTheWorldsCommonEncodings) {
         const auto plain = encode(mixed + u"\r\nsecond\rthird", encoding);
         const auto decoded = decodePlainText(plain);
         EXPECT_EQ(decoded.text, mixed + u"\nsecond\nthird") << encoding;
-        EXPECT_EQ(decoded.encoding, encoding);
+        EXPECT_EQ(decoded.format.encoding, encoding);
     }
     EXPECT_EQ(decodePlainText("\xef\xbb\xbf" "caf\xc3\xa9").text, u"café");
-    EXPECT_EQ(decodePlainText("\xff\xfe" + encode(u"Ω", "UTF-16LE")).encoding, "UTF-16LE");
+    EXPECT_EQ(decodePlainText("\xff\xfe" + encode(u"Ω", "UTF-16LE")).format.encoding, "UTF-16LE");
     EXPECT_EQ(decodePlainText(std::string("\xff\xfe\0\0", 4) + encode(u"Ω", "UTF-32LE")).text, u"Ω");
     // Legacy code pages, detected from the bytes.
     struct Sample {
@@ -760,10 +760,34 @@ TEST(PlainText, DecodesTheWorldsCommonEncodings) {
     };
     for (const auto &sample : samples) {
         const auto decoded = decodePlainText(encode(sample.text, sample.encoding));
-        EXPECT_EQ(decoded.text, sample.text) << sample.encoding << " detected as " << decoded.encoding;
+        EXPECT_EQ(decoded.text, sample.text) << sample.encoding << " detected as " << decoded.format.encoding;
     }
     // Control characters other than tabs and line breaks are dropped.
     EXPECT_EQ(decodePlainText(std::string("a\0b\tc\fd", 7)).text, u"ab\tc\nd");
+}
+
+TEST(PlainText, PreservesMixedLineEndingsAndUnicodeByteOrderMark) {
+    const std::string original = "\xef\xbb\xbf" "one\r\ntwo\rthree\nfour\xe2\x80\xa8";
+    const auto decoded = decodePlainText(original);
+    EXPECT_EQ(decoded.text, u"one\ntwo\nthree\nfour\n");
+    EXPECT_TRUE(decoded.format.byteOrderMark);
+    EXPECT_EQ(encodePlainText(decoded.text, decoded.format), original);
+    EXPECT_EQ(encodePlainText(u"edited\ntwo\nthree\nfour\n", decoded.format),
+              "\xef\xbb\xbf" "edited\r\ntwo\rthree\nfour\xe2\x80\xa8");
+}
+
+TEST(PlainText, SelectedEncodingReportsInvalidInputAndUnrepresentableOutput) {
+    EXPECT_EQ(decodePlainText("caf\xe9", "windows-1252").text, u"café");
+    EXPECT_THROW(decodePlainText("caf\xe9", "UTF-8"), std::runtime_error);
+    EXPECT_THROW(decodePlainText("\xef\xbb\xbf" "text", "UTF-16LE"), std::runtime_error);
+    const std::string utf16("\xff\xfe" "x\0", 4);
+    const auto selected = decodePlainText(utf16, "UTF-16");
+    EXPECT_EQ(selected.text, u"x");
+    EXPECT_EQ(encodePlainText(selected.text, selected.format), utf16);
+    const auto latin = decodePlainText("caf\xe9\r\n", "windows-1252");
+    EXPECT_EQ(encodePlainText(latin.text, latin.format), "caf\xe9\r\n");
+    EXPECT_THROW(encodePlainText(u"Arabic العربية", latin.format), std::runtime_error);
+    EXPECT_TRUE(decodePlainText(std::string("a\0b", 3)).discardedControls);
 }
 
 TEST(NativeFormat, UnequalMarginsNeedWfg21Only) {

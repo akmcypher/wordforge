@@ -16,9 +16,7 @@
 // geometry described in core/layout/inspect.hpp. inspect-package lists the input's package
 // parts with sizes, SHA-256 digests, content types and relationships.
 #include "apps/desktop/pictures.hpp"
-#include "core/formats/docx.hpp"
-#include "core/formats/native.hpp"
-#include "core/formats/plain_text.hpp"
+#include "core/formats/document_file.hpp"
 #include "core/formats/zip_package.hpp"
 #include "core/layout/inspect.hpp"
 #include "core/layout/layout.hpp"
@@ -63,29 +61,12 @@ void writeFile(const std::filesystem::path &path, const std::string &bytes) {
 void writeFile(const std::string &path, const std::string &bytes) {
     writeFile(std::filesystem::u8path(path), bytes);
 }
-bool endsWith(std::string text, const std::string &suffix) {
-    for (auto &c : text)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return text.ends_with(suffix);
-}
-struct Opened {
-    wf::DocxImport imported;
-    std::string encoding;
-};
-Opened open(const std::string &path) {
-    const auto bytes = readFile(path);
-    Opened result;
-    if (endsWith(path, ".txt")) {
-        const auto decoded = wf::decodePlainText(bytes);
-        result.encoding = decoded.encoding;
-        wf::Editor editor;
-        editor.replace(decoded.text);
-        result.imported.document = std::move(editor.document);
-    } else if (endsWith(path, ".wfg"))
-        result.imported.document = wf::parseNative(bytes);
-    else
-        result.imported = wf::parseDocx(bytes, wf::pictureToPng);
-    return result;
+wf::DocumentFileImport open(const std::string &path) {
+    const auto extension = std::filesystem::u8path(path).extension().string();
+    const auto *format = wf::documentFormatForExtension(extension);
+    if (!format)
+        throw std::runtime_error("Unsupported document extension: " + extension);
+    return wf::readDocumentFile(format->format, readFile(path), wf::pictureToPng);
 }
 wf::Layout compose(const wf::Document &document) {
     static wf::Shaper shaper(wf::systemFontFiles());
@@ -103,8 +84,7 @@ int roundtrip(const std::string &in, const std::string &out, const std::string &
     std::ostringstream report;
     int status = 0;
     try {
-        auto opened = open(in);
-        const auto &imported = opened.imported;
+        const auto imported = open(in);
         const auto &document = imported.document;
         writeFile(out, wf::serializeDocx(document));
         std::size_t images = 0, tracked = 0, cellParagraphs = 0;
@@ -133,7 +113,8 @@ int roundtrip(const std::string &in, const std::string &out, const std::string &
                << ",\"comments\":" << document.comments.size()
                << ",\"revisions\":" << document.revisions.size() << ",\"trackedRuns\":" << tracked
                << ",\"words\":" << count.words << ",\"pages\":" << pages
-               << ",\"layoutError\":" << json(layoutError) << ",\"encoding\":" << json(opened.encoding)
+               << ",\"layoutError\":" << json(layoutError) << ",\"encoding\":"
+               << json(imported.textFormat ? imported.textFormat->encoding : "")
                << ",\"warnings\":[";
         for (std::size_t i = 0; i < imported.warnings.size(); ++i)
             report << (i ? "," : "") << json(imported.warnings[i]);
@@ -253,7 +234,7 @@ int main(int argc, char **argv) {
             return roundtrip(args[1], args[2], args[3]);
         if (command == "render-pdf" && args.size() == 3) {
             const auto opened = open(args[1]);
-            writeFile(args[2], wf::renderPdf(compose(opened.imported.document)));
+            writeFile(args[2], wf::renderPdf(compose(opened.document)));
             return 0;
         }
         if (command == "render-png" && args.size() >= 3) {
@@ -270,7 +251,7 @@ int main(int argc, char **argv) {
             if (args.size() % 2 == 0)
                 return usage();
             const auto opened = open(args[1]);
-            const auto layout = compose(opened.imported.document);
+            const auto layout = compose(opened.document);
             std::filesystem::create_directories(std::filesystem::u8path(args[2]));
             for (const auto page : pageList(pages, layout.pageCount)) {
                 char name[32];
@@ -282,7 +263,7 @@ int main(int argc, char **argv) {
         }
         if (command == "inspect-layout" && args.size() == 3) {
             const auto opened = open(args[1]);
-            const auto &document = opened.imported.document;
+            const auto &document = opened.document;
             writeFile(args[2], wf::inspectLayoutJson(document, compose(document)));
             return 0;
         }

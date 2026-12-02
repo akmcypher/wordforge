@@ -6,13 +6,13 @@
 #include "apps/desktop/search_bar.hpp"
 #include "apps/desktop/shell.hpp"
 #include "apps/desktop/spelling.hpp"
-#include "core/formats/docx.hpp"
-#include "core/formats/native.hpp"
-#include "core/formats/plain_text.hpp"
+#include "core/formats/document_file.hpp"
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -20,6 +20,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLocale>
 #include <QMenu>
@@ -38,6 +39,19 @@
 #include <memory>
 #include <stdexcept>
 namespace wf {
+namespace {
+QStringList textEncodings() {
+    return {"UTF-8", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE", "windows-1252",
+            "windows-1251", "windows-874", "Shift_JIS", "GB18030", "Big5", "EUC-KR"};
+}
+QString documentOpenFilter() {
+    QStringList patterns;
+    for (const auto &format : documentFormats())
+        patterns.push_back("*." + QString::fromLatin1(format.extension.data(), format.extension.size()));
+    return "Documents (" + patterns.join(' ') + ")";
+}
+}
+
 Document sampleDocument() {
     Document document;
     document.paragraphs.clear();
@@ -141,6 +155,7 @@ void MainWindow::recoverDrafts() {
             // Commit to the view first; failed layout must preserve the abandoned draft.
             view_->setDocument(std::move(document));
             path_.clear();
+            textFormat_.reset();
             dirty_ = true;
             recovery_.write(view_->document());
             abandoned.clear();
@@ -167,57 +182,44 @@ bool MainWindow::confirmDiscard() {
     }
     return result == QMessageBox::Discard;
 }
-void MainWindow::openFile(const QString &path) {
+void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
+    const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
+    if (!format)
+        throw std::runtime_error("Unsupported document extension");
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         throw std::runtime_error(file.errorString().toStdString());
     if (file.size() > 16 * 1024 * 1024)
         throw std::runtime_error("Document exceeds the current 16 MiB file limit");
     const auto bytes = file.readAll();
-    Document document;
-    const auto suffix = QFileInfo(path).suffix().toLower();
-    // Word documents, macro-enabled documents and templates share the DOCX reader and open as
-    // editable copies. Macros are never run or kept.
-    const bool wordFile =
-        suffix == "docx" || suffix == "docm" || suffix == "dotx" || suffix == "dotm";
-    if (suffix == "txt") {
-        // Any common encoding: UTF-8/16/32, Shift_JIS, GB18030, Big5, windows-125x...
-        Editor imported;
-        imported.replace(decodePlainText(bytes.toStdString()).text);
-        document = std::move(imported.document);
-    } else if (wordFile) {
-        auto imported = parseDocx(bytes.toStdString(), pictureToPng);
-        if (suffix == "docm" || suffix == "dotm")
-            imported.warnings.insert(imported.warnings.begin(),
-                                     "Macros are not run and are removed.");
-        if (!imported.warnings.empty()) {
-            QStringList warnings;
-            for (const auto &warning : imported.warnings)
-                warnings.push_back(QString::fromStdString(warning));
-            const auto response = QMessageBox::warning(
-                this, "DOCX import limitations",
-                "Wordforge has limitations with this document:\n\n" +
-                    warnings.join("\n") +
-                    "\n\nOpen an editable copy? The source file stays unchanged.",
-                QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
-            if (response != QMessageBox::Open)
-                return;
-        }
-        document = std::move(imported.document);
-    } else
-        document = parseNative(bytes.toStdString());
-    view_->setDocument(std::move(document));
-    path_ = wordFile ? QString{} : path;
-    dirty_ = wordFile;
+    auto imported = readDocumentFile(format->format, bytes.toStdString(), pictureToPng, textEncoding);
+    if (!imported.warnings.empty()) {
+        QStringList warnings;
+        for (const auto &warning : imported.warnings)
+            warnings.push_back(QString::fromStdString(warning));
+        const auto response = QMessageBox::warning(
+            this, "Document import limitations",
+            "Wordforge has limitations with this document:\n\n" + warnings.join("\n") +
+                "\n\nOpen an editable copy? The source file stays unchanged.",
+            QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (response != QMessageBox::Open)
+            return;
+    }
+    view_->setDocument(std::move(imported.document));
+    textFormat_ = std::move(imported.textFormat);
+    const bool copy = format->opensAsCopy || !imported.warnings.empty();
+    path_ = copy ? QString{} : path;
+    dirty_ = copy;
     clearRecovery();
     updateStatus();
 }
-void MainWindow::saveFile(const QString &path) {
-    const bool plain = QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0;
-    const bool docx = QFileInfo(path).suffix().compare("docx", Qt::CaseInsensitive) == 0;
-    const auto bytes = plain  ? utf8(view_->document().text())
-                       : docx ? serializeDocx(view_->document())
-                              : serializeNative(view_->document());
+void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {
+    const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
+    if (!format || !format->canSave)
+        throw std::runtime_error("This document extension cannot be saved");
+    const PlainTextFormat defaults;
+    const auto &options = textFormat ? *textFormat : textFormat_ ? *textFormat_ : defaults;
+    const auto bytes = writeDocumentFile(format->format, view_->document(), options);
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
@@ -225,11 +227,57 @@ void MainWindow::saveFile(const QString &path) {
         !file.commit())
         throw std::runtime_error("Could not atomically save the document");
     // A text export does not become the authoritative formatted document.
-    if (!plain) {
+    if (format->format != DocumentFormat::PlainText) {
         path_ = path;
         dirty_ = false;
         clearRecovery();
         updateStatus();
+    }
+}
+void MainWindow::exportText() {
+    QDialog dialog(this);
+    dialog.setWindowTitle("Export plain text");
+    QFormLayout layout(&dialog);
+    auto options = textFormat_.value_or(PlainTextFormat{});
+    QComboBox encoding;
+    encoding.addItems(textEncodings());
+    const auto sourceEncoding = QString::fromStdString(options.encoding);
+    if (encoding.findText(sourceEncoding) < 0)
+        encoding.addItem(sourceEncoding);
+    encoding.setCurrentText(sourceEncoding);
+    QComboBox endings;
+    endings.addItems({"Preserve source endings", "LF", "CRLF", "CR"});
+    endings.setCurrentIndex(textFormat_ ? 0 : 1);
+    QCheckBox bom("Write a byte-order mark");
+    bom.setChecked(options.byteOrderMark);
+    const auto updateBom = [&] { bom.setEnabled(encoding.currentText().startsWith("UTF-")); };
+    connect(&encoding, &QComboBox::currentTextChanged, &dialog, updateBom);
+    updateBom();
+    layout.addRow("Encoding", &encoding);
+    layout.addRow("Line endings", &endings);
+    layout.addRow(&bom);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout.addRow(&buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    options.encoding = encoding.currentText().toStdString();
+    options.byteOrderMark = bom.isEnabled() && bom.isChecked();
+    if (endings.currentIndex() != 0) {
+        options.lineEndings.clear();
+        options.newLineEnding = static_cast<TextLineEnding>(endings.currentIndex() - 1);
+    }
+    auto path = QFileDialog::getSaveFileName(this, "Export words without formatting",
+                                             "Document.txt", "Plain text (*.txt)");
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(".txt", Qt::CaseInsensitive))
+        path += ".txt";
+    try {
+        saveFile(path, &options);
+    } catch (const std::exception &error) {
+        showError(QString::fromUtf8(error.what()));
     }
 }
 void MainWindow::save(bool saveAs) {
@@ -313,6 +361,7 @@ void MainWindow::buildUi() {
         if (confirmDiscard()) {
             view_->setDocument({});
             path_.clear();
+            textFormat_.reset();
             dirty_ = false;
             clearRecovery();
             updateStatus();
@@ -323,12 +372,29 @@ void MainWindow::buildUi() {
     connect(open, &QAction::triggered, this, [this] {
         if (!confirmDiscard())
             return;
-        auto path = QFileDialog::getOpenFileName(this, "Open document", {},
-                                                 "Documents (*.wfg *.docx *.docm *.dotx *.dotm *.txt)");
+        const auto path = QFileDialog::getOpenFileName(this, "Open document", {}, documentOpenFilter());
         if (path.isEmpty())
             return;
         try {
             openFile(path);
+        } catch (const std::exception &error) {
+            showError(QString::fromUtf8(error.what()));
+        }
+    });
+    auto *openText = commands->add(named(file->addAction("Open text with encoding…"), "openEncodedText"), "File");
+    connect(openText, &QAction::triggered, this, [this] {
+        if (!confirmDiscard())
+            return;
+        const auto path = QFileDialog::getOpenFileName(this, "Open plain text", {}, "Plain text (*.txt)");
+        if (path.isEmpty())
+            return;
+        bool accepted = false;
+        const auto encoding = QInputDialog::getItem(this, "Text encoding", "Encoding",
+                                                     textEncodings(), 0, true, &accepted);
+        if (!accepted || encoding.trimmed().isEmpty())
+            return;
+        try {
+            openFile(path, encoding.trimmed().toStdString());
         } catch (const std::exception &error) {
             showError(QString::fromUtf8(error.what()));
         }
@@ -358,19 +424,7 @@ void MainWindow::buildUi() {
     });
     auto *text =
         commands->add(named(file->addAction("Export plain &text…"), "exportText"), "File");
-    connect(text, &QAction::triggered, this, [this] {
-        auto path = QFileDialog::getSaveFileName(this, "Export words without formatting",
-                                                 "Document.txt", "UTF-8 text (*.txt)");
-        if (path.isEmpty())
-            return;
-        if (QFileInfo(path).suffix().isEmpty())
-            path += ".txt";
-        try {
-            saveFile(path);
-        } catch (const std::exception &error) {
-            showError(QString::fromUtf8(error.what()));
-        }
-    });
+    connect(text, &QAction::triggered, this, &MainWindow::exportText);
     file->addSeparator();
     auto *printAction =
         commands->add(named(file->addAction("&Print…", QKeySequence::Print), "print"), "File");

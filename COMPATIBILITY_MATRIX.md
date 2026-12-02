@@ -6,6 +6,10 @@ These are capability statements, not production-readiness checkmarks.
 The [0.6.22 compatibility ledger](docs/compat/0.6.22.md) records supported
 formats, import and export direction, and outstanding editing targets.
 
+The 0.6.22 development branch adds explicit TXT encoding selection and
+plain-text export with source encoding, byte-order mark and mixed line endings.
+See the release ledger for conversion limits.
+
 2026-11-19 addition (PR #40, merged in v0.6.9): left/centre/right paragraph tab stops
 and dots through styles, WFG14 and DOCX; TOCs use right-aligned page numbers.
 Custom automatic intervals stay in DOCX settings but display at 36 pt with a warning.

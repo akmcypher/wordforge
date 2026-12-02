@@ -11,6 +11,9 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   `codex/word-fidelity-0622`. The owner requires all 22 compatibility and
   editing targets before release. Track progress in `docs/compat/0.6.22.md`.
   The first table fix removes the shared-cut failure on mixed-spacing rows.
+  The TXT increment adds encoding selection and source line-ending preservation.
+  Add new file adapters through `core/formats/document_file.*`, shared by the
+  desktop editor and fidelity CLI.
   Version 0.6.21 has 514 checksum-verified Word references (114 original, 400 new).
   The PDF comparison has separate counts for completed documents, page-count
   matches and render failures. See PR #85 for the measured scope and remaining

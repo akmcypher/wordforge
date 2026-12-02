@@ -34,6 +34,13 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- The desktop editor and fidelity CLI now share document-format dispatch.
+  TXT supports automatic or explicit encoding on open and preserves the
+  encoding, byte-order mark and line endings on export. Unsupported controls
+  warn on import. Invalid input and unrepresentable output fail without
+  replacing the open document or destination file.
+  All six Windows CTest suites passed, and the original 114 DOCX fixtures
+  round-tripped with zero warnings.
 - Mixed-spacing table rows now paginate each cell at its own line boundaries
   with aligned borders across fragments. One Word fixture went from a render
   error to matching the five-page reference. Exact word placement still

@@ -673,6 +673,28 @@ class DesktopTest : public QObject {
         QApplication::setFont(QFont("Segoe UI", 10));
 #endif
     }
+    void plainTextExportPreservesTheOpenFilesEncodingAndLineEndings() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto source = directory.filePath("source.txt");
+        const QByteArray original("caf\xe9\r\none\rtwo\n");
+        {
+            QFile file(source);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(original), original.size());
+        }
+        wf::MainWindow window;
+        window.openFile(source, "windows-1252");
+        const auto before = window.pageView()->document().text();
+        QVERIFY(before == u"café\none\ntwo\n");
+        QVERIFY_EXCEPTION_THROWN(window.openFile(source, "UTF-8"), std::runtime_error);
+        QVERIFY(window.pageView()->document().text() == before);
+        const auto destination = directory.filePath("copy.txt");
+        window.saveFile(destination);
+        QFile exported(destination);
+        QVERIFY(exported.open(QIODevice::ReadOnly));
+        QCOMPARE(exported.readAll(), original);
+    }
     void periodicRecoveryIsRemovedOnlyAfterFormattedSave() {
         QTemporaryDir directory;
         const QDir recovery(wf::RecoveryFile::directory());
