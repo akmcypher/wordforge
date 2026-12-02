@@ -1,4 +1,5 @@
 #include "core/formats/document_file.hpp"
+#include "core/formats/html.hpp"
 #include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
 #include "core/formats/odt.hpp"
@@ -22,6 +23,8 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Markdown, "markdown", "Markdown", true, false},
     {DocumentFormat::Odt, "odt", "OpenDocument text", true, false},
     {DocumentFormat::Ott, "ott", "OpenDocument template", false, true},
+    {DocumentFormat::Html, "html", "HTML document", false, true},
+    {DocumentFormat::Html, "htm", "HTML document", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -61,6 +64,11 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         auto imported = parseMarkdown(bytes);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
+    case DocumentFormat::Html:
+        return {parseHtml(bytes),
+                {"HTML imports an editable copy of supported text and formatting. Tables, images, "
+                 "local or internal links, and unsupported styles may be omitted or simplified."},
+                {}};
     case DocumentFormat::Odt:
     case DocumentFormat::Ott: {
         auto imported = parseOdt(bytes, format == DocumentFormat::Ott ? OdtKind::Template : OdtKind::Document);
@@ -107,6 +115,7 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeOdt(document);
     case DocumentFormat::Dotx:
     case DocumentFormat::Ott:
+    case DocumentFormat::Html:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

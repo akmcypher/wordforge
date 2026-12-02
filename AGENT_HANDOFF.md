@@ -16,6 +16,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   The TXT increment adds encoding selection and source line-ending preservation.
   Add new file adapters through `core/formats/document_file.*`, shared by the
   desktop editor and fidelity CLI.
+  HTML and HTM now open as editable copies through the same dispatcher. The
+  shared HTML paste converter blocks external resource loads.
   RTF and Markdown use this dispatch for editable import and guarded export.
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports

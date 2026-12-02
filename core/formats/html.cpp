@@ -1,4 +1,4 @@
-#include "apps/desktop/clipboard.hpp"
+#include "core/formats/html.hpp"
 #include <QColor>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -6,8 +6,17 @@
 #include <QTextList>
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 namespace wf {
 namespace {
+class HtmlTextDocument : public QTextDocument {
+  protected:
+    QVariant loadResource(int, const QUrl &) override {
+        // Return a valid empty resource so the application-wide provider is bypassed too.
+        return QByteArray{};
+    }
+};
+
 QString cssColor(std::uint32_t argb) {
     return QColor::fromRgba(argb).name(QColor::HexRgb);
 }
@@ -99,7 +108,7 @@ QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
 }
 
 std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyle &base) {
-    QTextDocument document;
+    HtmlTextDocument document;
     document.setHtml(html);
     std::vector<Paragraph> fragment;
     for (auto block = document.begin(); block.isValid(); block = block.next()) {
@@ -150,8 +159,12 @@ std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyl
             const auto f = piece.charFormat();
             CharacterStyle style = base;
             const auto families = f.fontFamilies().toStringList();
-            if (!families.isEmpty() && !families.front().trimmed().isEmpty())
-                style.family = families.front().trimmed().left(256).toStdString();
+            if (!families.isEmpty()) {
+                const auto family = families.front().trimmed().toUtf8();
+                if (!family.isEmpty() && family.size() <= 256 &&
+                    std::none_of(family.begin(), family.end(), [](unsigned char ch) { return ch < 32; }))
+                    style.family = family.toStdString();
+            }
             if (f.fontPointSize() > 0)
                 style.size = clamp(f.fontPointSize(), 1, 200);
             else if (f.hasProperty(QTextFormat::FontPixelSize))
@@ -199,5 +212,53 @@ std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyl
     while (fragment.size() > 1 && fragment.back().text().empty())
         fragment.pop_back();
     return fragment;
+}
+
+Document parseHtml(std::string_view bytes) {
+    constexpr auto maxHtmlBytes = 4 * 1024 * 1024;
+    constexpr auto maxParagraphs = 50000u;
+    if (bytes.size() > maxHtmlBytes)
+        throw std::invalid_argument("HTML exceeds the 4 MiB import limit");
+    if (bytes.starts_with("\xef\xbb\xbf"))
+        bytes.remove_prefix(3);
+    if (bytes.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("HTML must use UTF-8 encoding");
+    const auto html = QString::fromStdU16String(utf16(std::string(bytes)));
+    Document document;
+    document.paragraphs.clear();
+    for (const auto &block : fragmentFromHtml(html, {})) {
+        Paragraph paragraph;
+        static_cast<ParagraphFormat &>(paragraph) = block;
+        paragraph.style = block.style;
+        paragraph.runs.clear();
+        const auto flush = [&] {
+            if (document.paragraphs.size() == maxParagraphs)
+                throw std::invalid_argument("HTML exceeds the paragraph import limit");
+            if (paragraph.runs.empty())
+                paragraph.runs.push_back({u"", {}});
+            paragraph.id = document.allocateId();
+            document.paragraphs.push_back(paragraph);
+            paragraph.runs.clear();
+        };
+        for (const auto &run : block.runs) {
+            const auto &text = run.text();
+            const auto link = externalLink(run.link) ? run.link : std::string{};
+            for (std::size_t start = 0; start < text.size();) {
+                const auto lineBreak = text.find(u'\n', start);
+                if (lineBreak != start) {
+                    paragraph.runs.push_back({text.substr(start, lineBreak - start), run.style});
+                    paragraph.runs.back().link = link;
+                }
+                if (lineBreak == std::u16string::npos)
+                    break;
+                flush();
+                start = lineBreak + 1;
+            }
+        }
+        flush();
+    }
+    adoptStyles(document);
+    validateDocument(document);
+    return document;
 }
 } // namespace wf

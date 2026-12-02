@@ -1,11 +1,46 @@
 #include "core/formats/native.hpp"
+#include "core/formats/document_file.hpp"
 #include "core/formats/plain_text.hpp"
 #include <unicode/ucnv.h>
 #include "core/formats/zip_package.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 using namespace wf;
+TEST(HtmlFormat, OpensFormattedUtf8AsAnEditableCopy) {
+    const auto *format = documentFormatForExtension(".HTML");
+    ASSERT_NE(format, nullptr);
+    const auto *alias = documentFormatForExtension("htm");
+    ASSERT_NE(alias, nullptr);
+    ASSERT_EQ(format->format, alias->format);
+    EXPECT_TRUE(format->opensAsCopy);
+    EXPECT_FALSE(format->canSave);
+    const auto imported = readDocumentFile(
+        format->format,
+        "<!doctype html><html><body><h1>Heading</h1><p><b>Bold</b> "
+        "<a href='https://example.com/'>Link</a><br>caf\xc3\xa9</p>"
+        "<p><a href='javascript:void(0)'>Plain</a></p></body></html>");
+    EXPECT_EQ(imported.document.text(), u"Heading\nBold Link\ncaf\u00e9\nPlain");
+    ASSERT_EQ(imported.document.paragraphs.size(), 4u);
+    EXPECT_EQ(imported.document.paragraphs[0].style, "Heading1");
+    EXPECT_TRUE(imported.document.paragraphs[1].runs.front().style.bold);
+    EXPECT_TRUE(std::ranges::any_of(imported.document.paragraphs[1].runs, [](const wf::Run &run) {
+        return run.text() == u"Link" && run.link == "https://example.com/";
+    }));
+    EXPECT_TRUE(imported.document.paragraphs[3].runs.front().link.empty());
+    EXPECT_FALSE(imported.warnings.empty());
+    EXPECT_THROW(writeDocumentFile(format->format, imported.document), std::invalid_argument);
+}
+
+TEST(HtmlFormat, RejectsInvalidAndOversizedInputs) {
+    const auto *format = documentFormatForExtension("html");
+    ASSERT_NE(format, nullptr);
+    EXPECT_THROW(readDocumentFile(format->format, "<p>\xff</p>"), std::exception);
+    EXPECT_THROW(readDocumentFile(format->format, std::string(4 * 1024 * 1024 + 1, 'a')),
+                 std::exception);
+}
+
 TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {
     Document document;
     const auto tableId = 9007199254740993ull;

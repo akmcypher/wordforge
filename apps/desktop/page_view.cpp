@@ -1,5 +1,5 @@
 #include "apps/desktop/page_view.hpp"
-#include "apps/desktop/clipboard.hpp"
+#include "core/formats/html.hpp"
 #include "apps/desktop/pictures.hpp"
 #include "apps/desktop/spelling.hpp"
 #include "core/rendering/page_export.hpp"
