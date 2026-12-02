@@ -5,7 +5,7 @@
 #include <span>
 
 namespace wf {
-enum class DocumentFormat { Native, Docx, Docm, Dotx, Dotm, PlainText };
+enum class DocumentFormat { Native, Docx, Docm, Dotx, Dotm, PlainText, Rtf, Markdown };
 
 struct DocumentFormatInfo {
     DocumentFormat format;

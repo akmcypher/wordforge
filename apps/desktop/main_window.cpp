@@ -50,6 +50,10 @@ QString documentOpenFilter() {
         patterns.push_back("*." + QString::fromLatin1(format.extension.data(), format.extension.size()));
     return "Documents (" + patterns.join(' ') + ")";
 }
+QString documentFilter(const DocumentFormatInfo &format) {
+    return QString::fromLatin1(format.name.data(), format.name.size()) + " (*." +
+           QString::fromLatin1(format.extension.data(), format.extension.size()) + ')';
+}
 }
 
 Document sampleDocument() {
@@ -288,19 +292,38 @@ void MainWindow::save(bool saveAs) {
     if (saveAs || path.isEmpty() ||
         QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0) {
         const bool retainDocx = bool(view_->document().docxSource);
-        const auto filters = macroPackage == WordMacroPackage::Document ? "Macro-enabled Word document (*.docm)" :
-            macroPackage == WordMacroPackage::Template ? "Macro-enabled Word template (*.dotm)" :
-            retainDocx ? "Word document (*.docx);;Wordforge document (*.wfg)" :
-                         "Wordforge document (*.wfg);;Word document (*.docx)";
+        QStringList filters;
+        if (macroPackage) {
+            filters.push_back(documentFilter(*documentFormatForExtension(macroSuffix.toStdString())));
+        } else {
+            const auto native = documentFilter(*documentFormatForExtension("wfg"));
+            const auto word = documentFilter(*documentFormatForExtension("docx"));
+            filters = retainDocx ? QStringList{word, native} : QStringList{native, word};
+            for (const auto &format : documentFormats())
+                if (format.canSave && format.format != DocumentFormat::Native &&
+                    format.format != DocumentFormat::Docx && format.format != DocumentFormat::Docm &&
+                    format.format != DocumentFormat::Dotm && format.format != DocumentFormat::PlainText &&
+                    format.extension != "markdown")
+                    filters.push_back(documentFilter(format));
+            if (const auto *current = documentFormatForExtension(QFileInfo(path).suffix().toStdString())) {
+                const auto filter = current->format == DocumentFormat::Markdown
+                    ? documentFilter(*documentFormatForExtension("md")) : documentFilter(*current);
+                if (filters.contains(filter))
+                    selectedFilter = filter;
+            }
+        }
         if (path.isEmpty())
             path = macroPackage ? "Untitled" + macroSuffix : (retainDocx ? "Untitled.docx" : "Untitled.wfg");
         path = QFileDialog::getSaveFileName(
-            this, "Save document", path, filters, &selectedFilter);
+            this, "Save document", path, filters.join(";;"), &selectedFilter);
     }
     if (path.isEmpty())
         return;
-    if (QFileInfo(path).suffix().isEmpty())
-        path += macroPackage ? macroSuffix : (selectedFilter.contains("*.docx") ? ".docx" : ".wfg");
+    if (QFileInfo(path).suffix().isEmpty()) {
+        const auto start = selectedFilter.lastIndexOf("*.");
+        path += start < 0 ? (macroPackage ? macroSuffix : ".wfg")
+                          : selectedFilter.mid(start + 1, selectedFilter.size() - start - 2);
+    }
     try {
         saveFile(path);
     } catch (const std::exception &error) {

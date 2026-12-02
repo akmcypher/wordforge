@@ -752,6 +752,27 @@ class DesktopTest : public QObject {
         QVERIFY(exported.open(QIODevice::ReadOnly));
         QCOMPARE(exported.readAll(), original);
     }
+    void alternateDocumentFormatsOpenEditSaveAndReopen() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        wf::MainWindow source;
+        source.pageView()->setDocument({});
+        source.pageView()->insertText("Editable document");
+        for (const auto *extension : {"rtf", "md", "markdown"}) {
+            const auto original = directory.filePath(QString("source.") + extension);
+            const auto edited = directory.filePath(QString("edited.") + extension);
+            source.saveFile(original);
+            wf::MainWindow working;
+            working.openFile(original);
+            QVERIFY(working.pageView()->document().text() == u"Editable document");
+            QTest::keyClick(working.pageView(), Qt::Key_End, Qt::ControlModifier);
+            working.pageView()->insertText(" changed");
+            working.saveFile(edited);
+            wf::MainWindow reopened;
+            reopened.openFile(edited);
+            QVERIFY(reopened.pageView()->document().text() == u"Editable document changed");
+        }
+    }
     void periodicRecoveryIsRemovedOnlyAfterFormattedSave() {
         QTemporaryDir directory;
         const QDir recovery(wf::RecoveryFile::directory());

@@ -1,5 +1,7 @@
 #include "core/formats/document_file.hpp"
+#include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
+#include "core/formats/rtf.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +16,9 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Dotx, "dotx", "Word template", false, true},
     {DocumentFormat::Dotm, "dotm", "Macro-enabled Word template", true, true},
     {DocumentFormat::PlainText, "txt", "Plain text", true, false},
+    {DocumentFormat::Rtf, "rtf", "Rich Text Format", true, false},
+    {DocumentFormat::Markdown, "md", "Markdown", true, false},
+    {DocumentFormat::Markdown, "markdown", "Markdown", true, false},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -45,6 +50,14 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     switch (format) {
     case DocumentFormat::Native:
         return {parseNative(bytes), {}, {}};
+    case DocumentFormat::Rtf: {
+        auto imported = parseRtf(bytes);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
+    case DocumentFormat::Markdown: {
+        auto imported = parseMarkdown(bytes);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
     case DocumentFormat::PlainText: {
         auto decoded = decodePlainText(bytes, textEncoding);
         Editor editor;
@@ -78,6 +91,10 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeDocx(document, expectedMacroPackage(format));
     case DocumentFormat::PlainText:
         return encodePlainText(document.text(), textFormat);
+    case DocumentFormat::Rtf:
+        return serializeRtf(document);
+    case DocumentFormat::Markdown:
+        return serializeMarkdown(document);
     case DocumentFormat::Dotx:
         throw std::invalid_argument("This format currently supports import only");
     }

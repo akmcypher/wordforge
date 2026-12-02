@@ -4,7 +4,7 @@
 // separate, simplified renderer.
 //
 //   wordforge_roundtrip input output.docx report.json     (the original form: roundtrip)
-//   wordforge_roundtrip roundtrip input output.docx report.json
+//   wordforge_roundtrip roundtrip input output.<format> report.json
 //   wordforge_roundtrip render-pdf input output.pdf
 //   wordforge_roundtrip render-png input output-dir [--dpi 150] [--pages 1-3,5]
 //   wordforge_roundtrip inspect-layout input output.json
@@ -88,10 +88,10 @@ int roundtrip(const std::string &in, const std::string &out, const std::string &
         const auto &document = imported.document;
         const auto suffix = std::filesystem::u8path(out).extension().string();
         const auto *format = wf::documentFormatForExtension(suffix);
-        const auto target = format && (format->format == wf::DocumentFormat::Docm ||
-                                       format->format == wf::DocumentFormat::Dotm)
-                                ? format->format : wf::DocumentFormat::Docx;
-        writeFile(out, wf::writeDocumentFile(target, document));
+        const auto target = format ? format->format : wf::DocumentFormat::Docx;
+        const wf::PlainTextFormat defaults;
+        writeFile(out, wf::writeDocumentFile(target, document,
+                                             imported.textFormat ? *imported.textFormat : defaults));
         std::size_t images = 0, tracked = 0, cellParagraphs = 0;
         for (const auto &paragraph : document.paragraphs) {
             if (paragraph.cell)
@@ -219,7 +219,7 @@ int inspectPackage(const std::string &in, const std::string &out) {
 int usage() {
     std::cerr << "usage:\n"
                  "  wordforge_roundtrip input output.docx report.json\n"
-                 "  wordforge_roundtrip roundtrip input output.docx report.json\n"
+                 "  wordforge_roundtrip roundtrip input output.<format> report.json\n"
                  "  wordforge_roundtrip render-pdf input output.pdf\n"
                  "  wordforge_roundtrip render-png input output-dir [--dpi 150] [--pages 1-3,5]\n"
                  "  wordforge_roundtrip inspect-layout input output.json\n"

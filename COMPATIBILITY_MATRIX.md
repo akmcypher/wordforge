@@ -6,6 +6,9 @@ These are capability statements, not production-readiness checkmarks.
 The [0.6.22 compatibility ledger](docs/compat/0.6.22.md) records supported
 formats, import and export direction, and outstanding editing targets.
 
+RTF and Markdown now have partial import and export coverage in the 0.6.22
+development branch. See the release ledger for the supported subsets.
+
 The 0.6.22 development branch adds explicit TXT encoding selection and
 plain-text export with source encoding, byte-order mark and mixed line endings.
 See the release ledger for conversion limits.

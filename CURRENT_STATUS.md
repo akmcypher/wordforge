@@ -34,6 +34,13 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- RTF and Markdown can be opened, edited and saved from the desktop editor.
+  Unsupported import features report warnings and open as copies. Export
+  refuses unsupported model features before writing to the destination.
+  Word found all 67 expected text lines after RTF-to-DOCX conversion and all
+  four targeted lines after RTF export. Structural limits remain.
+  All six Windows CTest suites passed and 114 original DOCX round-trips
+  completed without warnings.
 - Picture replacement and DPI-based compression are available in Format.
   Both are undoable and preserve the selected picture's size and floating
   placement. Compression only applies if the PNG payload gets smaller.
