@@ -40,10 +40,9 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   before implementation and passed afterward, including first/last page
   navigation and invalid-range rejection. The ODT edit/save/reopen regression
   still passes. See `docs/compat/0.6.23.md` for carried-forward scope.
-- The 0.6.22 checkpoint is committed locally as e9b91c9. Git push is blocked
-  by Windows credential-manager access denied. The connected GitHub commit
-  API cannot set the required author identity, so no remote branch was advanced
-  through it. Neither 0.6.22 nor 0.6.23 has been released by this continuation.
+- All six Windows ARM64 CTest suites passed once filesystem access was restored.
+- The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
+  remain in development.
 
 ## 0.6.22 checkpoint
 
