@@ -3,6 +3,9 @@
 2026-11-13. Starting published baseline: 32b1461. The 0.4 DOCX/handoff commits extend it.
 These are capability statements, not production-readiness checkmarks.
 
+The [0.6.22 compatibility ledger](docs/compat/0.6.22.md) records supported
+formats, import and export direction, and outstanding editing targets.
+
 2026-11-19 addition (PR #40, merged in v0.6.9): left/centre/right paragraph tab stops
 and dots through styles, WFG14 and DOCX; TOCs use right-aligned page numbers.
 Custom automatic intervals stay in DOCX settings but display at 36 pt with a warning.
@@ -86,7 +89,7 @@ directive's production-grade model, layout, interoperability or feature scope.
 | `tables.row-height` | yes | yes | yes | yes | yes | partial | — | automatic, minimum and exact; exact overflow clipped, rows unsplit |
 | `tables.cell-padding` | partial | yes | yes | yes | yes | partial | — | four sides in points, inherited values resolved; unsupported units warn |
 | `tables.vertical-alignment` | partial | yes | yes | yes | yes | partial | — | top, centre and bottom; distributed alignment warns |
-| `tables.row-splitting` | yes | yes | partial | yes | yes | partial | — | ordinary rows can continue; exact and vertically merged rows stay together |
+| `tables.row-splitting` | yes | yes | partial | yes | yes | partial | — | ordinary rows can continue across each cell's line boundaries; exact and vertically merged rows stay together |
 | `tables.repeating-headers` | yes | yes | partial | yes | yes | partial | — | leading header rows repeat and retain their source text |
 | `pictures.inline` | yes | yes | yes | yes | yes | ? | — | stored as PNG |
 | `pictures.floating` | partial | partial | partial | partial | partial | partial | — | explicit offsets and basic body square, top/bottom and overlay modes; other anchors display inline and retain the source package |

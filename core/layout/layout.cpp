@@ -981,6 +981,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 std::size_t first = 0, last = 0;
                 bool seen = false;
                 std::optional<double> previousAfter;
+                std::size_t nextLine = 0, fragmentLast = 0;
+                double from = 0, fragmentEnd = 0;
             };
             std::map<std::pair<std::size_t, std::size_t>, Box> boxes;
             std::vector<NoteBlock> groupNotes;
@@ -1107,62 +1109,60 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             const bool needsFragments = canSplit && !groupFits();
             if (!needsFragments)
                 addNotes(groupNotes);
-            // A fragment ends only between whole lines in every cell. All cells
-            // share that cut, including empty cells, so borders and hit targets
-            // remain aligned. Vertically merged groups keep their existing path.
+            // Each cell breaks at its own line boundary. The cells share the
+            // tallest fragment's rectangle height so their borders stay aligned.
             if (needsFragments) {
-                double from = 0;
-                while (from < groupHeight) {
-                    const double topInset = from > 0 ? rowTop.front() : 0;
-                    const double capacity = page.height - page.marginBottom - y - notesHeight - topInset;
-                    double to = std::min(groupHeight, from + capacity);
-                    if (to < groupHeight)
-                        to -= rowBottom.front();
+                constexpr double epsilon = 1e-7;
+                const double bottomInset = rowBottom.front();
+                const double contentEnd = groupHeight - bottomInset;
+                bool continuation = false;
+                for (;;) {
+                    const double topInset = continuation ? rowTop.front() : 0;
+                    const double pageBottom = page.height - page.marginBottom;
+                    const double available = pageBottom - y - notesHeight - topInset - bottomInset;
+                    double capacity = available;
                     std::vector<NoteBlock> fragmentNotes;
-                    // Moving a cut before one cell's line can intersect a line in
-                    // another cell, so compute the monotonically decreasing cut.
-                    for (bool changed = true; changed;) {
-                        changed = false;
-                        for (const auto &[key, box] : boxes)
-                            for (const auto &line : box.lines) {
-                                const double top = line.baseline - line.shaped.ascent;
-                                if (top < to - 1e-7 && top + line.height > to + 1e-7 &&
-                                    top >= from - 1e-7) {
-                                    to = top;
-                                    changed = true;
-                                }
-                            }
+                    double used = 0;
+                    bool hasLine = false, more = false;
+                    for (;;) {
                         fragmentNotes.clear();
-                        double firstNoteTop = to;
-                        for (const auto &[key, box] : boxes)
-                            for (const auto &line : box.lines) {
+                        used = 0;
+                        hasLine = more = false;
+                        double firstNoteTop = capacity;
+                        for (auto &[key, box] : boxes) {
+                            box.fragmentEnd = std::min(contentEnd, box.from + std::max(0.0, capacity));
+                            box.fragmentLast = box.nextLine;
+                            while (box.fragmentLast < box.lines.size()) {
+                                const auto &line = box.lines[box.fragmentLast];
                                 const double top = line.baseline - line.shaped.ascent;
-                                if (top >= from - 1e-7 && top + line.height <= to + 1e-7) {
-                                    for (auto &block : notesIn(document.paragraphs[line.paragraph],
-                                            firstNotes.at(line.paragraph), line.start, line.end)) {
-                                        firstNoteTop = std::min(firstNoteTop, top);
-                                        fragmentNotes.push_back(std::move(block));
-                                    }
+                                if (top + line.height > box.fragmentEnd + epsilon) {
+                                    box.fragmentEnd = std::max(box.from, std::min(box.fragmentEnd, top));
+                                    break;
+                                }
+                                ++box.fragmentLast;
+                            }
+                            for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
+                                const auto &line = box.lines[i];
+                                for (auto &block : notesIn(document.paragraphs[line.paragraph],
+                                        firstNotes.at(line.paragraph), line.start, line.end)) {
+                                    firstNoteTop = std::min(firstNoteTop,
+                                        line.baseline - line.shaped.ascent - box.from);
+                                    fragmentNotes.push_back(std::move(block));
                                 }
                             }
+                            used = std::max(used, box.fragmentEnd - box.from);
+                            hasLine = hasLine || box.fragmentLast > box.nextLine;
+                            more = more || box.fragmentEnd < contentEnd - epsilon;
+                        }
                         const double required = notesNeed(fragmentNotes);
-                        const double endWithNotes = sectionBottom + notesHeight + required >
-                            page.height - page.marginBottom ? firstNoteTop : from + capacity - required;
-                        const double withNotes = endWithNotes >= groupHeight ? groupHeight :
-                            endWithNotes - rowBottom.front();
-                        if (withNotes < to - 1e-7) {
-                            to = withNotes;
-                            changed = true;
-                        }
+                        double room = available - required;
+                        if (sectionBottom + notesHeight + required > pageBottom)
+                            room = std::min(room, firstNoteTop);
+                        if (room >= capacity - epsilon)
+                            break;
+                        capacity = room;
                     }
-                    bool hasLine = false;
-                    for (const auto &[key, box] : boxes)
-                        for (const auto &line : box.lines) {
-                            const double top = line.baseline - line.shaped.ascent;
-                            if (top >= from - 1e-7 && top + line.height <= to + 1e-7)
-                                hasLine = true;
-                        }
-                    if (to <= from + 1e-7 || (!hasLine && to < groupHeight)) {
+                    if (used <= epsilon || (!hasLine && more)) {
                         if (pendingHeader) {
                             result.cells.resize(pendingHeader->cells);
                             result.lines.resize(pendingHeader->lines);
@@ -1179,9 +1179,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     }
                     pendingHeader.reset();
                     addNotes(fragmentNotes);
-                    const double fragmentHeight = to - from + topInset +
-                        (to < groupHeight ? rowBottom.front() : 0);
-                    for (const auto &[key, box] : boxes) {
+                    const double fragmentHeight = used + topInset + bottomInset;
+                    for (auto &[key, box] : boxes) {
                         const auto fragment = result.cells.size();
                         result.cells.push_back({columnLeft() + edges[box.column], y,
                             edges[box.column + box.columns] - edges[box.column], fragmentHeight,
@@ -1192,23 +1191,24 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                              table.borderAt(box.row, box.column, CellSide::Left),
                              table.borderAt(box.row, box.column, CellSide::DiagonalDown),
                              table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
-                        for (auto line : box.lines) {
-                            const double top = line.baseline - line.shaped.ascent;
-                            if (top < from - 1e-7 || top + line.height > to + 1e-7)
-                                continue;
+                        for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
+                            auto line = box.lines[i];
                             line.page = pageIndex;
                             line.box = fragment;
                             line.x += columnLeft();
                             line.markerX += columnLeft();
-                            line.baseline += y - from + topInset;
+                            line.baseline += y - box.from + topInset;
                             result.lines.push_back(std::move(line));
                         }
+                        box.nextLine = box.fragmentLast;
+                        box.from = box.fragmentEnd;
                     }
                     y += fragmentHeight;
                     sectionBottom = std::max(sectionBottom, y);
-                    from = to;
-                    if (from < groupHeight)
-                        advanceTable();
+                    if (!more)
+                        break;
+                    continuation = true;
+                    advanceTable();
                 }
             } else {
             for (auto &[key, box] : boxes) {

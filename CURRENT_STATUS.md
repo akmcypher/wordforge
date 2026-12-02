@@ -26,13 +26,22 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.20 | bd22e17 | Published 2026-12-01 with tag v0.6.20 |
-| Snap edge (amd64 118 / arm64 117) | 0.6.20-preview | bd22e17 | Publication run 46586637097 passed |
-| Snap stable (amd64 118 / arm64 117) | 0.6.20-preview | bd22e17 | Verified promotion run 46618794926 |
+| GitHub release (Windows x64/ARM64) | 0.6.21 | 87a7d33 | Published 2026-12-02 with tag v0.6.21 |
+| Snap edge (amd64 122 / arm64 121) | 0.6.21-preview | 87a7d33 | Publication run 46867565133 passed |
+| Snap stable (amd64 122 / arm64 121) | 0.6.21-preview | 87a7d33 | Verified promotion run 46870715476 |
 
-Published channels read WFG1–22. Release notes are in `docs/releases/v0.6.20.md`.
+Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.md`.
 
-## Next increment in development
+## 0.6.22 in development
+
+- Mixed-spacing table rows now paginate each cell at its own line boundaries
+  with aligned borders across fragments. One Word fixture went from a render
+  error to matching the five-page reference. Exact word placement still
+  differs. See `docs/evidence/2026-12-02-mixed-spacing-table-rows.md`.
+- The [0.6.22 compatibility ledger](docs/compat/0.6.22.md) tracks the full
+  release scope and its current evidence.
+
+## In 0.6.21
 
 - Ordinary table rows can continue onto later pages and leading headers repeat.
   DOCX and WFG23 represent the row and header properties. Five controlled Word

@@ -8,18 +8,19 @@ from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
-def paragraph(text):
-    return ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" '
+def paragraph(text, pitch=240):
+    return (f'<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{pitch}" '
             'w:lineRule="auto"/><w:widowControl w:val="0"/></w:pPr>'
             '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'
             '<w:sz w:val="24"/></w:rPr><w:t xml:space="preserve">'
             + escape(text) + '</w:t></w:r></w:p>')
 
 
-def row(left, right, header=False, cant_split=False):
+def row(left, right, header=False, cant_split=False, right_pitch=240):
     props = ('<w:tblHeader/>' if header else '') + ('<w:cantSplit/>' if cant_split else '')
     cells = ''.join('<w:tc><w:tcPr><w:tcW w:w="2520" w:type="dxa"/></w:tcPr>'
-                    + paragraph(text) + '</w:tc>' for text in (left, right))
+                    + paragraph(text, pitch) + '</w:tc>'
+                    for text, pitch in ((left, 240), (right, right_pitch)))
     return '<w:tr><w:trPr>' + props + '</w:trPr>' + cells + '</w:tr>'
 
 
@@ -54,9 +55,14 @@ def write(path, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--mixed-pitch', action='store_true')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     text = ' '.join(f'word{i:03d}' for i in range(90))
+    if args.mixed_pitch:
+        write(args.out / 'mixed-pitch.docx',
+              [row(text, ' '.join(f'item{i:03d}' for i in range(90)), right_pitch=324)])
+        return
     write(args.out / 'tall-row.docx', [row(text, 'Short cell.')])
     write(args.out / 'staggered-cells.docx', [row(text, ' '.join(f'item{i}' for i in range(70)))])
     headers = [row('First header', 'Column two', header=True),

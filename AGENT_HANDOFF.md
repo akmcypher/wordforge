@@ -6,13 +6,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- Published 0.6.20 supports WFG1–22. Snap stable is 0.6.20-preview, amd64 118
-  and arm64 117, verified by run 46618794926. Feature work is on
-  `codex/word-pagination-0621`. Its priority is row splitting, repeated table
-  headers, floating images with wrapping, unsupported DOCX preservation and
-  at least 500 documents with verified Microsoft Word references. See the
-  current status and `docs/evidence/2026-12-02-table-pagination.md`.
-  The branch has 514 checksum-verified Word references (114 original, 400 new).
+- Published 0.6.21 supports WFG1–23. Snap stable is 0.6.21-preview, amd64 122
+  and arm64 121, verified by run 46870715476. Development for 0.6.22 is on
+  `codex/word-fidelity-0622`. The owner requires all 22 compatibility and
+  editing targets before release. Track progress in `docs/compat/0.6.22.md`.
+  The first table fix removes the shared-cut failure on mixed-spacing rows.
+  Version 0.6.21 has 514 checksum-verified Word references (114 original, 400 new).
   The PDF comparison has separate counts for completed documents, page-count
   matches and render failures. See PR #85 for the measured scope and remaining
   gaps in placement and edit coverage.

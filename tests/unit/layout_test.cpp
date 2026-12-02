@@ -870,6 +870,65 @@ TEST(TablePagination, TallRowsSplitWithoutLosingTextOrHitTargets) {
     }
 }
 
+TEST(TablePagination, MixedLineSpacingLetsBothCellsUseTheFirstPage) {
+    Editor editor;
+    editor.document.page = PageStyle::uniform(300, 200, 20);
+    editor.insertTable(1, 2);
+    editor.replace(std::u16string(500, u'W'));
+    editor.nextCell();
+    editor.replace(std::u16string(500, u'W'));
+    editor.document.paragraphs.edit(1).lineSpacing = 1.35;
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_GT(layout.pageCount, 1u);
+    for (std::size_t cell = 0; cell < 2; ++cell) {
+        std::size_t end = 0, firstPageLines = 0;
+        for (const auto &line : layout.lines) {
+            if (line.paragraph != cell) continue;
+            EXPECT_EQ(line.start, end);
+            end = line.end;
+            if (line.page == 0)
+                ++firstPageLines;
+            ASSERT_LT(line.box, layout.cells.size());
+            const auto &box = layout.cells[line.box];
+            EXPECT_EQ(box.page, line.page);
+            EXPECT_GE(line.baseline - line.shaped.ascent, box.y - 0.001);
+            EXPECT_LE(line.baseline - line.shaped.ascent + line.height,
+                      box.y + box.height + 0.001);
+        }
+        EXPECT_EQ(end, 500u);
+        EXPECT_GE(firstPageLines, 7u) << "cell " << cell;
+    }
+}
+
+TEST(TablePagination, SplitRowReservesSpaceForItsFootnoteOnce) {
+    Editor editor;
+    editor.document.page = PageStyle::uniform(300, 200, 20);
+    editor.insertTable(1, 2);
+    editor.replace(std::u16string(500, u'W'));
+    editor.nextCell();
+    editor.replace(std::u16string(80, u'W'));
+    editor.insertFootnote(u"One note belonging to the second cell.");
+    editor.replace(std::u16string(200, u'W'));
+    editor.document.paragraphs.edit(1).lineSpacing = 1.35;
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_EQ(layout.noteSeparators.size(), 1u);
+    const auto [notePage, separator] = layout.noteSeparators.front();
+    std::size_t markers = 0;
+    for (const auto &line : layout.lines)
+        if (line.paragraph == 1 && line.start <= 80 && 80 < line.end) {
+            ++markers;
+            EXPECT_EQ(line.page, notePage);
+        }
+    EXPECT_EQ(markers, 1u);
+    for (const auto &cell : layout.cells)
+        if (cell.page == notePage)
+            EXPECT_LE(cell.y + cell.height, separator + 0.001);
+}
+
 TEST(TablePagination, RepeatedHeadersRemainLinkedToTheirSource) {
     Editor e;
     e.document.page = PageStyle::uniform(300, 200, 20);
