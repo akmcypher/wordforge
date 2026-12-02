@@ -41,11 +41,15 @@ Published channels read WFG1–22. Release notes are in `docs/releases/v0.6.20.m
 - Detected opaque DOCX content can survive unchanged export byte for byte. A
   controlled edit to uniquely mapped plain text preserves the opaque payloads
   and relationships. Tests cover exact saves, a safe edit, rejected ambiguous
-  edits and undo. Word reopening and broader edit coverage remain pending.
+  edits and undo. Microsoft Word reopened the source and controlled edit and
+  exported four pages for each. Broader edit coverage and automated repair-prompt
+  detection remain open. See `docs/evidence/2026-12-02-opaque-docx-preservation.md`.
 - The expanded corpus adds 400 inputs across 20 scenario families. Word
-  16.0.20625 produced 396 checksum-verified references, for 510 including the
-  original 114. Four Word export failures were excluded from the count.
-  Expanded candidate measurements and floating image work remain in development.
+  16.0.20625 produced 396 checksum-verified references on the first pass and
+  four on retry. There are now 514 verified references including the original 114.
+- Floating pictures have basic body wrapping and an editable placement command.
+  Word comparisons show remaining line breaking and pagination differences.
+  See `docs/evidence/2026-12-02-floating-pictures.md`.
 
 ## In 0.6.20
 

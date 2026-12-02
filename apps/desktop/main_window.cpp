@@ -196,7 +196,7 @@ void MainWindow::openFile(const QString &path) {
                 warnings.push_back(QString::fromStdString(warning));
             const auto response = QMessageBox::warning(
                 this, "DOCX import limitations",
-                "This document contains features Wordforge cannot preserve:\n\n" +
+                "Wordforge has limitations with this document:\n\n" +
                     warnings.join("\n") +
                     "\n\nOpen an editable copy? The source file stays unchanged.",
                 QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
@@ -236,10 +236,14 @@ void MainWindow::save(bool saveAs) {
     auto path = path_;
     QString selectedFilter;
     if (saveAs || path.isEmpty() ||
-        QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0)
+        QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0) {
+        const bool retainDocx = bool(view_->document().docxSource);
+        const auto filters = retainDocx ? "Word document (*.docx);;Wordforge document (*.wfg)" :
+            "Wordforge document (*.wfg);;Word document (*.docx)";
         path = QFileDialog::getSaveFileName(
-            this, "Save document", path.isEmpty() ? "Untitled.wfg" : path,
-            "Wordforge document (*.wfg);;Word document (*.docx)", &selectedFilter);
+            this, "Save document", path.isEmpty() ? (retainDocx ? "Untitled.docx" : "Untitled.wfg") : path,
+            filters, &selectedFilter);
+    }
     if (path.isEmpty())
         return;
     if (QFileInfo(path).suffix().isEmpty())
@@ -453,6 +457,7 @@ void MainWindow::buildUi() {
           "removeCharacterStyle"});
     format->addSeparator();
     format->addAction(commands->get("pictureSize"));
+    format->addAction(commands->get("picturePlacement"));
     fill(format->addMenu("Table"), {"tableRowAbove", "tableRowBelow", "tableColumnLeft",
                                     "tableColumnRight", "", "tableDeleteRow",
                                     "tableDeleteColumn", "tableDelete", "", "tableMerge",

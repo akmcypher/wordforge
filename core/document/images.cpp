@@ -206,6 +206,8 @@ void Editor::setImagePlacement(std::optional<FloatingImage> placement) {
         const auto location = selected(editor);
         if (!location)
             throw std::invalid_argument("Select a picture first");
+        if (placement && editor.document.paragraphs[location->first].cell)
+            throw std::invalid_argument("Floating pictures require a body paragraph");
         const auto &old = editor.document.paragraphs[location->first].runs[location->second];
         auto image = *old.image();
         if (image.floating == placement)

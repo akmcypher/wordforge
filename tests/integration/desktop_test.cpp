@@ -475,6 +475,32 @@ class DesktopTest : public QObject {
         QCOMPARE(window.pageView()->selectedImage()->width, 72.0);
         QCOMPARE(window.pageView()->selectedImage()->height, 36.0);
     }
+    void picturePlacementDialogAppliesSquareWrapAndUndoesTogether() {
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        const auto path = QString::fromStdString(
+            (std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures/red-blue.png")
+                .string());
+        QVERIFY(view->insertPicture(path));
+        auto *action = window.findChild<QAction *>("picturePlacementAction");
+        QVERIFY(action && action->isEnabled());
+        QTimer::singleShot(0, &window, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                if (auto *mode = dialog->findChild<QComboBox *>("pictureWrapMode")) {
+                    mode->setCurrentIndex(1);
+                    dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+                } else {
+                    dialog->reject();
+                }
+            }
+        });
+        action->trigger();
+        QVERIFY(view->selectedImage()->floating);
+        QCOMPARE(view->selectedImage()->floating->wrap, wf::ImageWrap::Square);
+        view->undo();
+        QVERIFY(view->selectedImage());
+        QVERIFY(!view->selectedImage()->floating);
+    }
     void invalidPictureInputAndResizeLeaveTheDocumentUnchanged() {
         wf::PageView view;
         view.insertText("keep this text");

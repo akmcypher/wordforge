@@ -333,6 +333,44 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
                     json.number(run.image->height);
                     json.out << '}';
                 }
+        for (const auto &box : layout.floatingImages) {
+            json.out << (count++ ? "," : "") << '{';
+            json.key("page");
+            json.out << box.page << ',';
+            json.key("paragraph");
+            const auto position = document.resolve(box.anchor);
+            if (position) json.out << position->paragraph;
+            else json.out << "null";
+            json.out << ',';
+            json.key("x");
+            json.number(box.x);
+            json.out << ',';
+            json.key("y");
+            json.number(box.y);
+            json.out << ',';
+            json.key("width");
+            json.number(box.image.width);
+            json.out << ',';
+            json.key("height");
+            json.number(box.image.height);
+            json.out << ',';
+            json.key("floating");
+            json.out << "true}";
+        }
+    }
+    json.out << "],";
+    json.key("unresolvedImages");
+    json.out << '[';
+    for (std::size_t i = 0; i < layout.unresolvedImages.size(); ++i) {
+        const auto &issue = layout.unresolvedImages[i];
+        json.out << (i ? "," : "") << '{';
+        json.key("paragraphId");
+        json.out << issue.anchor.paragraphId << ',';
+        json.key("offset");
+        json.out << issue.anchor.offset << ',';
+        json.key("reason");
+        json.string(issue.reason);
+        json.out << '}';
     }
     json.out << "],";
     json.key("furniture");

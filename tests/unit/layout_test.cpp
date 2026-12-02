@@ -650,8 +650,10 @@ TEST(Layout, TableCellsWrapHitTestAndPaginateAsWholeRows) {
         EXPECT_EQ(layout.caret({row * 2, 0}).page, layout.caret({1 + row * 2, 0}).page);
     e.selection = {{0, 0}, {0, 0}};
     e.setRowAllowSplit(false);
-    e.replace(std::u16string(4000, u'X'));
-    EXPECT_THROW(engine.compose(e.document), std::runtime_error);
+    e.replace(std::u16string(600, u'X'));
+    ASSERT_NO_THROW(layout = engine.compose(e.document));
+    EXPECT_GT(layout.caret({0, 600}).page, layout.caret({0, 0}).page);
+    EXPECT_TRUE(e.document.tables[0].rowCantSplit[0]);
 }
 TEST(Layout, NumberedListsInsideCellsRestartAtOnePerCell) {
     Shaper shaper(systemFontFiles());

@@ -834,7 +834,7 @@ TEST(Docx, ImportsPicturesConvertingOtherFormatsAndFittingThePage) {
                            [&](const auto &warning) { return warning.find(text) != std::string::npos; });
     };
     EXPECT_TRUE(warned(withoutConverter, "unsupported format"));
-    EXPECT_TRUE(warned(withoutConverter, "Floating pictures"));
+    EXPECT_TRUE(warned(withoutConverter, "Unsupported floating picture positioning"));
 
     // With a converter (the desktop uses Qt) the second picture is kept too.
     int conversions = 0;
@@ -848,6 +848,8 @@ TEST(Docx, ImportsPicturesConvertingOtherFormatsAndFittingThePage) {
     const auto &last = converted.document.paragraphs[0].runs.back();
     ASSERT_NE(last.image(), nullptr);
     EXPECT_EQ(last.image()->width, 72); // one inch, fits
+    EXPECT_FALSE(last.image()->floating);
+    EXPECT_EQ(serializeDocx(converted.document), bytes);
     EXPECT_NO_THROW(validateDocument(converted.document));
 }
 

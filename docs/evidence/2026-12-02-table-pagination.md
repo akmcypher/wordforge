@@ -28,6 +28,10 @@ broader Word coverage. No round-trip certification is claimed.
 
 The separate expansion generated 400 inputs across 20 families with
 `expand_word_corpus.py`. Word produced 396 expanded references that passed
-checksum verification, plus the existing 114. Four inputs failed during Word
-automation and were excluded. The verified reference count is 510. Expanded
-Wordforge PDF comparison runs are still pending.
+checksum verification on the first pass and four on retry, for 514 verified
+references including the original 114. The first integrated candidate rendered
+484 of the 514 and matched Word's page count in 404. All 30 render failures
+involved a row taller than the page. In Word, an ordinary row with a split
+restriction starts on a fresh page and can still split if it exceeds the full
+page. The follow-up implements that behavior for ordinary non-exact rows and
+adds a regression test.

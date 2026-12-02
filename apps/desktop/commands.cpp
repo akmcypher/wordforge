@@ -26,6 +26,72 @@
 #include <cmath>
 namespace wf {
 namespace {
+void picturePlacementDialog(PageView *view, QWidget *parent) {
+    const auto image = view->selectedImage();
+    if (!image)
+        return;
+    const auto original = image->floating;
+    auto placement = original.value_or(FloatingImage{});
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Picture placement");
+    dialog.setObjectName("picturePlacementDialog");
+    auto *form = new QFormLayout(&dialog);
+    auto *mode = new QComboBox;
+    mode->setObjectName("pictureWrapMode");
+    mode->addItems({"In line with text", "Square wrap", "Top and bottom wrap",
+                    "In front of text", "Behind text"});
+    mode->setCurrentIndex(!original ? 0 : placement.behindText ? 4 :
+        placement.wrap == ImageWrap::Square ? 1 : placement.wrap == ImageWrap::TopBottom ? 2 : 3);
+    form->addRow("Layout", mode);
+    auto *horizontal = new QComboBox;
+    horizontal->addItems({"Page", "Margin", "Column"});
+    horizontal->setCurrentIndex(static_cast<int>(placement.horizontal));
+    form->addRow("Horizontal origin", horizontal);
+    auto *vertical = new QComboBox;
+    vertical->addItems({"Page", "Margin", "Paragraph"});
+    vertical->setCurrentIndex(static_cast<int>(placement.vertical));
+    form->addRow("Vertical origin", vertical);
+    auto offset = [&](const QString &label, double value) {
+        auto *spin = new QDoubleSpinBox;
+        spin->setDecimals(2);
+        spin->setRange(-2880, 2880);
+        spin->setSuffix(" pt");
+        spin->setValue(value);
+        form->addRow(label, spin);
+        return spin;
+    };
+    auto *x = offset("Horizontal offset", placement.x);
+    auto *y = offset("Vertical offset", placement.y);
+    auto sync = [&] {
+        for (QWidget *widget : std::array<QWidget *, 4>{horizontal, vertical, x, y})
+            widget->setEnabled(mode->currentIndex() != 0);
+    };
+    QObject::connect(mode, &QComboBox::currentIndexChanged, &dialog, sync);
+    sync();
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    const double initialX = x->value(), initialY = y->value();
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const int choice = mode->currentIndex();
+        std::optional<FloatingImage> chosen;
+        if (choice != 0) {
+            placement.horizontal = static_cast<ImageHorizontalOrigin>(horizontal->currentIndex());
+            placement.vertical = static_cast<ImageVerticalOrigin>(vertical->currentIndex());
+            if (x->value() != initialX) placement.x = x->value();
+            if (y->value() != initialY) placement.y = y->value();
+            placement.wrap = choice == 1 ? ImageWrap::Square :
+                choice == 2 ? ImageWrap::TopBottom : ImageWrap::None;
+            placement.behindText = choice == 4;
+            chosen = placement;
+        }
+        if (chosen == original || view->setPicturePlacement(chosen))
+            dialog.accept();
+    });
+    dialog.exec();
+    view->setFocus();
+}
+
 // The style of the paragraph holding the caret.
 // The style Rename/Delete act on: the character style of the text at the caret if it
 // has one, otherwise the caret paragraph's style.
@@ -800,6 +866,8 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     create("picture", "Picture…", "Insert", [this, view] { insertPictureDialog(view, window_); });
     create("pictureSize", "Picture size…", "Format",
            [this, view] { pictureSizeDialog(view, window_); });
+    create("picturePlacement", "Picture placement…", "Format",
+           [this, view] { picturePlacementDialog(view, window_); });
 
     // Tables. Structural commands are enabled only with the caret in a table.
     create("table", "Table…", "Insert", [this, view] { insertTableDialog(view, window_); })
@@ -1033,6 +1101,7 @@ void Commands::sync() {
                          54 &&
                      p.indentLeft < 360);
     get("pictureSize")->setEnabled(view_->selectedImage().has_value());
+    get("picturePlacement")->setEnabled(view_->selectedImage().has_value());
     get("editFootnote")->setEnabled(view_->selectedFootnote().has_value());
     get("updateTableOfContents")->setEnabled(view_->hasTableOfContents());
     {

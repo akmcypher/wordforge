@@ -67,8 +67,8 @@
      "note": "leading header rows repeat and retain their source text", "evidence": "docs/evidence/2026-12-02-table-pagination.md"},
     {"id": "pictures.inline", "area": "Pictures", "ooxml": "wp:inline, a:blip", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no",
      "note": "stored as PNG"},
-    {"id": "pictures.floating", "area": "Pictures", "ooxml": "wp:anchor", "parsed": "partial", "in_model": "partial", "rendered": "partial", "editable": "no", "exported": "no", "word_verified": "no", "roundtrip_certified": "no",
-     "note": "the picture is kept and placed inline; its position and wrapping are lost"},
+    {"id": "pictures.floating", "area": "Pictures", "ooxml": "wp:anchor", "parsed": "partial", "in_model": "partial", "rendered": "partial", "editable": "partial", "exported": "partial", "word_verified": "partial", "roundtrip_certified": "no",
+     "note": "explicit offsets and basic body square, top/bottom and overlay modes; other anchors display inline and retain the source package", "evidence": "docs/evidence/2026-12-02-floating-pictures.md"},
     {"id": "sections", "area": "Sections", "ooxml": "w:sectPr", "parsed": "yes", "in_model": "yes", "rendered": "yes", "editable": "yes", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no",
      "note": "size, orientation, four margins, equal columns, next-page and continuous starts; balanced columns, per-section headers and header distance not kept"},
     {"id": "headers-footers", "area": "Sections", "ooxml": "w:headerReference, w:footerReference, w:titlePg, w:evenAndOddHeaders", "parsed": "partial", "in_model": "partial", "rendered": "partial", "editable": "partial", "exported": "partial", "word_verified": "unverified", "roundtrip_certified": "no",
@@ -89,7 +89,7 @@
     {"id": "package.preserved-parts", "area": "Package", "ooxml": "docProps, theme, settings, fontTable, webSettings, customXml", "parsed": "yes", "in_model": "partial", "rendered": "no", "editable": "no", "exported": "yes", "word_verified": "unverified", "roundtrip_certified": "no",
      "note": "supported package parts kept byte for byte; Track Changes settings may be rewritten"},
     {"id": "package.unsupported-content", "area": "Package", "ooxml": "opaque parts and body elements", "parsed": "partial", "in_model": "partial", "rendered": "no", "editable": "no", "exported": "partial", "word_verified": "unverified", "roundtrip_certified": "no",
-     "note": "detected opaque content retains its original package for unchanged DOCX export and a narrowly verified text edit"},
+     "note": "detected opaque content retains its original package for unchanged DOCX export and a narrowly verified text edit; both versions reopened in Word for one content-control fixture", "evidence": "docs/evidence/2026-12-02-opaque-docx-preservation.md"},
     {"id": "render.pdf-page-size", "area": "Rendering", "ooxml": "w:pgSz", "parsed": "yes", "in_model": "yes", "rendered": "partial", "editable": "yes", "exported": "yes", "word_verified": "partial", "roundtrip_certified": "no",
      "note": "Wordforge's PDF MediaBox is whole points (595 x 842 for A4; Word 595.32 x 841.92); layout uses the exact size"}
   ]

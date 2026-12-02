@@ -12,6 +12,10 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   headers, floating images with wrapping, unsupported DOCX preservation and
   at least 500 documents with verified Microsoft Word references. See the
   current status and `docs/evidence/2026-12-02-table-pagination.md`.
+  The branch has 514 checksum-verified Word references (114 original, 400 new).
+  The PDF comparison has separate counts for completed documents, page-count
+  matches and render failures. See PR #85 for the measured scope and remaining
+  gaps in placement and edit coverage.
 
 - `main` holds everything through PR #80 (release 0.6.16, then the Word fidelity framework
   and its first fixes, published as 0.6.17):
@@ -29,7 +33,9 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
   Release 0.6.20 added WFG22 for table geometry and reads WFG1–22. Only
   documents needing the new geometry use WFG22. The table pagination work
-  uses WFG23 for leading headers and row split restrictions.
+  uses WFG23 for leading headers, row split restrictions and floating-picture
+  placement. Opaque DOCX content uses its original package for guarded DOCX
+  export.
 - Since 0.6.15: `PageStyle` has `marginTop/Bottom/Left/Right` (no single `margin`); use
   `contentWidth()`/`contentHeight()`, `setMargins()` and `PageStyle::uniform()`, never
   brace-initialise a `PageStyle` with a third value.

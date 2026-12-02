@@ -1741,11 +1741,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     auto readPicture = [&](pugi::xml_node drawing,
                            const CharacterStyle &style) -> std::optional<Run> {
         auto frame = childIn(drawing, "inline", placementNs);
-        if (!frame) {
+        if (!frame)
             frame = childIn(drawing, "anchor", placementNs);
-            if (frame)
-                warn(warnings, "Floating pictures retain supported placement metadata; wrapping preview is limited for backward and table-cell anchors.");
-        }
         std::optional<FloatingImage> placement;
         if (frame && local(frame.name()) == "anchor") {
             FloatingImage f;
@@ -1822,13 +1819,24 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     for (auto a : node.attributes())
                         if (std::string_view(a.value()) != "0") supported = false;
             }
+            for (auto ancestor = frame.parent(); ancestor; ancestor = ancestor.parent())
+                if (is(ancestor, "tc")) {
+                    supported = false;
+                    break;
+                }
             if (supported) placement = f;
-            else warn(warnings, "Unsupported floating picture positioning or wrapping is placed inline and not preserved.");
+            else opaqueWarning("Unsupported floating picture positioning or wrapping is displayed inline. The original DOCX retains the anchor.");
         }
         const auto crop = findIn(frame, "srcRect", drawingNs);
         const auto transform = findIn(frame, "xfrm", drawingNs);
-        if (crop || transform.attribute("rot") || transform.attribute("flipH") || transform.attribute("flipV"))
-            warn(warnings, "Picture cropping, rotation and reflection are not preserved.");
+        auto nonzero = [](pugi::xml_attribute attribute) {
+            const std::string_view value(attribute.value());
+            return attribute && value != "0" && value != "false" && value != "off";
+        };
+        if (std::any_of(crop.attributes_begin(), crop.attributes_end(), nonzero) ||
+            nonzero(transform.attribute("rot")) || nonzero(transform.attribute("flipH")) ||
+            nonzero(transform.attribute("flipV")))
+            opaqueWarning("Wordforge displays pictures without their crop, rotation or reflection. The original DOCX retains these settings.");
         const auto blip = findIn(frame, "blip", drawingNs);
         const auto embed = attrIn(blip, "embed", relationshipsNs);
         if (!frame || embed.empty()) {
@@ -2240,9 +2248,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         } else if (is(item, "instrText")) {
                             if (!openFields.empty() && !openFields.back().separated)
                                 openFields.back().instruction += item.text().get();
-                        } else if (!is(item, "rPr") && !is(item, "lastRenderedPageBreak"))
-                                opaqueWarning("Unsupported inline content was omitted: " +
-                                                   local(item.name()));
+                        } else if (item.type() == pugi::node_element &&
+                                   !is(item, "rPr") && !is(item, "lastRenderedPageBreak")) {
+                            opaqueWarning("Unsupported inline content was omitted: " + local(item.name()));
+                        }
                     }
                     if (!text.empty() || !pictures) {
                         paragraph.runs.push_back({std::move(text), std::move(style)});
@@ -3347,6 +3356,13 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         document.page.firstHeader = document.page.firstFooter = {};
     validateDocument(document);
     if (opaqueContent) {
+        const auto typeXml = xml(parts.at("[Content_Types].xml"));
+        for (auto type : typeXml.document_element().children()) {
+            const std::string_view name(type.attribute("ContentType").value());
+            if (name.find("macroEnabled") != std::string_view::npos ||
+                name.find("vbaProject") != std::string_view::npos)
+                sourceSafeToExport = false;
+        }
         // opc::read verified paths, duplicates, checksums, count and package/expansion
         // limits before these bytes became eligible for exact no-edit roundtrip.
         document.pruneUnusedImages();
@@ -3472,8 +3488,8 @@ std::string serializeDocx(const Document &document) {
     validateDocument(document);
     if (document.docxSource) {
         if (!document.docxSource->safeToExport)
-            throw std::runtime_error("Cannot return the original DOCX because it contains link "
-                                     "targets rejected by the import security policy.");
+            throw std::runtime_error("Cannot return original DOCX bytes containing macros or "
+                                     "link targets rejected during import.");
         if (unchangedDocxModel(document, document.docxSource->baseline))
             return document.docxSource->bytes;
         if (auto edited = preservedTextEdit(document, *document.docxSource)) return *edited;

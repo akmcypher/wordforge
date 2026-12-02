@@ -46,6 +46,7 @@ std::string anchoredPicture(const std::string &extra = "") {
 }
 TEST(FloatingImages, DocxAnchorSurvivesNativeSaveAndDocxExport) {
     auto imported = parseDocx(anchoredPicture());
+    ASSERT_TRUE(imported.warnings.empty()) << testing::PrintToString(imported.warnings);
     auto restored = parseNative(serializeNative(imported.document));
     auto parts = opc::read(serializeDocx(restored));
     pugi::xml_document xml;
@@ -88,10 +89,14 @@ TEST(FloatingImages, UnsupportedWrapAndAlignmentWarnAndFallBackInline) {
         auto &body = parts["word/document.xml"];
         auto start = body.find("<wp:wrapSquare"); auto end = body.find("/>", start);
         body.replace(start, end + 2 - start, replacement);
-        auto imported = parseDocx(opc::write(parts));
+        const auto source = opc::write(parts);
+        auto imported = parseDocx(source);
         ASSERT_TRUE(imported.document.paragraphs[0].runs[0].image());
         EXPECT_FALSE(imported.document.paragraphs[0].runs[0].image()->floating);
-        EXPECT_TRUE(std::any_of(imported.warnings.begin(), imported.warnings.end(), [](const auto &w) { return w.find("not preserved") != std::string::npos; }));
+        EXPECT_TRUE(std::any_of(imported.warnings.begin(), imported.warnings.end(), [](const auto &w) {
+            return w.find("displayed inline") != std::string::npos;
+        }));
+        EXPECT_EQ(serializeDocx(imported.document), source);
     }
     auto parts = opc::read(anchoredPicture());
     auto &body = parts["word/document.xml"];
@@ -101,7 +106,9 @@ TEST(FloatingImages, UnsupportedWrapAndAlignmentWarnAndFallBackInline) {
     EXPECT_FALSE(imported.document.paragraphs[0].runs[0].image()->floating);
 }
 TEST(FloatingImages, NativeRejectsIncompleteAndInvalidPlacement) {
-    auto d = parseDocx(anchoredPicture()).document;
+    auto imported = parseDocx(anchoredPicture());
+    ASSERT_TRUE(imported.warnings.empty()) << testing::PrintToString(imported.warnings);
+    auto d = std::move(imported.document);
     auto parts = opc::read(serializeNative(d));
     for (auto value : {"nan", "-1", "2881"}) {
         auto changed = parts;

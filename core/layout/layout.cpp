@@ -1078,10 +1078,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             double groupHeight = 0;
             for (auto h : heights)
                 groupHeight += h;
+            const bool keepRow = !table.rowCantSplit.empty() && table.rowCantSplit[cell.row];
             const bool canSplit = groupEnd == cell.row + 1 &&
                 cell.row >= table.headerRows &&
                 rowHeight(cell.row).rule != RowHeightRule::Exact &&
-                (table.rowCantSplit.empty() || !table.rowCantSplit[cell.row]);
+                (!keepRow || groupHeight > availableHeight);
             if (!canSplit && groupHeight > availableHeight)
                 throw std::runtime_error(groupEnd - cell.row > 1
                                              ? "Merged table rows are taller than the page; "
@@ -1092,6 +1093,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 return std::max(y + groupHeight, sectionBottom) + notesHeight +
                     notesNeed(groupNotes) <= page.height - page.marginBottom;
             };
+            // Word starts an oversized cantSplit row in a fresh writing area,
+            // then lets it continue once it cannot fit on an otherwise empty page.
+            if (canSplit && keepRow && y > sectionTop)
+                advanceTable();
             if (!canSplit && !groupFits() && (y > sectionTop || sectionBottom > sectionTop)) {
                 advanceTable(groupHeight + notesNeed(groupNotes));
                 if (!groupFits() && column != 0) {

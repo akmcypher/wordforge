@@ -531,6 +531,10 @@ double PageView::writingWidth() const {
     return width - paragraph.indentLeft - std::max(0.0, paragraph.indentFirstLine) -
            paragraph.indentRight - (paragraph.list == ListKind::None ? 0 : 36);
 }
+bool PageView::setPicturePlacement(std::optional<FloatingImage> placement) {
+    return change([&](Editor &candidate) { candidate.setImagePlacement(placement); });
+}
+
 bool PageView::resizePicture(double width, double height) {
     return change([&](Editor &candidate) { candidate.resizeImage(width, height); });
 }
@@ -1068,8 +1072,19 @@ void PageView::keyPressEvent(QKeyEvent *event) {
 }
 Position PageView::positionAt(QPointF point) const {
     const auto page = pageAtY(point.y());
-    return layout_.hitTest((point.x() - pageLeft(page)) / scale(),
-                           (point.y() - pageTop(page)) / scale(), page);
+    const double x = (point.x() - pageLeft(page)) / scale();
+    const double y = (point.y() - pageTop(page)) / scale();
+    const FloatingBox *front = nullptr;
+    for (const auto &box : layout_.floatingImages)
+        if (box.page == page && !box.image.floating->behindText &&
+            x >= box.x && x <= box.x + box.image.width &&
+            y >= box.y && y <= box.y + box.image.height &&
+            (!front || box.image.floating->relativeHeight >= front->image.floating->relativeHeight))
+            front = &box;
+    if (front)
+        if (const auto position = editor_.document.resolve(front->anchor))
+            return *position;
+    return layout_.hitTest(x, y, page);
 }
 void PageView::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
