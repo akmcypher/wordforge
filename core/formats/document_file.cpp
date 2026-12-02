@@ -10,11 +10,19 @@ namespace {
 constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Native, "wfg", "Wordforge document", true, false},
     {DocumentFormat::Docx, "docx", "Word document", true, true},
-    {DocumentFormat::Docm, "docm", "Macro-enabled Word document", false, true},
+    {DocumentFormat::Docm, "docm", "Macro-enabled Word document", true, true},
     {DocumentFormat::Dotx, "dotx", "Word template", false, true},
-    {DocumentFormat::Dotm, "dotm", "Macro-enabled Word template", false, true},
+    {DocumentFormat::Dotm, "dotm", "Macro-enabled Word template", true, true},
     {DocumentFormat::PlainText, "txt", "Plain text", true, false},
 };
+
+std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
+    if (format == DocumentFormat::Docm)
+        return WordMacroPackage::Document;
+    if (format == DocumentFormat::Dotm)
+        return WordMacroPackage::Template;
+    return {};
+}
 }
 
 std::span<const DocumentFormatInfo> documentFormats() {
@@ -51,8 +59,8 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     case DocumentFormat::Dotx:
     case DocumentFormat::Dotm: {
         auto imported = parseDocx(bytes, convertPicture);
-        if (format == DocumentFormat::Docm || format == DocumentFormat::Dotm)
-            imported.warnings.insert(imported.warnings.begin(), "Macros are removed from the editable copy.");
+        if (wordMacroPackage(imported.document) != expectedMacroPackage(format))
+            throw std::runtime_error("The file extension does not match the macro-enabled Word package type.");
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
     }
@@ -65,12 +73,12 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
     case DocumentFormat::Native:
         return serializeNative(document);
     case DocumentFormat::Docx:
-        return serializeDocx(document);
+    case DocumentFormat::Docm:
+    case DocumentFormat::Dotm:
+        return serializeDocx(document, expectedMacroPackage(format));
     case DocumentFormat::PlainText:
         return encodePlainText(document.text(), textFormat);
-    case DocumentFormat::Docm:
     case DocumentFormat::Dotx:
-    case DocumentFormat::Dotm:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

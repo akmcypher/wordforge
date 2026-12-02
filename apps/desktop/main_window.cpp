@@ -283,19 +283,24 @@ void MainWindow::exportText() {
 void MainWindow::save(bool saveAs) {
     auto path = path_;
     QString selectedFilter;
+    const auto macroPackage = wordMacroPackage(view_->document());
+    const QString macroSuffix = macroPackage == WordMacroPackage::Document ? ".docm" : ".dotm";
     if (saveAs || path.isEmpty() ||
         QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0) {
         const bool retainDocx = bool(view_->document().docxSource);
-        const auto filters = retainDocx ? "Word document (*.docx);;Wordforge document (*.wfg)" :
-            "Wordforge document (*.wfg);;Word document (*.docx)";
+        const auto filters = macroPackage == WordMacroPackage::Document ? "Macro-enabled Word document (*.docm)" :
+            macroPackage == WordMacroPackage::Template ? "Macro-enabled Word template (*.dotm)" :
+            retainDocx ? "Word document (*.docx);;Wordforge document (*.wfg)" :
+                         "Wordforge document (*.wfg);;Word document (*.docx)";
+        if (path.isEmpty())
+            path = macroPackage ? "Untitled" + macroSuffix : (retainDocx ? "Untitled.docx" : "Untitled.wfg");
         path = QFileDialog::getSaveFileName(
-            this, "Save document", path.isEmpty() ? (retainDocx ? "Untitled.docx" : "Untitled.wfg") : path,
-            filters, &selectedFilter);
+            this, "Save document", path, filters, &selectedFilter);
     }
     if (path.isEmpty())
         return;
     if (QFileInfo(path).suffix().isEmpty())
-        path += selectedFilter.contains("*.docx") ? ".docx" : ".wfg";
+        path += macroPackage ? macroSuffix : (selectedFilter.contains("*.docx") ? ".docx" : ".wfg");
     try {
         saveFile(path);
     } catch (const std::exception &error) {

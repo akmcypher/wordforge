@@ -10,6 +10,10 @@ The 0.6.22 development branch adds explicit TXT encoding selection and
 plain-text export with source encoding, byte-order mark and mixed line endings.
 See the release ledger for conversion limits.
 
+DOCM and DOTM keep VBA parts as inert bytes on the development branch. Guarded
+saves retain the original package after no edits or one uniquely mapped
+plain-text edit, using the matching extension. Word reopen is unverified.
+
 2026-11-19 addition (PR #40, merged in v0.6.9): left/centre/right paragraph tab stops
 and dots through styles, WFG14 and DOCX; TOCs use right-aligned page numbers.
 Custom automatic intervals stay in DOCX settings but display at 36 pt with a warning.

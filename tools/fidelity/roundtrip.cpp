@@ -86,7 +86,12 @@ int roundtrip(const std::string &in, const std::string &out, const std::string &
     try {
         const auto imported = open(in);
         const auto &document = imported.document;
-        writeFile(out, wf::serializeDocx(document));
+        const auto suffix = std::filesystem::u8path(out).extension().string();
+        const auto *format = wf::documentFormatForExtension(suffix);
+        const auto target = format && (format->format == wf::DocumentFormat::Docm ||
+                                       format->format == wf::DocumentFormat::Dotm)
+                                ? format->format : wf::DocumentFormat::Docx;
+        writeFile(out, wf::writeDocumentFile(target, document));
         std::size_t images = 0, tracked = 0, cellParagraphs = 0;
         for (const auto &paragraph : document.paragraphs) {
             if (paragraph.cell)

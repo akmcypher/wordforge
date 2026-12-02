@@ -1,4 +1,5 @@
 #include "core/formats/docx.hpp"
+#include "core/formats/document_file.hpp"
 #include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
@@ -2820,4 +2821,55 @@ TEST(Docx, OriginalOpaquePackageCannotBypassRejectedLinkSecurity) {
     ASSERT_TRUE(imported.document.docxSource);
     EXPECT_THROW(serializeDocx(imported.document), std::runtime_error);
     EXPECT_THROW(serializeNative(imported.document), std::runtime_error);
+}
+
+TEST(Docx, MacroPackagesKeepInertBytesOnlyInTheirOriginalFormat) {
+    for (const auto format : {DocumentFormat::Docm, DocumentFormat::Dotm}) {
+        auto parts = wordDocument("<w:p><w:r><w:t>package text</w:t></w:r></w:p>",
+            "<Relationship Id='vba' Type='http://schemas.microsoft.com/office/2006/relationships/vbaProject' "
+            "Target='vbaProject.bin'/>");
+        parts["[Content_Types].xml"] =
+            "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'>"
+            "<Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/>"
+            "<Override PartName='/word/vbaProject.bin' ContentType='application/vnd.ms-office.vbaProject'/>"
+            "<Override PartName='/word/document.xml' ContentType='application/vnd.ms-word." +
+            std::string(format == DocumentFormat::Docm ? "document.macroEnabled" : "template.macroEnabledTemplate") +
+            ".main+xml'/></Types>";
+        parts["word/vbaProject.bin"] = std::string("inert\0test data", 15);
+        const auto bytes = opc::write(parts);
+        const auto other = format == DocumentFormat::Docm ? DocumentFormat::Dotm : DocumentFormat::Docm;
+        EXPECT_THROW(readDocumentFile(other, bytes), std::runtime_error);
+        EXPECT_THROW(readDocumentFile(DocumentFormat::Docx, bytes), std::runtime_error);
+        const auto imported = readDocumentFile(format, bytes);
+        ASSERT_TRUE(imported.document.docxSource);
+        EXPECT_EQ(writeDocumentFile(format, imported.document), bytes);
+        EXPECT_THROW(writeDocumentFile(other, imported.document), std::runtime_error);
+        EXPECT_THROW(serializeDocx(imported.document), std::runtime_error);
+        EXPECT_THROW(serializeNative(imported.document), std::runtime_error);
+        Editor e;
+        e.reset(imported.document);
+        e.selection = {{0, 8}, {0, 12}};
+        e.replace(u"edit");
+        const auto edited = writeDocumentFile(format, e.document);
+        const auto saved = opc::read(edited);
+        EXPECT_EQ(saved.at("word/vbaProject.bin"), parts.at("word/vbaProject.bin"));
+        EXPECT_EQ(saved.at("word/_rels/document.xml.rels"), parts.at("word/_rels/document.xml.rels"));
+        EXPECT_EQ(saved.at("[Content_Types].xml"), parts.at("[Content_Types].xml"));
+        EXPECT_EQ(readDocumentFile(format, edited).document.text(), u"package edit");
+        e.selection = {{0, 0}, {0, 0}};
+        e.replace(u"second\nparagraph\n");
+        EXPECT_THROW(writeDocumentFile(format, e.document), std::runtime_error);
+    }
+}
+
+TEST(Docx, UndeclaredVbaRelationshipBlocksOriginalPackageExport) {
+    auto parts = wordDocument("<w:p><w:r><w:t>package text</w:t></w:r></w:p>",
+        "<Relationship Id='vba' Type='http://schemas.microsoft.com/office/2006/relationships/vbaProject' "
+        "Target='odd.bin'/>");
+    parts["word/odd.bin"] = "inert bytes";
+    const auto imported = parseDocx(opc::write(parts));
+    EXPECT_FALSE(wordMacroPackage(imported.document));
+    EXPECT_FALSE(imported.warnings.empty());
+    EXPECT_THROW(serializeDocx(imported.document), std::runtime_error);
+    EXPECT_THROW(serializeDocx(imported.document, WordMacroPackage::Document), std::runtime_error);
 }

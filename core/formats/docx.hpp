@@ -11,5 +11,7 @@ struct DocxImport {
 // nothing when it cannot. Core code stays free of image codecs; the desktop supplies one.
 using PictureConverter = std::function<std::optional<std::string>(const std::string &)>;
 DocxImport parseDocx(const std::string &, const PictureConverter & = {});
-std::string serializeDocx(const Document &);
+enum class WordMacroPackage { Document, Template };
+std::optional<WordMacroPackage> wordMacroPackage(const Document &);
+std::string serializeDocx(const Document &, std::optional<WordMacroPackage> macroPackage = {});
 } // namespace wf

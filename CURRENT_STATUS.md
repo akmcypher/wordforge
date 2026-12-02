@@ -34,6 +34,12 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- DOCM and DOTM open as warned copies and save back to their corresponding
+  formats for an unchanged package or a uniquely mapped plain-text edit.
+  VBA parts stay inert. Tests use synthetic macro bytes and check that payloads,
+  relationships and content types survive. Word reopen remains unverified.
+  Windows passed all six CTest suites and the 114 original DOCX round-trips
+  still report zero warnings.
 - The desktop editor and fidelity CLI now share document-format dispatch.
   TXT supports automatic or explicit encoding on open and preserves the
   encoding, byte-order mark and line endings on export. Unsupported controls

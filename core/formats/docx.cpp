@@ -23,6 +23,7 @@ struct DocxSource {
     std::string bytes;
     Document baseline;
     bool safeToExport = true;
+    std::optional<WordMacroPackage> macroPackage;
 };
 namespace {
 bool unchangedDocxModel(const Document &document, const Document &baseline) {
@@ -862,7 +863,8 @@ std::string withSetting(const std::string &data, const std::string &name, bool o
 std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
                                                         const std::string &main,
                                                         std::vector<std::string> &warnings,
-                                                        bool &opaqueContent) {
+                                                        bool &opaqueContent,
+                                                        bool retainsMacroPackage) {
     std::map<std::string, std::string> overrides, defaults;
     auto types = xml(parts.at("[Content_Types].xml"));
     for (auto node : types.document_element().children()) {
@@ -981,7 +983,8 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
                                                    "comments",    "commentsExtended",
                                                    "commentsIds", "commentsExtensible",
                                                    "people"};
-        if (relation.target.empty() || handled.contains(kind))
+        if (relation.target.empty() || handled.contains(kind) ||
+            (retainsMacroPackage && kind == "vbaProject"))
             continue;
         const auto found = parts.find(relation.target);
         if (found != parts.end() &&
@@ -1230,6 +1233,29 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     const auto main = relationship(parts, "", "officeDocument");
     if (main.empty() || !parts.contains(main))
         throw std::runtime_error("DOCX main document relationship is missing");
+    const auto types = xml(parts.at("[Content_Types].xml"));
+    const auto mainPart = "/" + main;
+    std::optional<WordMacroPackage> macroPackage;
+    bool hasMacroParts = false;
+    unsigned mainOverrides = 0;
+    for (auto entry : types.document_element().children()) {
+        std::string mime(entry.attribute("ContentType").value());
+        std::transform(mime.begin(), mime.end(), mime.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        hasMacroParts |= mime.find("macroenabled") != std::string::npos ||
+                         mime.find("vbaproject") != std::string::npos;
+        if (local(entry.name()) != "Override" || entry.attribute("PartName").value() != mainPart)
+            continue;
+        ++mainOverrides;
+        if (mime == "application/vnd.ms-word.document.macroenabled.main+xml")
+            macroPackage = WordMacroPackage::Document;
+        else if (mime == "application/vnd.ms-word.template.macroenabledtemplate.main+xml")
+            macroPackage = WordMacroPackage::Template;
+    }
+    for (const auto &relation : relationshipsOf(parts, main))
+        hasMacroParts |= relationshipKind(relation.type) == "vbaProject";
+    if (hasMacroParts && mainOverrides > 1)
+        throw std::runtime_error("Ambiguous macro-enabled Word main part type");
     auto content = xml(parts.at(main));
     if (!is(content.document_element(), "document"))
         throw std::runtime_error("Unsupported DOCX document namespace");
@@ -3283,7 +3309,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (p.keepWithNext && p.cell != next.cell && (p.cell || next.cell))
             warn(warnings, "Keep with next across table boundaries is preserved, but not laid out.");
     }
-    document.preserved = preservePackage(parts, main, warnings, opaqueContent);
+    document.preserved = preservePackage(parts, main, warnings, opaqueContent, macroPackage.has_value());
     // Style and default properties Wordforge does not read, kept for saving.
     if (keepStyleProperties) {
         pugi::xml_document kept;
@@ -3363,19 +3389,18 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     if (!document.page.differentFirstPage)
         document.page.firstHeader = document.page.firstFooter = {};
     validateDocument(document);
-    if (opaqueContent) {
-        const auto typeXml = xml(parts.at("[Content_Types].xml"));
-        for (auto type : typeXml.document_element().children()) {
-            const std::string_view name(type.attribute("ContentType").value());
-            if (name.find("macroEnabled") != std::string_view::npos ||
-                name.find("vbaProject") != std::string_view::npos)
-                sourceSafeToExport = false;
-        }
+    if (macroPackage)
+        warn(warnings, "Wordforge keeps macros as inert data in the original file format. "
+                       "Only an unchanged copy or a guarded plain-text edit can be saved.");
+    else if (hasMacroParts)
+        warn(warnings, "The file declares macro data without a macro-enabled main part. "
+                       "The original package cannot be saved.");
+    if (opaqueContent || hasMacroParts || macroPackage) {
         // opc::read verified paths, duplicates, checksums, count and package/expansion
         // limits before these bytes became eligible for exact no-edit roundtrip.
         document.pruneUnusedImages();
         document.docxSource = std::make_shared<const DocxSource>(
-            DocxSource{bytes, document, sourceSafeToExport});
+            DocxSource{bytes, document, sourceSafeToExport && (!hasMacroParts || macroPackage), macroPackage});
     }
     return result;
 }
@@ -3441,6 +3466,9 @@ std::optional<std::string> preservedTextEdit(const Document &document, const Doc
         after->text().find_first_of(u"\t\r\n") != std::u16string::npos ||
         !unchangedDocxModel(restored, baseline)) return {};
     const auto parts = opc::read(source.bytes);
+    for (const auto &relation : relationshipsOf(parts, ""))
+        if (relation.type.ends_with("/digital-signature/origin"))
+            return {};
     const auto main = relationship(parts, "", "officeDocument");
     auto originalXml = parts.at(main);
     // Byte offsets below are only valid for an original UTF-8 XML part.
@@ -3492,11 +3520,17 @@ std::optional<std::string> preservedTextEdit(const Document &document, const Doc
     return candidate;
 }
 } // namespace
-std::string serializeDocx(const Document &document) {
+std::optional<WordMacroPackage> wordMacroPackage(const Document &document) {
+    return document.docxSource ? document.docxSource->macroPackage : std::nullopt;
+}
+
+std::string serializeDocx(const Document &document, std::optional<WordMacroPackage> macroPackage) {
     validateDocument(document);
+    if (wordMacroPackage(document) != macroPackage)
+        throw std::runtime_error("Macro-enabled Word packages can only be saved in their original format.");
     if (document.docxSource) {
         if (!document.docxSource->safeToExport)
-            throw std::runtime_error("Cannot return original DOCX bytes containing macros or "
+            throw std::runtime_error("Cannot return original Word bytes containing undeclared macros or "
                                      "link targets rejected during import.");
         if (unchangedDocxModel(document, document.docxSource->baseline))
             return document.docxSource->bytes;

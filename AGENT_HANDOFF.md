@@ -14,6 +14,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   The TXT increment adds encoding selection and source line-ending preservation.
   Add new file adapters through `core/formats/document_file.*`, shared by the
   desktop editor and fidelity CLI.
+  DOCM and DOTM use the guarded `DocxSource` save path and retain VBA parts as
+  opaque bytes. Keep the package type check in `document_file.cpp`.
   Version 0.6.21 has 514 checksum-verified Word references (114 original, 400 new).
   The PDF comparison has separate counts for completed documents, page-count
   matches and render failures. See PR #85 for the measured scope and remaining
