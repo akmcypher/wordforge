@@ -27,7 +27,7 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports
   as a template copy. The File menu has New from template for DOTX and OTT.
-  Plain rectangular ODT tables with editable cells and leading header rows
+  ODT tables with editable cells, leading header rows and rectangular merges
   import and export. The release ledger records Word fixture verification and
   the remaining table limitations.
   See `docs/evidence/2026-12-02-odt-checkpoint.md` for current verification.
