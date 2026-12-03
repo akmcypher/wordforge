@@ -46,6 +46,39 @@ TEST(Rendering, PdfJumpLinksUseNamedBookmarksAndOmitMissingDestinations) {
     EXPECT_EQ(bytes.find("/URI"), std::string::npos);
 }
 
+TEST(Rendering, PdfOutlineListsVisibleBookmarksInDocumentOrder) {
+    Editor editor;
+    editor.replace(u"Jump to the second page");
+    editor.insertPageBreak();
+    editor.replace(u"Second page target");
+    editor.selection = {{1, 5}, {1, 5}};
+    const auto second = editor.addBookmark("Deuxi\xc3\xa8me (2)");
+    editor.addBookmark("_TocHidden");
+    editor.selection = {{0, 0}, {0, 0}};
+    const auto first = editor.addBookmark("First");
+    editor.selection = {{0, 0}, {0, 4}};
+    editor.setLink("#_TocHidden");
+
+    Shaper shaper(systemFontFiles());
+    const auto layout = LayoutEngine(shaper).compose(editor.document);
+    ASSERT_EQ(layout.pageCount, 2u);
+    const auto pdf = renderPdf(layout, editor.document);
+    ASSERT_NE(pdf.find("/Type /Outlines"), std::string::npos);
+    // Bookmark titles are PDF text strings in UTF-16BE with a byte-order mark.
+    const auto firstTitle = pdf.find("/Title <FEFF00460069007200730074>");
+    const auto secondTitle = pdf.find("/Title <FEFF0044006500750078006900E8006D00650020002800320029>");
+    ASSERT_NE(firstTitle, std::string::npos);
+    ASSERT_NE(secondTitle, std::string::npos);
+    EXPECT_LT(firstTitle, secondTitle);
+    EXPECT_NE(pdf.find("/Dest /WordforgeBookmark" + std::to_string(first), firstTitle),
+              std::string::npos);
+    EXPECT_NE(pdf.find("/Dest /WordforgeBookmark" + std::to_string(second), secondTitle),
+              std::string::npos);
+    EXPECT_EQ(pdf.find("/Title ", pdf.find("\nendobj", secondTitle)), std::string::npos);
+    EXPECT_NE(pdf.find("/Subtype /Link"), std::string::npos);
+    EXPECT_EQ(renderPdf(layout).find("/Outlines"), std::string::npos);
+}
+
 TEST(Rendering, HeadersAndFootersArePaintedAndInvalidatePages) {
     Editor editor;
     editor.replace(u"body");
