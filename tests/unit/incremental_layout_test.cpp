@@ -1,6 +1,8 @@
 // Incremental composition must give exactly what a fresh full composition gives.
 #include "core/layout/layout.hpp"
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
 using namespace wf;
@@ -600,4 +602,132 @@ TEST(LayoutResources, MeasurementCacheStaysWithinItsBudgetAndLayoutIsUnchanged) 
     // Clearing forgets every measurement.
     unbounded.clear();
     EXPECT_EQ(unbounded.measurementBytes(), 0u);
+}
+// Typing into one paragraph takes a shorter path that splices the paragraph's inputs into
+// the previous composition's instead of rebuilding them for the whole document. Plain edits
+// right beside every structure whose inputs depend on neighbours (tables, lists, section
+// breaks, contextual spacing, notes) must still give the full layout.
+TEST(IncrementalLayout, PlainEditsBesideStructuresMatchFullLayout) {
+    auto editor = longDocument(160);
+    caret(editor, 20);
+    editor.insertTable(3, 2);
+    editor.setTableHeaderRows(1);
+    editor.selection = {{50, 0}, {58, 0}};
+    editor.formatParagraph([](ParagraphFormat &p) { p.list = ListKind::Decimal; });
+    caret(editor, 80);
+    editor.insertSectionBreak(false);
+    editor.selection = {{100, 0}, {106, 0}};
+    editor.formatParagraph([](ParagraphFormat &p) {
+        p.contextualSpacing = true;
+        p.spaceBefore = 10;
+        p.spaceAfter = 14;
+    });
+    caret(editor, 120, 2);
+    editor.insertFootnote(u"A footnote.");
+    Session s(std::move(editor));
+    for (const std::size_t around : {20u, 27u, 50u, 58u, 80u, 100u, 106u, 120u})
+        for (std::size_t at = around - 1; at <= around + 1; ++at) {
+            SCOPED_TRACE(at);
+            s.edit([&](Editor &e) {
+                caret(e, at);
+                e.replace(u"plain words typed here ");
+            });
+            s.edit([&](Editor &e) {
+                caret(e, at, 2);
+                e.eraseForward();
+            });
+            if (HasFatalFailure())
+                return;
+        }
+    // Splitting and joining paragraphs changes the span's size; the splice handles that too.
+    for (const std::size_t at : {19u, 49u, 59u, 101u}) {
+        s.edit([&](Editor &e) {
+            caret(e, at, 3);
+            e.insertParagraphBreak();
+        });
+        s.edit([&](Editor &e) {
+            caret(e, at + 1);
+            e.eraseBackward();
+        });
+    }
+    s.edit([](Editor &e) { e.undo(); });
+    s.edit([](Editor &e) { e.redo(); });
+}
+TEST(IncrementalLayout, PlainEditsInADocumentWithAFloatingPictureMatchFullLayout) {
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                           "fixtures/red-blue.png",
+                       std::ios::binary);
+    std::string png((std::istreambuf_iterator<char>(file)), {});
+    ASSERT_FALSE(png.empty());
+    auto editor = longDocument(120);
+    caret(editor, 60);
+    editor.insertImage(std::make_shared<const ImageResource>(ImageResource{4, 2, png}), 80, 60,
+                       "float");
+    editor.selection = {{60, 0}, {60, 1}};
+    FloatingImage placement;
+    placement.x = 20;
+    placement.wrap = ImageWrap::Square;
+    editor.setImagePlacement(placement);
+    Session s(std::move(editor));
+    ASSERT_EQ(s.layout.floatingImages.size(), 1u);
+    for (const std::size_t at : {3u, 59u, 60u, 61u, 110u})
+        s.edit([&](Editor &e) {
+            caret(e, at, at == 60 ? 1 : 0);
+            e.replace(u"words that wrap around or below the picture ");
+        });
+    s.edit([](Editor &e) {
+        e.selection = {{60, 0}, {60, 1}};
+        e.setImagePlacement(std::nullopt);
+    });
+    EXPECT_TRUE(s.layout.floatingImages.empty());
+    s.edit([](Editor &e) {
+        caret(e, 61);
+        e.replace(u"typing after the picture became inline ");
+    });
+}
+// The caret is found by binary search over body lines; it must agree with a scan of every
+// line, including in table cells, repeated header rows and rows split across pages.
+TEST(LayoutCaret, MatchesAScanOfEveryLine) {
+    Editor editor;
+    editor.document.page = PageStyle::uniform(300, 220, 20);
+    editor.replace(sentence(3) + u"\n" + sentence(17) + u"\nTable follows");
+    caret(editor, 2);
+    editor.insertTable(12, 2);
+    editor.setTableHeaderRows(1);
+    caret(editor, 6);
+    editor.replace(std::u16string(500, u'W'));
+    const auto last = editor.document.paragraphs.size() - 1;
+    caret(editor, last);
+    editor.replace(u"\n" + sentence(29) + u"\n" + sentence(11));
+    LayoutEngine engine(sharedShaper());
+    const auto layout = engine.compose(editor.document);
+    ASSERT_GT(layout.pageCount, 2u);
+    ASSERT_TRUE(std::any_of(layout.cells.begin(), layout.cells.end(),
+                            [](const auto &cell) { return cell.repeatedHeader; }));
+    auto scan = [&](Position position) {
+        const Line *match = nullptr;
+        for (const auto &line : layout.lines) {
+            if (line.box != noBox && layout.cells[line.box].repeatedHeader)
+                continue;
+            if (line.paragraph == position.paragraph && position.offset >= line.start &&
+                position.offset <= line.end)
+                match = &line;
+            if (match && position.offset < line.end)
+                break;
+        }
+        return match;
+    };
+    std::size_t checked = 0;
+    for (std::size_t paragraph = 0; paragraph < editor.document.paragraphs.size(); ++paragraph)
+        for (std::size_t offset = 0;
+             offset <= editor.document.paragraphs[paragraph].text().size(); ++offset) {
+            SCOPED_TRACE(testing::Message() << paragraph << ':' << offset);
+            const auto *line = scan({paragraph, offset});
+            ASSERT_NE(line, nullptr);
+            const auto caret = layout.caret({paragraph, offset});
+            EXPECT_EQ(caret.page, line->page);
+            EXPECT_DOUBLE_EQ(caret.y, line->baseline - line->shaped.ascent);
+            ++checked;
+        }
+    EXPECT_GT(checked, 800u);
 }

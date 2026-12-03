@@ -1,5 +1,20 @@
 # Performance evidence register
 
+## Long documents, 1,000 to 10,000 pages (2026-12-04)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, five alternating runs per build;
+medians, with the keystroke P50 range in brackets.
+
+| Paragraphs (pages) | Keystroke P50 ms before → after | P99 ms before → after | Peak MiB |
+|---:|---|---|---|
+| 32,000 (1,067) | 8.1 (5.4–16.1) → 2.0 (1.8–4.1) | 16.0 → 7.7 | 418–420, unchanged |
+| 160,000 (5,334) | 31.9 (23.9–35.2) → 6.0 (3.3–12.1) | 49.9 → 16.4 | 1,431–1,761, unchanged |
+| 300,000 (10,000) | 58.9 (54.4–60.7) → 7.6 (5.6–8.8) | 144.5 → 19.2 | 2,255–2,960, unchanged |
+
+Whole-document pagination (about 74 s at 10,000 pages) and the time to show the first
+pages are unchanged within this machine's noise. Evidence:
+`docs/evidence/2026-12-04-long-documents.md`.
+
 ## Incremental validation and chunked paragraphs (2026-12-03)
 
 `wordforge_transaction_benchmark --typing`, Windows ARM64 Release, one run per row; P50

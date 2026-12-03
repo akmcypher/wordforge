@@ -159,12 +159,17 @@ class LayoutEngine {
     // Paragraphs [0, composedUntil_) were composed by the latest composition; an incomplete
     // one stopped at the checkpoint of paragraph composedUntil_.
     std::size_t composedUntil_ = 0;
-    bool floating_ = false; // whether those paragraphs hold floating pictures
     // The parts besides paragraphs that the latest composition's keys were made from.
     PageStyle page_;
     std::vector<Table> tables_;
     std::vector<Footnote> footnotes_;
     std::vector<ListDefinition> lists_;
+    // Derived from the same inputs and reused while they are unchanged (between the slices
+    // of a long document): each paragraph's section, contextual spacing and list label.
+    std::vector<PageStyle> sectionPages_;
+    std::vector<std::size_t> sectionOf_;
+    std::vector<char> dropBefore_, dropAfter_;
+    std::vector<std::u16string> labels_;
     // Each paragraph's own pagination inputs, kept for the paragraphs of the latest
     // composition (shared paragraphs are unchanged, so their entries carry over).
     struct Local {
@@ -175,11 +180,13 @@ class LayoutEngine {
         ListKind list{};
         std::uint8_t listLevel = 0;
         bool sectionBreak = false, cell = false, notes = false, contextual = false;
+        bool floating = false; // holds a floating picture
         // The paragraph itself, kept alive by paragraphs_. Indexing the chunked paragraph
         // list is slower than reading a vector, and pagination reads neighbours many times.
         const Paragraph *paragraph = nullptr;
     };
     ParagraphList paragraphs_;
     std::vector<Local> locals_;
+    std::size_t floatingLocals_ = 0; // locals_ holding a floating picture
 };
 } // namespace wf

@@ -44,6 +44,14 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   requirements and evidence for the engineering-hardening release are tracked
   in `docs/compat/0.6.23.md`.
 - All six CTest suites passed on Windows and Ubuntu ARM64.
+- Hardening increments on the same branch (2026-12-03/04), each with evidence
+  under `docs/evidence/`: incremental validation, visible-page-first
+  pagination, byte budgets for measured lines and page pictures, parser
+  fuzzing with sanitizer and hardened-container CI jobs and an SBOM (a new
+  seventh `fuzz` CTest suite), and long-document measurements at 1,067-10,000
+  pages (keystroke P50 7.6 ms at 10,000 pages; peak memory about 2.8 GiB,
+  still linear in pages). Accessibility proof, Windows signing and
+  collaboration semantics remain open.
 - The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
   remain in development.
 
