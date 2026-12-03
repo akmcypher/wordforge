@@ -1,4 +1,4 @@
-#include "apps/desktop/clipboard.hpp"
+#include "core/formats/html.hpp"
 #include <QColor>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -6,20 +6,34 @@
 #include <QTextList>
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 namespace wf {
 namespace {
+constexpr std::size_t maxHtmlBytes = 4 * 1024 * 1024;
+constexpr std::size_t maxHtmlParagraphs = 50000;
+
+class HtmlTextDocument : public QTextDocument {
+  protected:
+    QVariant loadResource(int, const QUrl &) override {
+        // Return a valid empty resource so the application-wide provider is bypassed too.
+        return QByteArray{};
+    }
+};
+
 QString cssColor(std::uint32_t argb) {
     return QColor::fromRgba(argb).name(QColor::HexRgb);
 }
-QString runCss(const CharacterStyle &s) {
-    QString css = QString("font-family:'%1';font-size:%2pt;color:%3;")
-                      .arg(QString::fromStdString(s.family).toHtmlEscaped())
-                      .arg(s.size)
-                      .arg(cssColor(s.color));
+QString runCss(const CharacterStyle &s, bool standalone) {
+    QString css = "font-family:'" + QString::fromStdString(s.family).toHtmlEscaped() +
+                  "';font-size:" + QString::number(s.size) + "pt;color:" + cssColor(s.color) + ";";
     if (s.bold)
         css += "font-weight:bold;";
+    else if (standalone)
+        css += "font-weight:normal;";
     if (s.italic)
         css += "font-style:italic;";
+    else if (standalone)
+        css += "font-style:normal;";
     if (s.baseline != TextBaseline::Normal)
         css += s.baseline == TextBaseline::Superscript ? "vertical-align:super;" : "vertical-align:sub;";
     if (s.underline || s.strike)
@@ -49,10 +63,10 @@ double clamp(double value, double low, double high) {
 bool tooLight(const QColor &color) {
     return color.lightnessF() > 0.92;
 }
-} // namespace
-
-QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
-    QString html = "<html><body>";
+template <class Paragraphs>
+QString renderHtml(const Paragraphs &fragment, bool standalone) {
+    QString html = standalone ? "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>"
+                              : "<html><body>";
     QString openList;
     for (const auto &p : fragment) {
         const QString list = p.list == ListKind::Bullet    ? "ul"
@@ -70,19 +84,26 @@ QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
                             : p.style == "Heading2"                       ? "h2"
                                                                      : "p";
         const char *align[] = {"left", "center", "right", "justify"};
-        html += QString("<%1 style=\"text-align:%2;margin-top:%3pt;margin-bottom:%4pt;"
-                        "margin-left:%5pt;margin-right:%6pt;text-indent:%7pt;line-height:%8%;\">")
+        const auto length = [standalone](double points) {
+            return standalone ? QString::number(points * 4 / 3, 'g', 16) + "px"
+                              : QString::number(points) + "pt";
+        };
+        html += QString("<%1 style=\"text-align:%2;margin-top:%3;margin-bottom:%4;"
+                        "margin-left:%5;margin-right:%6;text-indent:%7;line-height:%8%;%9\">")
                     .arg(tag)
                     .arg(align[static_cast<int>(p.alignment)])
-                    .arg(p.spaceBefore)
-                    .arg(p.spaceAfter)
-                    .arg(p.indentLeft)
-                    .arg(p.indentRight)
-                    .arg(p.indentFirstLine)
-                    .arg(std::lround(p.lineSpacing * 100));
+                    .arg(length(p.spaceBefore))
+                    .arg(length(p.spaceAfter))
+                    .arg(length(p.indentLeft))
+                    .arg(length(p.indentRight))
+                    .arg(length(p.indentFirstLine))
+                    .arg(std::lround(p.lineSpacing * 100))
+                    .arg(standalone ? "white-space:pre-wrap;" : "");
         for (const auto &run : p.runs)
             if (!run.atom() && !run.text().empty()) {
-                auto span = "<span style=\"" + runCss(run.style) + "\">" +
+                if (standalone && run.text().size() > maxHtmlBytes)
+                    throw std::invalid_argument("HTML export exceeds the 4 MiB limit");
+                auto span = "<span style=\"" + runCss(run.style, standalone) + "\">" +
                             QString::fromStdU16String(run.text()).toHtmlEscaped().replace(
                                 '\t', "&#9;") +
                             "</span>";
@@ -90,6 +111,8 @@ QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
                     span = "<a href=\"" + QString::fromStdString(run.link).toHtmlEscaped() +
                            "\">" + span + "</a>";
                 html += span;
+                if (standalone && static_cast<std::size_t>(html.size()) > maxHtmlBytes)
+                    throw std::invalid_argument("HTML export exceeds the 4 MiB limit");
             }
         html += "</" + tag + ">";
     }
@@ -98,8 +121,44 @@ QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
     return html + "</body></html>";
 }
 
+struct StyledText {
+    CharacterStyle style;
+    std::string link;
+    std::u16string text;
+    bool operator==(const StyledText &) const = default;
+};
+
+std::vector<StyledText> styledText(const Paragraph &paragraph) {
+    std::vector<StyledText> result;
+    for (const auto &run : paragraph.runs) {
+        if (!result.empty() && result.back().style == run.style && result.back().link == run.link)
+            result.back().text += run.text();
+        else
+            result.push_back({run.style, run.link, run.text()});
+    }
+    return result;
+}
+
+bool equivalentParagraphFormat(ParagraphFormat source, const ParagraphFormat &restored) {
+    // Qt reads HTML margins and indents as whole CSS pixels. The file still stores the
+    // original dimensions. Compare the reopened values within half a CSS pixel.
+    for (const auto member : {&ParagraphFormat::spaceBefore, &ParagraphFormat::spaceAfter,
+                              &ParagraphFormat::indentLeft, &ParagraphFormat::indentRight,
+                              &ParagraphFormat::indentFirstLine})
+        if (std::abs(source.*member - restored.*member) <= 0.375 + 1e-9)
+            source.*member = restored.*member;
+    if (std::abs(source.lineSpacing - restored.lineSpacing) <= 0.005 + 1e-9)
+        source.lineSpacing = restored.lineSpacing;
+    return source == restored;
+}
+} // namespace
+
+QString fragmentToHtml(const std::vector<Paragraph> &fragment) {
+    return renderHtml(fragment, false);
+}
+
 std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyle &base) {
-    QTextDocument document;
+    HtmlTextDocument document;
     document.setHtml(html);
     std::vector<Paragraph> fragment;
     for (auto block = document.begin(); block.isValid(); block = block.next()) {
@@ -150,8 +209,12 @@ std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyl
             const auto f = piece.charFormat();
             CharacterStyle style = base;
             const auto families = f.fontFamilies().toStringList();
-            if (!families.isEmpty() && !families.front().trimmed().isEmpty())
-                style.family = families.front().trimmed().left(256).toStdString();
+            if (!families.isEmpty()) {
+                const auto family = families.front().trimmed().toUtf8();
+                if (!family.isEmpty() && family.size() <= 256 &&
+                    std::none_of(family.begin(), family.end(), [](unsigned char ch) { return ch < 32; }))
+                    style.family = family.toStdString();
+            }
             if (f.fontPointSize() > 0)
                 style.size = clamp(f.fontPointSize(), 1, 200);
             else if (f.hasProperty(QTextFormat::FontPixelSize))
@@ -199,5 +262,87 @@ std::vector<Paragraph> fragmentFromHtml(const QString &html, const CharacterStyl
     while (fragment.size() > 1 && fragment.back().text().empty())
         fragment.pop_back();
     return fragment;
+}
+
+Document parseHtml(std::string_view bytes) {
+    if (bytes.size() > maxHtmlBytes)
+        throw std::invalid_argument("HTML exceeds the 4 MiB import limit");
+    if (bytes.starts_with("\xef\xbb\xbf"))
+        bytes.remove_prefix(3);
+    if (bytes.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("HTML must use UTF-8 encoding");
+    const auto html = QString::fromStdU16String(utf16(std::string(bytes)));
+    Document document;
+    document.paragraphs.clear();
+    for (const auto &block : fragmentFromHtml(html, {})) {
+        Paragraph paragraph;
+        static_cast<ParagraphFormat &>(paragraph) = block;
+        paragraph.style = block.style;
+        paragraph.runs.clear();
+        const auto flush = [&] {
+            if (document.paragraphs.size() == maxHtmlParagraphs)
+                throw std::invalid_argument("HTML exceeds the paragraph import limit");
+            if (paragraph.runs.empty())
+                paragraph.runs.push_back({u"", {}});
+            paragraph.id = document.allocateId();
+            document.paragraphs.push_back(paragraph);
+            paragraph.runs.clear();
+        };
+        for (const auto &run : block.runs) {
+            const auto &text = run.text();
+            const auto link = externalLink(run.link) ? run.link : std::string{};
+            for (std::size_t start = 0; start < text.size();) {
+                const auto lineBreak = text.find(u'\n', start);
+                if (lineBreak != start) {
+                    paragraph.runs.push_back({text.substr(start, lineBreak - start), run.style});
+                    paragraph.runs.back().link = link;
+                }
+                if (lineBreak == std::u16string::npos)
+                    break;
+                flush();
+                start = lineBreak + 1;
+            }
+        }
+        flush();
+    }
+    adoptStyles(document);
+    validateDocument(document);
+    return document;
+}
+
+std::string serializeHtml(const Document &document) {
+    validateDocument(document);
+    if (!document.tables.empty() || !document.images.empty() || !document.footnotes.empty() ||
+        !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
+        !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
+        document.preserved || document.docxSource || document.page != PageStyle{} ||
+        document.styles != builtinStyles())
+        throw std::invalid_argument("HTML export would omit document structures or settings");
+    if (document.paragraphs.size() > maxHtmlParagraphs)
+        throw std::invalid_argument("HTML export exceeds the paragraph limit");
+    for (const auto &paragraph : document.paragraphs) {
+        if (paragraph.sectionBreak)
+            throw std::invalid_argument("HTML export does not preserve section breaks");
+        for (const auto &run : paragraph.runs)
+            if (run.atom() || run.tracked() || !run.characterStyle.empty() ||
+                run.style.family.find_first_of("'\\") != std::string::npos ||
+                (!run.link.empty() && !externalLink(run.link)))
+                throw std::invalid_argument("HTML export cannot represent a text run");
+    }
+    const auto bytes = renderHtml(document.paragraphs, true).toUtf8().toStdString();
+    const auto restored = parseHtml(bytes);
+    if (document.paragraphs.size() != restored.paragraphs.size())
+        throw std::invalid_argument("HTML export would change the document's paragraphs");
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        const auto &original = document.paragraphs[i];
+        const auto &result = restored.paragraphs[i];
+        if (original.style != result.style || !equivalentParagraphFormat(original, result))
+            throw std::invalid_argument("HTML export would change paragraph formatting at paragraph " +
+                                        std::to_string(i + 1));
+        if (styledText(original) != styledText(result))
+            throw std::invalid_argument("HTML export would change text or character formatting at paragraph " +
+                                        std::to_string(i + 1));
+    }
+    return bytes;
 }
 } // namespace wf

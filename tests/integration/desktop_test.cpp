@@ -34,11 +34,13 @@
 #include <QPrinter>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QProcessEnvironment>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStandardPaths>
+#include <QTextDocument>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -860,6 +862,94 @@ class DesktopTest : public QObject {
         QFile exported(destination);
         QVERIFY(exported.open(QIODevice::ReadOnly));
         QCOMPARE(exported.readAll(), original);
+    }
+    void htmlImportCanBeCancelledAndDoesNotLoadExternalStylesheets() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto source = directory.filePath("source.htm");
+        const QByteArray original("<html><head><link rel='stylesheet' type='text/css' "
+                                  "href='https://example.com/style.css'></head>"
+                                  "<body><p>HTML copy</p></body></html>");
+        QFile file(source);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(original), original.size());
+        file.close();
+
+        wf::MainWindow window;
+        window.pageView()->setDocument({});
+        window.pageView()->insertText("Existing document");
+        const auto answer = [&](QMessageBox::StandardButton button) {
+            QTimer::singleShot(0, &window, [button] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                    box->button(button)->click();
+            });
+        };
+        answer(QMessageBox::Cancel);
+        window.openFile(source);
+        QCOMPARE(window.pageView()->document().text(), u"Existing document");
+
+        int requests = 0;
+        const auto defaultProvider = QTextDocument::defaultResourceProvider();
+        const auto resetProvider = qScopeGuard([&] {
+            QTextDocument::setDefaultResourceProvider(defaultProvider);
+        });
+        QTextDocument::setDefaultResourceProvider([&requests](const QUrl &) {
+            ++requests;
+            return QByteArray("p { font-weight:bold; }");
+        });
+        QTextDocument unprotectedDocument;
+        unprotectedDocument.setHtml(QString::fromUtf8(original));
+        QVERIFY(requests > 0);
+        requests = 0;
+        answer(QMessageBox::Open);
+        window.openFile(source);
+        QCOMPARE(requests, 0);
+        QCOMPARE(window.pageView()->document().text(), u"HTML copy");
+        QVERIFY(!window.pageView()->document().paragraphs.front().runs.front().style.bold);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), original);
+    }
+    void webDocumentExportsReopenAndFailedSavesPreserveTheFile() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        for (const auto *extension : {"html", "mhtml"}) {
+            wf::MainWindow window;
+            auto *view = window.pageView();
+            view->setDocument({});
+            view->insertText("Editable  document");
+            const auto path = directory.filePath(QString("export.") + extension);
+            window.saveFile(path);
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto before = file.readAll();
+            QVERIFY(!before.isEmpty());
+            file.close();
+
+            view->selectAll();
+            view->format([](auto &style) { style.spacing = 1; });
+            QVERIFY_EXCEPTION_THROWN(window.saveFile(path), std::invalid_argument);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), before);
+            file.close();
+
+            wf::MainWindow working;
+            const auto acceptImport = [&] {
+                QTimer::singleShot(0, &working, [] {
+                    if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                        box->button(QMessageBox::Open)->click();
+                });
+            };
+            acceptImport();
+            working.openFile(path);
+            auto *reopened = working.pageView();
+            QCOMPARE(reopened->document().text(), u"Editable  document");
+            QTest::keyClick(reopened, Qt::Key_End, Qt::ControlModifier);
+            reopened->insertText(" changed");
+            working.saveFile(path);
+            acceptImport();
+            working.openFile(path);
+            QCOMPARE(reopened->document().text(), u"Editable  document changed");
+        }
     }
     void alternateDocumentFormatsOpenEditSaveAndReopen() {
         QTemporaryDir directory;

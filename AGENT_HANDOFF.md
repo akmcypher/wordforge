@@ -19,14 +19,26 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   and arm64 121, verified by run 46870715476. Development for 0.6.22 is on
   `codex/word-fidelity-0622`. The owner requires all 22 compatibility and
   editing targets before release. Track progress in `docs/compat/0.6.22.md`.
+  The navigation target now includes the heading tree, page thumbnails,
+  and Go to page. The remaining compatibility work stays open.
   The first table fix removes the shared-cut failure on mixed-spacing rows.
   The TXT increment adds encoding selection and source line-ending preservation.
   Add new file adapters through `core/formats/document_file.*`, shared by the
   desktop editor and fidelity CLI.
+  HTML and HTM now open as editable copies through the same dispatcher. The
+  shared HTML paste converter blocks external resource loads. MHTML and MHT
+  use it to import the HTML root of a bounded multipart/related archive.
+  Both formats can export documents within the supported text and formatting
+  subset, with a re-import check before writing.
+  PDF export writes web, email and internal bookmark links from the laid-out
+  body text, shared by the editor and fidelity CLI.
   RTF and Markdown use this dispatch for editable import and guarded export.
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports
   as a template copy. The File menu has New from template for DOTX and OTT.
+  Plain rectangular ODT tables with editable cells and leading header rows
+  import and export. The release ledger records Word fixture verification and
+  the remaining table limitations.
   See `docs/evidence/2026-12-02-odt-checkpoint.md` for current verification.
   DOCM and DOTM use the guarded `DocxSource` save path and retain VBA parts as
   opaque bytes. Keep the package type check in `document_file.cpp`.

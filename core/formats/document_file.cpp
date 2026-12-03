@@ -1,4 +1,5 @@
 #include "core/formats/document_file.hpp"
+#include "core/formats/html.hpp"
 #include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
 #include "core/formats/odt.hpp"
@@ -22,6 +23,10 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Markdown, "markdown", "Markdown", true, false},
     {DocumentFormat::Odt, "odt", "OpenDocument text", true, false},
     {DocumentFormat::Ott, "ott", "OpenDocument template", false, true},
+    {DocumentFormat::Html, "html", "HTML document", true, true},
+    {DocumentFormat::Html, "htm", "HTML document", true, true},
+    {DocumentFormat::Mhtml, "mhtml", "MHTML archive", true, true},
+    {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -61,6 +66,16 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         auto imported = parseMarkdown(bytes);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
+    case DocumentFormat::Html:
+        return {parseHtml(bytes),
+                {"HTML imports an editable copy of supported text and formatting. Tables, images, "
+                 "local or internal links, and unsupported styles may be omitted or simplified."},
+                {}};
+    case DocumentFormat::Mhtml:
+        return {parseMhtml(bytes),
+                {"MHTML imports supported text and formatting from the archived HTML page. "
+                 "Embedded resources, tables, images and unsupported styles may be omitted."},
+                {}};
     case DocumentFormat::Odt:
     case DocumentFormat::Ott: {
         auto imported = parseOdt(bytes, format == DocumentFormat::Ott ? OdtKind::Template : OdtKind::Document);
@@ -105,6 +120,10 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeMarkdown(document);
     case DocumentFormat::Odt:
         return serializeOdt(document);
+    case DocumentFormat::Html:
+        return serializeHtml(document);
+    case DocumentFormat::Mhtml:
+        return serializeMhtml(document);
     case DocumentFormat::Dotx:
     case DocumentFormat::Ott:
         throw std::invalid_argument("This format currently supports import only");
