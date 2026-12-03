@@ -8,7 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace wf {
 namespace {
@@ -20,6 +24,7 @@ constexpr DocumentFormat adapters[]{
     DocumentFormat::Dotx,     DocumentFormat::Dotm, DocumentFormat::PlainText,
     DocumentFormat::Rtf,      DocumentFormat::Markdown, DocumentFormat::Odt,
     DocumentFormat::Ott,      DocumentFormat::Html, DocumentFormat::Mhtml,
+    DocumentFormat::Doc,
 };
 
 Outcome parse(DocumentFormat format, const std::string &bytes) {
@@ -63,10 +68,13 @@ std::string docxWithBody(const std::string &body) {
 
 // Every truncation and a sweep of single-byte damage of a valid file of each adapter.
 TEST(MalformedInput, TruncatedAndDamagedFilesAreRejectedOrValid) {
-    const auto seeds = fuzz::seeds();
-    ASSERT_EQ(seeds.size(), std::size(adapters) + 1);
-    for (std::size_t selector = 0; selector < std::size(adapters); ++selector) {
-        const auto file = seeds[selector].substr(1);
+    std::vector<std::size_t> covered(std::size(adapters) + 1);
+    for (const auto &seed : fuzz::seeds()) {
+        const auto selector = static_cast<unsigned char>(seed[0]);
+        ++covered[selector];
+        if (selector == std::size(adapters))
+            continue; // CSV: HostileMailMergeCsvIsRejectedOrUsable
+        const auto file = seed.substr(1);
         // Seeds are documents, not templates or macro packages: macro-enabled formats refuse
         // a DOCX without macros and the OpenDocument template reader refuses a document.
         const bool otherKind = adapters[selector] == DocumentFormat::Docm ||
@@ -91,6 +99,9 @@ TEST(MalformedInput, TruncatedAndDamagedFilesAreRejectedOrValid) {
                 parse(adapters[selector], damaged);
             }
     }
+    // Every adapter has at least one seed (DOC: the Word-saved fixtures).
+    for (std::size_t selector = 0; selector < covered.size(); ++selector)
+        EXPECT_GT(covered[selector], 0u) << "no seed for selector " << selector;
 }
 
 TEST(MalformedInput, PackagePartsThatAreDamagedOrMissingAreRejectedOrValid) {
@@ -188,6 +199,25 @@ TEST(MalformedInput, HostileTextFormatsAreBoundedAndRejectedOrValid) {
               Outcome::Rejected);
     // None of the bounded cases may take long.
     EXPECT_LT(std::chrono::duration<double>(Clock::now() - start).count(), 30.0);
+}
+
+// Found by fuzzing: one byte of a Word table's paragraph properties (offset 3689 of the
+// fixture) leaves a row without its end mark before an ordinary paragraph. The reader kept
+// that row's cells, which indexed paragraphs of the finished table, and wrote out of bounds
+// when the next table started.
+TEST(MalformedInput, DocRowWithoutAnEndMarkBeforeABodyParagraphIsKept) {
+    std::ifstream in(std::filesystem::path(WORDFORGE_FIXTURES) / "doc" / "doc-table.doc",
+                     std::ios::binary);
+    std::string file{std::istreambuf_iterator<char>(in), {}};
+    ASSERT_EQ(file.size(), 29696u);
+    ASSERT_EQ(static_cast<unsigned char>(file[3689]), 0xf7);
+    file[3689] = 0x59;
+    fuzz::ensureGuiApplication();
+    const auto imported = readDocumentFile(DocumentFormat::Doc, file);
+    EXPECT_NO_THROW(validateDocument(imported.document));
+    EXPECT_NE(std::ranges::find(imported.warnings, "An unfinished table row was kept as "
+                                                   "ordinary paragraphs after its table."),
+              imported.warnings.end());
 }
 
 TEST(MalformedInput, HostileMailMergeCsvIsRejectedOrUsable) {

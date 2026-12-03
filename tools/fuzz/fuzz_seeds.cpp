@@ -3,6 +3,9 @@
 #include "core/formats/document_file.hpp"
 
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 
 namespace wf::fuzz {
 namespace {
@@ -65,7 +68,18 @@ std::vector<std::string> seeds() {
                 if (&document == &samples[2])
                     throw;
             }
-    result.push_back(seedInput(std::size(writers),
+    // DOC has no writer: the Word-saved test fixtures, when the source tree is at hand.
+#ifdef WORDFORGE_FIXTURES
+    std::error_code error;
+    for (const auto &entry :
+         std::filesystem::directory_iterator(std::filesystem::path(WORDFORGE_FIXTURES) / "doc", error))
+        if (entry.path().extension() == ".doc") {
+            std::ifstream in(entry.path(), std::ios::binary);
+            result.push_back(seedInput(std::size(writers),
+                                       {std::istreambuf_iterator<char>(in), {}}));
+        }
+#endif
+    result.push_back(seedInput(std::size(writers) + 1,
                                "Name,City,Note\r\nAda,London,\"Quoted, with comma\"\r\n"
                                "Grace,\"New\nYork\",\"Say \"\"hi\"\"\"\r\n"));
     return result;

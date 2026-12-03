@@ -130,6 +130,18 @@ jobs:
           cmake --build --preset release
       - name: Test real document and desktop paths
         run: ctest --preset release
+      - name: Format tests and fuzzing with bounds-checked containers
+        # The toolchain has no sanitizer runtime; libc++ hardening traps out-of-bounds
+        # container access, which found a DOC import heap overflow that Release missed.
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake -S . -B build/hardened -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=clang++ -DWORDFORGE_FORMATS_ONLY=ON \
+            -DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+          cmake --build build/hardened
+          ctest --test-dir build/hardened --output-on-failure
+          build/hardened/wordforge_fuzz --seconds 60 --seed "$GITHUB_RUN_ID"
       - name: Record installed dependencies
         run: pacman -Q
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

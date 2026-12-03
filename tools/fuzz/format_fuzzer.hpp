@@ -17,6 +17,6 @@ void consume(const std::uint8_t *data, std::size_t size);
 std::string seedInput(std::size_t selector, const std::string &file);
 // Valid inputs for every adapter, written by the format writers from one sample document
 // (with a table, a footnote, a comment, a bookmark, a link, a list and a section break),
-// plus a CSV file.
+// the Word-saved DOC fixtures (when built with WORDFORGE_FIXTURES), plus a CSV file.
 std::vector<std::string> seeds();
 } // namespace wf::fuzz

@@ -1,5 +1,5 @@
 // Parser fuzz target for every import adapter: native, DOCX (and DOCM/DOTX/DOTM), plain
-// text, RTF, Markdown, ODT/OTT, HTML, MHTML and CSV mail-merge data.
+// text, RTF, Markdown, ODT/OTT, HTML, MHTML, Word 97-2003 DOC and CSV mail-merge data.
 //
 // The first input byte chooses the adapter; the rest is the file. An adapter may reject
 // its input with a std::exception. Anything else is a failure: a crash, a sanitizer report,
@@ -30,6 +30,7 @@ constexpr DocumentFormat adapters[]{
     DocumentFormat::Dotx,     DocumentFormat::Dotm, DocumentFormat::PlainText,
     DocumentFormat::Rtf,      DocumentFormat::Markdown, DocumentFormat::Odt,
     DocumentFormat::Ott,      DocumentFormat::Html, DocumentFormat::Mhtml,
+    DocumentFormat::Doc,
 };
 constexpr std::size_t adapterCount = std::size(adapters);
 
@@ -42,7 +43,7 @@ constexpr std::size_t adapterCount = std::size(adapters);
 const char *name(std::size_t selector) {
     static constexpr const char *names[]{"native", "docx", "docm", "dotx", "dotm", "text",
                                          "rtf",    "markdown", "odt", "ott", "html", "mhtml",
-                                         "csv"};
+                                         "doc",    "csv"};
     return names[selector];
 }
 

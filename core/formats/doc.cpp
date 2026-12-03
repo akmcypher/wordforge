@@ -902,9 +902,27 @@ struct Reader {
         std::size_t section = 0;
         std::uint32_t start = 0;
 
+        // Ends the table being read. Paragraphs of a row that never reached its end mark
+        // follow the table as ordinary paragraphs, and the row state is cleared with the rest
+        // (its cells hold indices into `pending`).
         auto flushTable = [&] {
-            if (rows.empty())
+            if (!cell.empty())
+                rowCells.push_back(std::move(cell)), cell.clear();
+            std::vector<std::size_t> unfinished;
+            for (const auto &c : rowCells)
+                unfinished.insert(unfinished.end(), c.begin(), c.end());
+            rowCells.clear();
+            if (!unfinished.empty())
+                warn("An unfinished table row was kept as ordinary paragraphs after its table.");
+            const auto release = [&] {
+                for (const auto i : unfinished)
+                    document.paragraphs.push_back(std::move(pending[i].paragraph));
+                pending.clear();
+            };
+            if (rows.empty()) {
+                release();
                 return;
+            }
             std::size_t columns = 0;
             for (const auto &r : rows)
                 columns = std::max(columns, r.size());
@@ -943,7 +961,7 @@ struct Reader {
             document.tables.push_back(std::move(t));
             rows.clear();
             rowEdges.clear();
-            pending.clear();
+            release();
         };
 
         for (std::uint32_t cp = 0; cp < text.size(); ++cp) {
@@ -1015,12 +1033,6 @@ struct Reader {
                 for (auto &p : made)
                     document.paragraphs.push_back(std::move(p));
             }
-        }
-        if (!rowCells.empty() || !cell.empty()) {
-            warn("An unfinished table row was omitted.");
-            for (auto &c : rowCells)
-                for (const auto i : c)
-                    document.paragraphs.push_back(std::move(pending[i].paragraph));
         }
         flushTable();
         if (document.paragraphs.empty() || document.paragraphs.back().cell)

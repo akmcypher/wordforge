@@ -28,7 +28,9 @@ sanitizer or libFuzzer runtime.
   more than 256 levels deep before Qt reads them. The pre-scan is linear. Elements that
   HTML closes implicitly (`p`, `li`, table cells and so on) or that never close are not
   counted, so pages with unclosed paragraphs and list items still open.
-- **Fuzz harness** (`tools/fuzz`). `format_fuzzer.cpp` is one target for every adapter:
+- **Fuzz harness** (`tools/fuzz`). `format_fuzzer.cpp` is one target for every adapter,
+  including the Word 97-2003 DOC reader merged from main (seeded from its Word-saved
+  fixtures):
   the first byte chooses the adapter. Any outcome other than a `std::exception`
   rejection or a valid document is a failure: a crash, a sanitizer report, another
   exception type, an accepted document that fails `validateDocument`, or a native file
@@ -71,12 +73,28 @@ sanitizer or libFuzzer runtime.
      malformed-input tests now parse with an offscreen `QGuiApplication`, as the
      application does, and keep the input as a regression. Headless HTML import (a future
      command-line converter) needs one too; see below.
+  3. DOC heap corruption (exit status 0xC0000374), found after merging the new Word 97-2003
+     reader from main: a table row without its end mark followed by an ordinary paragraph
+     left that row's cell lists, which indexed the finished table's paragraphs, to be
+     written through when the next table began. One changed byte in the `doc-table.doc`
+     fixture triggers it. A libc++ hardened build (`_LIBCPP_HARDENING_MODE_DEBUG`) turned
+     it into a bounds-check trap; frame-pointer walking and `llvm-symbolizer` placed it in
+     `Reader::build`'s `flushTable`. The reader now keeps such a row's paragraphs after
+     the table, in reading order, with a warning
+     (`MalformedInput.DocRowWithoutAnEndMarkBeforeABodyParagraphIsKept`). Before, an
+     unfinished row at the end of the document was placed before its table and its last
+     cell was dropped.
+- After the DOC fix, with DOC fixtures among the seeds: 4 × 120 s Release (two seeds were
+  the crash above) and 4 × 180 s hardened, 2,606,533 hardened inputs, no failures.
+  The Windows CI job now builds the formats with libc++ hardening, runs their tests and
+  fuzzes for 60 s with the run's id as the seed.
   `--save-from N` writes each input from mutation N before it is parsed, for failures
   (such as stack overflows) that no handler can catch.
 
 ## Not covered
 
-- No sanitizer run on Windows (no runtime in the toolchain). The desktop, layout and
+- No sanitizer run on Windows (no runtime in the toolchain); libc++ hardening covers
+  container bounds only, not raw pointers or use after free. The desktop, layout and
   rendering code is not built with sanitizers in CI, only the model and formats.
 - libFuzzer runs for two minutes per CI run with no corpus kept between runs. Longer
   campaigns (OSS-Fuzz or a scheduled job) and a structure-aware DOCX mutator are not set
