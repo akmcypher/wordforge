@@ -1226,6 +1226,31 @@ std::map<std::string, std::string> wordBookmarkNames(const std::vector<Bookmark>
     return result;
 }
 } // namespace
+bool docxEditingRestricted(const Document &document) {
+    if (!document.preserved)
+        return false;
+    for (const auto &part : document.preserved->parts) {
+        if (part.contentType !=
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml")
+            continue;
+        auto settings = xml(part.data);
+        for (auto node : settings.document_element().children()) {
+            if (!is(node, "documentProtection"))
+                continue;
+            const auto enforcement = attr(node, "enforcement");
+            // Word treats omitted enforcement as enabled when a restriction is present.
+            if (enforcement == "0" || enforcement == "false" || enforcement == "off")
+                continue;
+            const auto edit = attr(node, "edit");
+            const auto formatting = attr(node, "formatting");
+            if ((!edit.empty() && edit != "none") ||
+                formatting == "1" || formatting == "true" || formatting == "on")
+                return true;
+        }
+    }
+    return false;
+}
+
 DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPicture) {
     auto parts = opc::read(bytes);
     if (!parts.contains("[Content_Types].xml"))
@@ -3395,7 +3420,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     else if (hasMacroParts)
         warn(warnings, "The file declares macro data without a macro-enabled main part. "
                        "The original package cannot be saved.");
-    if (opaqueContent || hasMacroParts || macroPackage) {
+    if (opaqueContent || hasMacroParts || macroPackage || docxEditingRestricted(document)) {
         // opc::read verified paths, duplicates, checksums, count and package/expansion
         // limits before these bytes became eligible for exact no-edit roundtrip.
         document.pruneUnusedImages();
@@ -3534,6 +3559,8 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                                      "link targets rejected during import.");
         if (unchangedDocxModel(document, document.docxSource->baseline))
             return document.docxSource->bytes;
+        if (docxEditingRestricted(document.docxSource->baseline))
+            throw std::runtime_error("Cannot save changes to a Word document with enforced editing restrictions.");
         if (auto edited = preservedTextEdit(document, *document.docxSource)) return *edited;
         throw std::runtime_error("Cannot preserve unsupported content for this DOCX edit. "
                                  "Only one uniquely mapped plain text span can be changed; "

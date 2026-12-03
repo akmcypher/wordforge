@@ -199,6 +199,8 @@ Name expandedName(pugi::xml_node node, std::string_view name, bool attribute = f
 
 Name expectedName(std::string_view name) {
     const auto colon = name.find(':');
+    if (name.substr(0, colon) == "xml")
+        return {xmlNamespace, name.substr(colon + 1)};
     for (const auto &[prefix, uri] : namespaces)
         if (prefix == name.substr(0, colon))
             return {uri, name.substr(colon + 1)};
@@ -321,6 +323,23 @@ using Warnings = std::set<std::string>;
 using Properties = std::map<std::string_view, std::string_view>;
 constexpr auto formattingLoss = "Some OpenDocument formatting values or properties are omitted.";
 constexpr auto namedLoss = "Named OpenDocument styles are applied as direct formatting.";
+constexpr auto listLoss = "Some OpenDocument list items are imported without their list markers.";
+
+void warnAttributes(pugi::xml_node node, std::initializer_list<std::string_view> supported,
+                    Warnings &warnings);
+
+std::optional<unsigned> unsignedAttribute(pugi::xml_attribute attr) {
+    if (!attr)
+        return std::nullopt;
+    std::string_view value = attr.value();
+    if (value.starts_with('+'))
+        value.remove_prefix(1);
+    unsigned result = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (error != std::errc{} || end != value.data() + value.size())
+        return std::nullopt;
+    return result;
+}
 
 std::optional<double> number(std::string_view value) {
     if (value.starts_with('+'))
@@ -425,14 +444,96 @@ struct Rule {
     bool resolved = false;
 };
 
+using ListStyle = std::array<std::optional<ListLevel>, listLevels>;
+
+bool listLabelPart(std::u16string_view label) {
+    for (std::size_t i = 0; i < label.size(); ++i) {
+        const auto ch = label[i];
+        if (ch < 32 || (ch == u'%' && i + 1 < label.size() && label[i + 1] >= u'1' &&
+                        label[i + 1] <= u'9'))
+            return false;
+    }
+    return true;
+}
+
+std::optional<ListLevel> readListLevel(pugi::xml_node node, unsigned level, Warnings &warnings) {
+    const auto properties = child(node, "style:text-properties");
+    for (auto item : node.children())
+        if (item.type() == pugi::node_element)
+            warnings.emplace("OpenDocument list label formatting and layout are approximated.");
+    if (is(node, "text:list-level-style-bullet")) {
+        warnAttributes(node, {"text:level", "text:bullet-char", "text:style-name"}, warnings);
+        const std::string_view value = attribute(node, "text:bullet-char").value();
+        if (value.empty() || value.size() > 4)
+            return std::nullopt;
+        auto label = utf16(std::string(value));
+        if (label == u"\uf0b7" && std::string_view(attribute(properties, "style:font-name").value()) == "Symbol")
+            label = u"\u2022";
+        if (!listLabelPart(label))
+            return std::nullopt;
+        return ListLevel{NumberFormat::Bullet, std::move(label), 1};
+    }
+    if (!is(node, "text:list-level-style-number"))
+        return std::nullopt;
+
+    warnAttributes(node, {"text:level", "text:style-name", "text:start-value",
+                          "text:display-levels", "style:num-format", "style:num-prefix",
+                          "style:num-suffix", "style:num-letter-sync"}, warnings);
+    const std::string_view format = attribute(node, "style:num-format").value();
+    if (format != "1")
+        return std::nullopt;
+    const auto display = attribute(node, "text:display-levels");
+    if (display && unsignedAttribute(display) != 1)
+        return std::nullopt;
+    const auto start = attribute(node, "text:start-value");
+    const auto value = start ? unsignedAttribute(start) : std::optional<unsigned>{1};
+    if (!value || !*value || *value > 32767)
+        return std::nullopt;
+    const std::string_view prefix = attribute(node, "style:num-prefix").value();
+    const std::string_view suffix = attribute(node, "style:num-suffix").value();
+    if (prefix.size() + suffix.size() > 120)
+        return std::nullopt;
+    auto before = utf16(std::string(prefix));
+    auto after = utf16(std::string(suffix));
+    if (before.size() + after.size() > 30 || !listLabelPart(before) || !listLabelPart(after))
+        return std::nullopt;
+    before += u'%';
+    before += static_cast<char16_t>(u'0' + level);
+    before += after;
+    return ListLevel{NumberFormat::Decimal, std::move(before), *value};
+}
+
 struct Styles {
     explicit Styles(Warnings &warnings) : warnings(warnings) {}
 
     Warnings &warnings;
     std::map<std::pair<std::string_view, std::string_view>, Rule> rules;
     std::map<std::string_view, std::string_view> fonts;
+    std::map<std::string_view, ListStyle> lists;
     Rule paragraphDefaults, textDefaults;
     bool hasParagraphDefaults = false, hasTextDefaults = false;
+
+    void addList(pugi::xml_node node) {
+        warnAttributes(node, {"style:name", "style:display-name", "text:consecutive-numbering"},
+                       warnings);
+        const std::string_view name = attribute(node, "style:name").value();
+        if (name.empty() || name.size() > 256 || lists.size() >= maxStyles)
+            fail("Invalid or excessive OpenDocument list styles");
+        ListStyle levels;
+        const std::string_view consecutive = attribute(node, "text:consecutive-numbering").value();
+        for (auto item : node.children()) {
+            if (item.type() != pugi::node_element)
+                continue;
+            const auto level = unsignedAttribute(attribute(item, "text:level"));
+            if (!level || !*level || *level > listLevels || levels[*level - 1] ||
+                (*level > 1 && (consecutive == "true" || consecutive == "1"))) {
+                warnings.emplace(listLoss);
+                continue;
+            }
+            levels[*level - 1] = readListLevel(item, *level, warnings);
+        }
+        lists.insert_or_assign(name, std::move(levels));
+    }
 
     void add(pugi::xml_node root, bool contentPart) {
         auto declarations = child(root, "office:font-face-decls");
@@ -468,6 +569,10 @@ struct Styles {
             for (auto node : container.children()) {
                 if (node.type() != pugi::node_element)
                     continue;
+                if (is(node, "text:list-style")) {
+                    addList(node);
+                    continue;
+                }
                 const bool defaults = is(node, "style:default-style");
                 const std::string_view family = attribute(node, "style:family").value();
                 if ((!defaults && !is(node, "style:style")) ||
@@ -726,12 +831,25 @@ struct InlineFormat {
     std::string link;
 };
 
+struct ListMarker {
+    ListKind kind = ListKind::None;
+    std::uint64_t id = 0;
+    std::uint8_t level = 0;
+};
+
 struct Importer {
     Warnings warnings;
     Styles styles{warnings};
     Document document;
     std::size_t textUnits = 0, runs = 0, contentVisits = 0;
     bool omittedBlock = false;
+
+    struct ListInstance {
+        std::string_view style;
+        std::size_t index;
+    };
+    std::optional<ListInstance> precedingList;
+    std::map<std::string_view, ListInstance> namedLists;
 
     void visitContent() {
         if (++contentVisits > maxNodes)
@@ -879,6 +997,9 @@ struct Importer {
                     next.style = paragraph.style;
                     next.cell = paragraph.cell;
                     next.pageBreakBefore = false;
+                    next.list = ListKind::None;
+                    next.listId = 0;
+                    next.listLevel = 0;
                     next.runs.clear();
                     if (pendingSpace) {
                         append(u" ", *pendingSpace);
@@ -902,11 +1023,15 @@ struct Importer {
         }
     };
 
-    void addParagraph(pugi::xml_node node, std::optional<TableCell> cell = {}) {
+    void addParagraph(pugi::xml_node node, std::optional<TableCell> cell = {},
+                      ListMarker marker = {}) {
         const bool heading = is(node, "text:h");
         warnAttributes(node, {"text:style-name", "text:outline-level"}, warnings);
         Paragraph p;
         p.cell = cell;
+        p.list = marker.kind;
+        p.listId = marker.id;
+        p.listLevel = marker.level;
         p.runs.clear();
         p.direct = AllParagraphFields;
         p.spaceAfter = 0;
@@ -940,6 +1065,88 @@ struct Importer {
         InlineReader reader{*this, std::move(p), std::move(base), {}, false};
         reader.read(node, reader.base);
         reader.finishParagraph();
+    }
+
+    void addListItems(pugi::xml_node list, std::optional<ListInstance> instance, std::size_t level) {
+        const auto styleName = attribute(list, "text:style-name");
+        if (level) {
+            warnAttributes(list, {"text:style-name", "xml:id"}, warnings);
+            if (styleName && instance && styleName.value() != instance->style)
+                instance.reset();
+        }
+        for (auto item : list.children()) {
+            visitContent();
+            const bool header = is(item, "text:list-header");
+            if (!header && !is(item, "text:list-item")) {
+                if (item.type() == pugi::node_element || nonWhitespaceText(item))
+                    warnings.emplace("Unsupported OpenDocument list content is omitted.");
+                continue;
+            }
+            warnAttributes(item, {"xml:id"}, warnings);
+            ListMarker marker;
+            if (!header && instance && level < listLevels &&
+                !attribute(item, "text:style-override")) {
+                const auto &definition = document.lists[instance->index];
+                if (const auto &format = styles.lists.at(instance->style)[level]) {
+                    marker = {format->format == NumberFormat::Bullet ? ListKind::Bullet
+                                                                    : ListKind::Decimal,
+                              definition.id, static_cast<std::uint8_t>(level)};
+                }
+            }
+            bool first = !header;
+            for (auto block : item.children()) {
+                visitContent();
+                if (is(block, "text:p") || is(block, "text:h")) {
+                    if (first && marker.kind == ListKind::None)
+                        warnings.emplace(listLoss);
+                    addParagraph(block, {}, first ? marker : ListMarker{});
+                    first = false;
+                } else if (is(block, "text:list")) {
+                    addListItems(block, instance, level + 1);
+                    first = false;
+                } else if (!is(block, "text:soft-page-break") &&
+                           (block.type() == pugi::node_element || nonWhitespaceText(block))) {
+                    warnings.emplace("Unsupported OpenDocument list content is omitted.");
+                }
+            }
+        }
+    }
+
+    void addList(pugi::xml_node node) {
+        warnAttributes(node, {"text:style-name", "text:continue-numbering", "text:continue-list",
+                              "xml:id"}, warnings);
+        const std::string_view name = attribute(node, "text:style-name").value();
+        const auto style = styles.lists.find(name);
+        std::optional<ListInstance> instance;
+        if (style != styles.lists.end()) {
+            if (const auto reference = attribute(node, "text:continue-list")) {
+                const auto found = namedLists.find(reference.value());
+                if (found != namedLists.end() && found->second.style == name)
+                    instance = found->second;
+                else
+                    warnings.emplace("An OpenDocument list continuation could not be resolved.");
+            } else {
+                const std::string_view value = attribute(node, "text:continue-numbering").value();
+                if ((value == "true" || value == "1") && precedingList && precedingList->style == name)
+                    instance = precedingList;
+            }
+            if (!instance) {
+                if (document.lists.size() >= maxStyles)
+                    fail("Too many OpenDocument list instances");
+                instance = ListInstance{name, document.lists.size()};
+                ListDefinition definition;
+                definition.id = document.allocateId();
+                for (std::size_t i = 0; i < listLevels; ++i)
+                    if (style->second[i])
+                        definition.levels[i] = *style->second[i];
+                document.lists.push_back(std::move(definition));
+            }
+            if (const auto id = attribute(node, "xml:id"); id &&
+                !namedLists.emplace(id.value(), *instance).second)
+                fail("Duplicate OpenDocument list identifier");
+        }
+        precedingList = instance;
+        addListItems(node, instance, 0);
     }
 
     bool cellParagraphs(pugi::xml_node parent, std::optional<TableCell> cell = {}) {
@@ -1113,14 +1320,14 @@ struct Importer {
         for (auto node : text.children()) {
             if (is(node, "text:p") || is(node, "text:h")) {
                 addParagraph(node);
+            } else if (is(node, "text:list")) {
+                addList(node);
             } else if (is(node, "text:soft-page-break") ||
                        (is(node, "table:table") && addTable(node))) {
                 continue;
             } else if (node.type() == pugi::node_element) {
                 omittedBlock = true;
-                if (is(node, "text:list"))
-                    warnings.emplace("OpenDocument lists and their contents are omitted.");
-                else if (is(node, "table:table"))
+                if (is(node, "table:table"))
                     warnings.emplace("OpenDocument tables and their contents are omitted.");
                 else
                     warnings.emplace("Unsupported OpenDocument blocks are omitted, including "

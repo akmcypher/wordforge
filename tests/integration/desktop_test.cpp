@@ -3,6 +3,8 @@
 #include "apps/desktop/page_view.hpp"
 #include "apps/desktop/recovery_file.hpp"
 #include "apps/desktop/spelling.hpp"
+#include "core/formats/docx.hpp"
+#include "core/formats/document_file.hpp"
 #include "core/formats/zip_package.hpp"
 #include <QAction>
 #include <QTimer>
@@ -22,12 +24,14 @@
 #include <QImage>
 #include <QIcon>
 #include <QInputDialog>
+#include <QInputMethodEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QTreeWidget>
 #include <QMenuBar>
 #include <QMimeData>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSet>
 #include <QSpinBox>
@@ -51,6 +55,127 @@
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
+    void wordEditingRestrictionsOpenInReadOnlyView() {
+        wf::Editor editor;
+        editor.replace(u"Protected text");
+        auto parts = wf::opc::read(wf::serializeDocx(editor.document));
+        auto &types = parts.at("[Content_Types].xml");
+        types.insert(types.rfind("</Types>"),
+                     "<Override PartName='/word/settings.xml' ContentType='application/"
+                     "vnd.openxmlformats-officedocument.wordprocessingml.settings+xml'/>");
+        auto &rels = parts.at("word/_rels/document.xml.rels");
+        rels.insert(rels.rfind("</Relationships>"),
+                    "<Relationship Id='rIdProtection' Type='http://schemas.openxmlformats.org/"
+                    "officeDocument/2006/relationships/settings' Target='settings.xml'/>");
+        const std::string settingsStart =
+            "<w:settings xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>";
+        parts["word/settings.xml"] = settingsStart +
+            "<w:documentProtection w:edit='readOnly' w:enforcement='1'/></w:settings>";
+        auto protectedSource = wf::opc::write(parts);
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto source = dir.filePath("protected.docx");
+        QFile input(source);
+        QVERIFY(input.open(QIODevice::WriteOnly));
+        QCOMPARE(input.write(QByteArray::fromStdString(protectedSource)),
+                 static_cast<qint64>(protectedSource.size()));
+        input.close();
+
+        wf::MainWindow window;
+        window.openFile(source);
+        auto *view = window.pageView();
+        view->selectAll();
+        QCOMPARE(view->selectedText(), QString("Protected text"));
+        view->copy();
+        QCOMPARE(QApplication::clipboard()->text(), QString("Protected text"));
+        view->insertText("Edited");
+        view->align(wf::Alignment::Right);
+        QInputMethodEvent inputMethod("Editing", {});
+        inputMethod.setCommitString("Edited by input method");
+        QApplication::sendEvent(view, &inputMethod);
+        QCOMPARE(view->document().text(), u"Protected text");
+        QCOMPARE(view->document().paragraphs[0].alignment, wf::Alignment::Left);
+        QVERIFY(window.windowTitle().contains("Read only"));
+        QCOMPARE(wf::serializeDocx(view->document()), protectedSource);
+        wf::Editor modified;
+        modified.reset(view->document());
+        modified.replace(u"Programmatic edit");
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, wf::serializeDocx(modified.document));
+
+        parts["word/settings.xml"] = settingsStart +
+            "<w:documentProtection w:edit='readOnly' w:enforcement='off'/></w:settings>";
+        view->setDocument(wf::parseDocx(wf::opc::write(parts)).document);
+        view->selectAll();
+        view->insertText("Editable");
+        QCOMPARE(view->document().text(), u"Editable");
+    }
+
+    void mailMergePreviewsRecordsAndWritesSeparateDocxCopies() {
+        const bool nativeDialogs = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restoreDialogs = qScopeGuard([nativeDialogs] {
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogs);
+        });
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QFile csv(directory.filePath("contacts.csv"));
+        QVERIFY(csv.open(QIODevice::WriteOnly));
+        QCOMPARE(csv.write("Name\nAda\nBen\n"), 13);
+        csv.close();
+
+        wf::MainWindow window;
+        window.pageView()->setDocument({});
+        window.pageView()->insertText("Dear ");
+        window.show();
+        auto *action = window.findChild<QAction *>("mailMergeAction");
+        QVERIFY(action);
+        action->trigger();
+
+        const auto choose = [&](const QString &path) {
+            QTimer::singleShot(0, &window, [path] {
+                if (auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    if (picker->fileMode() == QFileDialog::Directory)
+                        picker->setDirectory(path);
+                    else
+                        picker->selectFile(path);
+                    QMetaObject::invokeMethod(picker, "accept");
+                }
+            });
+        };
+        auto *dialog = window.findChild<QDialog *>("mailMergeDialog");
+        QVERIFY(dialog);
+        auto *load = dialog->findChild<QPushButton *>("mailMergeLoad");
+        auto *insert = dialog->findChild<QPushButton *>("mailMergeInsert");
+        auto *record = dialog->findChild<QSpinBox *>("mailMergeRecord");
+        auto *preview = dialog->findChild<QPlainTextEdit *>("mailMergePreview");
+        auto *generate = dialog->findChild<QPushButton *>("mailMergeGenerate");
+        QVERIFY(load && insert && record && preview && generate);
+
+        choose(csv.fileName());
+        load->click();
+        QVERIFY(insert->isEnabled());
+        insert->click();
+        record->setValue(2);
+        QCOMPARE(preview->toPlainText(), QString("Dear Ben"));
+        QVERIFY(generate->isEnabled());
+        choose(directory.path());
+        generate->click();
+
+        const auto batches = QDir(directory.path()).entryList(
+            {"Wordforge merge-*"}, QDir::Dirs | QDir::NoDotAndDotDot);
+        QCOMPARE(batches.size(), 1);
+        const QDir batch(directory.filePath(batches.front()));
+        for (const auto &[name, text] :
+             {std::pair{"Letter-0001.docx", u"Dear Ada"}, std::pair{"Letter-0002.docx", u"Dear Ben"}}) {
+            QFile copy(batch.filePath(name));
+            QVERIFY(copy.open(QIODevice::ReadOnly));
+            const auto reopened = wf::readDocumentFile(wf::DocumentFormat::Docx, copy.readAll().toStdString());
+            QCOMPARE(reopened.document.text(), std::u16string(text));
+        }
+        QCOMPARE(window.pageView()->document().text(), std::u16string(u"Dear {{Name}}"));
+    }
+
     void navigationPaneFollowsTheDocument() {
         wf::MainWindow window;
         window.resize(1000, 700);
