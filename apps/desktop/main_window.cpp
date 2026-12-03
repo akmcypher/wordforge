@@ -2,6 +2,7 @@
 #include "apps/desktop/appearance.hpp"
 #include "apps/desktop/bookmarks_dialog.hpp"
 #include "apps/desktop/commands.hpp"
+#include "apps/desktop/mail_merge_dialog.hpp"
 #include "apps/desktop/pictures.hpp"
 #include "apps/desktop/search_bar.hpp"
 #include "apps/desktop/shell.hpp"
@@ -657,6 +658,8 @@ void MainWindow::buildUi() {
               "wordCount"),
         "Tools");
     connect(countAction, &QAction::triggered, this, &MainWindow::showWordCount);
+    auto *mergeAction = commands->add(named(tools->addAction("Mail merge…"), "mailMerge"), "Tools");
+    connect(mergeAction, &QAction::triggered, this, [this] { openMailMerge(*view_, this); });
     tools->addSeparator();
     auto *spellAction = commands->add(
         named(tools->addAction("Check spelling as you type", QKeySequence(Qt::Key_F7)),

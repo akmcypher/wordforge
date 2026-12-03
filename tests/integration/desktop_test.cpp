@@ -4,6 +4,7 @@
 #include "apps/desktop/recovery_file.hpp"
 #include "apps/desktop/spelling.hpp"
 #include "core/formats/docx.hpp"
+#include "core/formats/document_file.hpp"
 #include "core/formats/zip_package.hpp"
 #include <QAction>
 #include <QTimer>
@@ -30,6 +31,7 @@
 #include <QTreeWidget>
 #include <QMenuBar>
 #include <QMimeData>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSet>
 #include <QSpinBox>
@@ -107,6 +109,71 @@ class DesktopTest : public QObject {
         view->selectAll();
         view->insertText("Editable");
         QCOMPARE(view->document().text(), u"Editable");
+    }
+
+    void mailMergePreviewsRecordsAndWritesSeparateDocxCopies() {
+        const bool nativeDialogs = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restoreDialogs = qScopeGuard([nativeDialogs] {
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogs);
+        });
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QFile csv(directory.filePath("contacts.csv"));
+        QVERIFY(csv.open(QIODevice::WriteOnly));
+        QCOMPARE(csv.write("Name\nAda\nBen\n"), 13);
+        csv.close();
+
+        wf::MainWindow window;
+        window.pageView()->setDocument({});
+        window.pageView()->insertText("Dear ");
+        window.show();
+        auto *action = window.findChild<QAction *>("mailMergeAction");
+        QVERIFY(action);
+        action->trigger();
+
+        const auto choose = [&](const QString &path) {
+            QTimer::singleShot(0, &window, [path] {
+                if (auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    if (picker->fileMode() == QFileDialog::Directory)
+                        picker->setDirectory(path);
+                    else
+                        picker->selectFile(path);
+                    QMetaObject::invokeMethod(picker, "accept");
+                }
+            });
+        };
+        auto *dialog = window.findChild<QDialog *>("mailMergeDialog");
+        QVERIFY(dialog);
+        auto *load = dialog->findChild<QPushButton *>("mailMergeLoad");
+        auto *insert = dialog->findChild<QPushButton *>("mailMergeInsert");
+        auto *record = dialog->findChild<QSpinBox *>("mailMergeRecord");
+        auto *preview = dialog->findChild<QPlainTextEdit *>("mailMergePreview");
+        auto *generate = dialog->findChild<QPushButton *>("mailMergeGenerate");
+        QVERIFY(load && insert && record && preview && generate);
+
+        choose(csv.fileName());
+        load->click();
+        QVERIFY(insert->isEnabled());
+        insert->click();
+        record->setValue(2);
+        QCOMPARE(preview->toPlainText(), QString("Dear Ben"));
+        QVERIFY(generate->isEnabled());
+        choose(directory.path());
+        generate->click();
+
+        const auto batches = QDir(directory.path()).entryList(
+            {"Wordforge merge-*"}, QDir::Dirs | QDir::NoDotAndDotDot);
+        QCOMPARE(batches.size(), 1);
+        const QDir batch(directory.filePath(batches.front()));
+        for (const auto &[name, text] :
+             {std::pair{"Letter-0001.docx", u"Dear Ada"}, std::pair{"Letter-0002.docx", u"Dear Ben"}}) {
+            QFile copy(batch.filePath(name));
+            QVERIFY(copy.open(QIODevice::ReadOnly));
+            const auto reopened = wf::readDocumentFile(wf::DocumentFormat::Docx, copy.readAll().toStdString());
+            QCOMPARE(reopened.document.text(), std::u16string(text));
+        }
+        QCOMPARE(window.pageView()->document().text(), std::u16string(u"Dear {{Name}}"));
     }
 
     void navigationPaneFollowsTheDocument() {

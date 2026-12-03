@@ -1,5 +1,6 @@
 #include "core/formats/native.hpp"
 #include "core/formats/document_file.hpp"
+#include "core/formats/mail_merge.hpp"
 #include "core/formats/plain_text.hpp"
 #include <unicode/ucnv.h>
 #include "core/formats/zip_package.hpp"
@@ -1163,4 +1164,56 @@ TEST(NativeFormat, StrictWfg23RowPaginationAndOlderVersionRejection) {
         EXPECT_THROW(parseNative(package("headerRows='1'", "", version)), std::exception);
         EXPECT_THROW(parseNative(package("", flag + flag, version)), std::exception);
     }
+}
+TEST(MailMerge, ReadsQuotedUtf8CsvWithBomAndEmbeddedNewlines) {
+    const auto data = readMailMergeCsv(
+        "\xef\xbb\xbf" "Name,Address,Note\r\n"
+        "Zo\xc3\xab,\"31 Main St, Apt 1\",\"Line 1\r\nLine \"\"2\"\"\"\r\n"
+        "Pat,,\r\n");
+    EXPECT_EQ(data.columns, (std::vector<std::u16string>{u"Name", u"Address", u"Note"}));
+    EXPECT_EQ(data.records,
+              (std::vector<std::vector<std::u16string>>{
+                  {u"Zo\u00eb", u"31 Main St, Apt 1", u"Line 1\nLine \"2\""},
+                  {u"Pat", u"", u""}}));
+}
+
+TEST(MailMerge, RejectsAmbiguousOrMalformedCsv) {
+    EXPECT_THROW(readMailMergeCsv("Name,Name\nA,B"), std::invalid_argument);
+    EXPECT_THROW(readMailMergeCsv("Name,\nA,B"), std::invalid_argument);
+    EXPECT_THROW(readMailMergeCsv("Name,Address\nA"), std::invalid_argument);
+    EXPECT_THROW(readMailMergeCsv("Name\n\"A"), std::invalid_argument);
+    EXPECT_THROW(readMailMergeCsv("Name\n\"A\"B"), std::invalid_argument);
+    EXPECT_THROW(readMailMergeCsv("Name\nA\"B"), std::invalid_argument);
+}
+
+TEST(MailMerge, SkipsBlankLines) {
+    const auto data = readMailMergeCsv("Name,City\r\n\r\nAda,London\r\n\nGrace,Arlington\r\n\r\n");
+    ASSERT_EQ(data.records.size(), 2u);
+    EXPECT_EQ(data.records[1][0], u"Grace");
+    EXPECT_THROW(readMailMergeCsv("Name,City\n\n"), std::invalid_argument);
+}
+TEST(MailMerge, ReplacesSplitFieldsWithoutEditingTheTemplateOrRecursing) {
+    Document document;
+    CharacterStyle bold;
+    bold.bold = true;
+    document.paragraphs.edit(0).runs = {
+        wf::Run(u"Dear "), wf::Run(u"{{Na", bold), wf::Run(u"me}}", bold), wf::Run(u" / {{Note}}")};
+    document.paragraphs.edit(0).runs[1].direct = BoldField;
+    document.paragraphs.edit(0).runs[2].direct = BoldField;
+    const auto data = readMailMergeCsv("Name,Note\nAda,{{Name}}\nBen,\"A\nB\"");
+    const auto first = mergeMailRecord(document, data, 0);
+    const auto second = mergeMailRecord(document, data, 1);
+    EXPECT_EQ(first.text(), u"Dear Ada / {{Name}}");
+    EXPECT_EQ(second.text(), u"Dear Ben / A\nB");
+    ASSERT_GE(first.paragraphs[0].runs.size(), 3u);
+    EXPECT_TRUE(first.paragraphs[0].runs[1].style.bold);
+    EXPECT_EQ(document.text(), u"Dear {{Name}} / {{Note}}");
+    EXPECT_THROW(mergeMailRecord(document, data, 2), std::out_of_range);
+}
+
+TEST(MailMerge, ReportsMissingColumnBeforeGeneratingDocuments) {
+    Document document;
+    document.paragraphs.edit(0).runs = {wf::Run(u"Dear {{Name}}")};
+    EXPECT_THROW(mergeMailRecord(document, readMailMergeCsv("Address\nMain Street"), 0),
+                 std::invalid_argument);
 }
