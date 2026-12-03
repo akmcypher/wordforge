@@ -197,6 +197,7 @@ void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
         throw std::runtime_error("Document exceeds the current 16 MiB file limit");
     const auto bytes = file.readAll();
     auto imported = readDocumentFile(format->format, bytes.toStdString(), pictureToPng, textEncoding);
+    const bool readOnly = docxEditingRestricted(imported.document);
     if (!imported.warnings.empty()) {
         QStringList warnings;
         for (const auto &warning : imported.warnings)
@@ -204,14 +205,15 @@ void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
         const auto response = QMessageBox::warning(
             this, "Document import limitations",
             "Wordforge has limitations with this document:\n\n" + warnings.join("\n") +
-                "\n\nOpen an editable copy? The source file stays unchanged.",
+                (readOnly ? "\n\nOpen in read-only mode?" :
+                            "\n\nOpen an editable copy? The source file stays unchanged."),
             QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
         if (response != QMessageBox::Open)
             return;
     }
     view_->setDocument(std::move(imported.document));
     textFormat_ = std::move(imported.textFormat);
-    const bool copy = format->opensAsCopy || !imported.warnings.empty();
+    const bool copy = !readOnly && (format->opensAsCopy || !imported.warnings.empty());
     path_ = copy ? QString{} : path;
     dirty_ = copy;
     clearRecovery();
@@ -285,6 +287,8 @@ void MainWindow::exportText() {
     }
 }
 void MainWindow::save(bool saveAs) {
+    if (view_->isReadOnly() && !saveAs)
+        return;
     auto path = path_;
     QString selectedFilter;
     const auto macroPackage = wordMacroPackage(view_->document());
@@ -331,11 +335,12 @@ void MainWindow::save(bool saveAs) {
     }
 }
 void MainWindow::updateStatus() {
-    documentState_->setText(dirty_            ? "Unsaved changes"
+    documentState_->setText(view_->isReadOnly() ? "Read only"
+                            : dirty_         ? "Unsaved changes"
                             : path_.isEmpty() ? "New document"
                                               : "Saved locally");
     setWindowTitle((path_.isEmpty() ? QString("Untitled") : QFileInfo(path_).fileName()) +
-                   (dirty_ ? " *" : "") + " — Wordforge");
+                   (view_->isReadOnly() ? " (Read only)" : dirty_ ? " *" : "") + " — Wordforge");
     const auto total = counter_.count(view_->document()).words;
     const auto caret = view_->layout().caret(view_->selection().focus);
     const auto selection = view_->selection();

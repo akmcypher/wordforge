@@ -24,6 +24,7 @@ class PageView : public QAbstractScrollArea {
         return layout_;
     }
     void setDocument(Document);
+    bool isReadOnly() const { return readOnly_; }
     void insertText(const QString &);
     void format(const std::function<void(CharacterStyle &)> &);
     void align(Alignment);
@@ -185,6 +186,7 @@ class PageView : public QAbstractScrollArea {
     Layout layout_;
     QTimer blink_;
     bool caretVisible_ = true;
+    bool readOnly_ = false;
     double zoom_ = 1;
     QString preedit_;
     Position displayCaret_;

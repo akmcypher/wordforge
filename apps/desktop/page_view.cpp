@@ -1,4 +1,5 @@
 #include "apps/desktop/page_view.hpp"
+#include "core/formats/docx.hpp"
 #include "core/formats/html.hpp"
 #include "apps/desktop/pictures.hpp"
 #include "apps/desktop/spelling.hpp"
@@ -168,6 +169,8 @@ QString userName() {
 }
 } // namespace
 bool PageView::change(const std::function<void(Editor &)> &command) {
+    if (readOnly_)
+        return false;
     try {
         const auto revision = editor_.document.revision;
         Editor candidate = editor_;
@@ -202,6 +205,7 @@ bool PageView::change(const std::function<void(Editor &)> &command) {
     }
 }
 void PageView::setDocument(Document d) {
+    const bool readOnly = docxEditingRestricted(d);
     Editor candidate = editor_;
     candidate.reset(std::move(d));
     try {
@@ -210,6 +214,8 @@ void PageView::setDocument(Document d) {
         invalidateScene();
         editor_ = std::move(candidate);
         layout_ = std::move(nextLayout);
+        readOnly_ = readOnly;
+        setAttribute(Qt::WA_InputMethodEnabled, !readOnly_);
         preedit_.clear();
         displayCaret_ = editor_.selection.focus;
         emit layoutChanged();
@@ -360,9 +366,10 @@ bool PageView::rejectAllChanges() {
     return change([](Editor &candidate) { candidate.rejectAllChanges(); });
 }
 bool PageView::nextChange() {
-    bool found = false;
-    change([&](Editor &candidate) { found = candidate.nextChange(); });
-    return found;
+    if (!editor_.nextChange())
+        return false;
+    selectRange(editor_.selection);
+    return true;
 }
 bool PageView::setCommentText(std::uint64_t id, const std::u16string &text) {
     return change([&](Editor &candidate) { candidate.setCommentText(id, text); });
@@ -669,10 +676,14 @@ void PageView::copy() {
     QApplication::clipboard()->setMimeData(data);
 }
 void PageView::cut() {
+    if (readOnly_)
+        return;
     copy();
     insertText("");
 }
 void PageView::paste() {
+    if (readOnly_)
+        return;
     const auto *data = QApplication::clipboard()->mimeData();
     if (!data)
         return;
@@ -936,8 +947,9 @@ void PageView::contextMenuEvent(QContextMenuEvent *event) {
     const bool selected = editor_.selection.anchor != editor_.selection.focus;
     auto *cutAction = menu.addAction("Cut", this, &PageView::cut);
     auto *copyAction = menu.addAction("Copy", this, &PageView::copy);
-    menu.addAction("Paste", this, &PageView::paste);
-    cutAction->setEnabled(selected);
+    auto *pasteAction = menu.addAction("Paste", this, &PageView::paste);
+    pasteAction->setEnabled(!readOnly_);
+    cutAction->setEnabled(selected && !readOnly_);
     copyAction->setEnabled(selected);
     menu.exec(event->globalPos());
 }
@@ -1144,6 +1156,10 @@ void PageView::mouseMoveEvent(QMouseEvent *event) {
         QToolTip::hideText();
 }
 void PageView::inputMethodEvent(QInputMethodEvent *event) {
+    if (readOnly_) {
+        event->ignore();
+        return;
+    }
     if (event->replacementLength() || event->replacementStart()) {
         emit errorOccurred("Input-method replacement ranges are not supported yet");
         event->ignore();

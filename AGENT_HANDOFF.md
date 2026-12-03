@@ -33,6 +33,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   See `docs/evidence/2026-12-02-odt-checkpoint.md` for current verification.
   DOCM and DOTM use the guarded `DocxSource` save path and retain VBA parts as
   opaque bytes. Keep the package type check in `document_file.cpp`.
+  Word editing restrictions use the same original-package retention path.
+  The desktop opens protected files read-only and permits selection and copy.
   Picture replacement and compression share the bounded decoder in
   `apps/desktop/pictures.cpp` and the transactional image replacement command.
   Version 0.6.21 has 514 checksum-verified Word references (114 original, 400 new).
