@@ -23,6 +23,29 @@ TEST(Rendering, PdfCarriesWebLinksButSkipsLocalTargets) {
     EXPECT_EQ(bytes.find("private-local-test.txt"), std::string::npos);
 }
 
+TEST(Rendering, PdfJumpLinksUseNamedBookmarksAndOmitMissingDestinations) {
+    Editor editor;
+    editor.replace(u"Jump and Missing");
+    editor.insertPageBreak();
+    editor.replace(u"Target page");
+    editor.selection = {{1, 3}, {1, 3}};
+    editor.addBookmark("target");
+    editor.selection = {{0, 0}, {0, 4}};
+    editor.setLink("#target");
+    editor.selection = {{0, 9}, {0, 16}};
+    editor.setLink("#absent");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_EQ(layout.pageCount, 2u);
+    const auto bytes = renderPdf(layout, editor.document);
+    EXPECT_NE(bytes.find("/Dests"), std::string::npos);
+    const auto firstLink = bytes.find("/Subtype /Link");
+    ASSERT_NE(firstLink, std::string::npos);
+    EXPECT_EQ(bytes.find("/Subtype /Link", firstLink + 1), std::string::npos);
+    EXPECT_EQ(bytes.find("/URI"), std::string::npos);
+}
+
 TEST(Rendering, HeadersAndFootersArePaintedAndInvalidatePages) {
     Editor editor;
     editor.replace(u"body");

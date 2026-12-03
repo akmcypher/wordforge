@@ -12,17 +12,85 @@
 #include <include/encode/SkJpegEncoder.h>
 #include <include/encode/SkPngEncoder.h>
 #include <stdexcept>
+#include <unordered_map>
 namespace wf {
 namespace {
+struct PdfTarget {
+    sk_sp<SkData> data;
+    bool named = false;
+};
+
 struct PdfLinkRange {
     std::size_t start, end;
-    sk_sp<SkData> url;
+    PdfTarget target;
 };
 
 struct PdfLink {
     SkRect rectangle;
-    sk_sp<SkData> url;
+    PdfTarget target;
 };
+
+struct PdfBookmark {
+    SkPoint point;
+    sk_sp<SkData> name;
+};
+
+struct PdfBookmarks {
+    std::unordered_map<std::string_view, sk_sp<SkData>> byName;
+    std::vector<std::vector<PdfBookmark>> pages;
+};
+
+PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
+    PdfBookmarks result;
+    if (document.bookmarks.empty())
+        return result;
+    struct AnchoredBookmark {
+        Position position;
+        const Bookmark *bookmark;
+        std::size_t page = noBox;
+        SkPoint point{};
+    };
+    const auto positions = document.bookmarkPositions();
+    std::vector<AnchoredBookmark> ordered;
+    std::size_t index = 0;
+    for (const auto &bookmark : document.bookmarks) {
+        ordered.push_back({positions[index], &bookmark});
+        index += bookmark.end ? 2 : 1;
+    }
+    std::ranges::sort(ordered, {}, &AnchoredBookmark::position);
+    for (const auto &line : layout.lines) {
+        if (line.box != noBox && layout.cells[line.box].repeatedHeader)
+            continue;
+        const Position start{line.paragraph, line.start}, end{line.paragraph, line.end};
+        auto bookmark = std::ranges::lower_bound(ordered, start, {}, &AnchoredBookmark::position);
+        for (; bookmark != ordered.end() && bookmark->position <= end; ++bookmark) {
+            // At a wrap boundary, use the start of the next line, as the editor's caret does.
+            if (bookmark->page != noBox && bookmark->position != start)
+                continue;
+            const auto stop = std::ranges::find(line.caretStops, bookmark->position.offset,
+                                                &std::pair<std::size_t, double>::first);
+            const auto x = line.x + (stop == line.caretStops.end() ? 0 : stop->second);
+            auto y = line.baseline - line.shaped.ascent;
+            if (line.box != noBox && layout.cells[line.box].clipContent) {
+                const auto &cell = layout.cells[line.box];
+                y = std::clamp(y, cell.y, cell.y + cell.height);
+            }
+            bookmark->point = SkPoint::Make(x, y);
+            bookmark->page = line.page;
+        }
+    }
+    result.pages.resize(layout.pageCount);
+    for (const auto &bookmark : ordered) {
+        if (bookmark.page == noBox)
+            continue;
+        // Stable ASCII names keep punctuation and non-ASCII bookmark labels out of PDF names.
+        const auto key = "WordforgeBookmark" + std::to_string(bookmark.bookmark->id);
+        auto name = SkData::MakeWithCString(key.c_str());
+        result.byName.emplace(bookmark.bookmark->name, name);
+        result.pages[bookmark.page].push_back({bookmark.point, std::move(name)});
+    }
+    return result;
+}
 
 std::string escapedPdfUrl(std::string_view url) {
     constexpr std::string_view punctuation = "-._~:/?#[]@!$&'()*+,;=%";
@@ -41,20 +109,32 @@ std::string escapedPdfUrl(std::string_view url) {
     return escaped;
 }
 
-std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document &document) {
+std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document &document,
+                                           const PdfBookmarks &bookmarks) {
     std::unordered_map<std::size_t, std::vector<PdfLinkRange>> ranges;
     for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
         std::size_t start = 0;
         for (const auto &run : document.paragraphs[i].runs) {
             const auto end = start + run.text().size();
-            if (end > start && !run.atom() && !run.deleted && externalLink(run.link)) {
+            PdfTarget target;
+            if (end > start && !run.atom() && !run.deleted && !run.link.empty()) {
+                if (run.link.front() == '#') {
+                    if (const auto named = bookmarks.byName.find(std::string_view(run.link).substr(1));
+                        named != bookmarks.byName.end())
+                        target = {named->second, true};
+                } else if (externalLink(run.link)) {
+                    const auto url = escapedPdfUrl(run.link);
+                    target = {SkData::MakeWithCString(url.c_str()), false};
+                }
+            }
+            if (target.data) {
                 auto &links = ranges[i];
-                auto url = escapedPdfUrl(run.link);
                 if (!links.empty() && links.back().end == start &&
-                    url == static_cast<const char *>(links.back().url->data()))
+                    links.back().target.named == target.named &&
+                    *links.back().target.data == *target.data)
                     links.back().end = end;
                 else
-                    links.push_back({start, end, SkData::MakeWithCString(url.c_str())});
+                    links.push_back({start, end, std::move(target)});
             }
             start = end;
         }
@@ -89,7 +169,7 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
                                         std::abs(x2 - x1), line.height);
             if (!box.intersect(bounds))
                 continue;
-            if (!page.empty() && page.back().url.get() == target->url.get()) {
+            if (!page.empty() && page.back().target.data.get() == target->target.data.get()) {
                 auto &previous = page.back().rectangle;
                 if (previous.top() == box.top() && previous.bottom() == box.bottom() &&
                     previous.left() <= box.right() && box.left() <= previous.right()) {
@@ -97,7 +177,7 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
                     continue;
                 }
             }
-            page.push_back({box, target->url});
+            page.push_back({box, target->target});
         }
     }
     return pages;
@@ -106,7 +186,9 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
 std::string renderPdf(const Layout &layout, const Document *document, const std::string &creator) {
     PageRenderer renderer;
     renderer.synchronize(layout);
-    const auto links = document ? pdfLinks(layout, *document) : std::vector<std::vector<PdfLink>>{};
+    const auto bookmarks = document ? pdfBookmarks(layout, *document) : PdfBookmarks{};
+    const auto links = document ? pdfLinks(layout, *document, bookmarks)
+                                : std::vector<std::vector<PdfLink>>{};
     SkDynamicMemoryWStream stream;
     SkPDF::Metadata metadata;
     metadata.fCreator = SkString(creator.c_str());
@@ -125,9 +207,17 @@ std::string renderPdf(const Layout &layout, const Document *document, const std:
         auto *canvas = pdf->beginPage(static_cast<float>(layout.pageStyle(page).width),
                                       static_cast<float>(layout.pageStyle(page).height));
         renderer.drawPage(*canvas, page);
-        if (!links.empty())
-            for (const auto &link : links[page])
-                SkAnnotateRectWithURL(canvas, link.rectangle, link.url.get());
+        if (!bookmarks.pages.empty())
+            for (const auto &bookmark : bookmarks.pages[page])
+                SkAnnotateNamedDestination(canvas, bookmark.point, bookmark.name.get());
+        if (!links.empty()) {
+            for (const auto &link : links[page]) {
+                if (link.target.named)
+                    SkAnnotateLinkToDestination(canvas, link.rectangle, link.target.data.get());
+                else
+                    SkAnnotateRectWithURL(canvas, link.rectangle, link.target.data.get());
+            }
+        }
         pdf->endPage();
     }
     pdf->close();
