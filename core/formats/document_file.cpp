@@ -1,4 +1,5 @@
 #include "core/formats/document_file.hpp"
+#include "core/formats/doc.hpp"
 #include "core/formats/html.hpp"
 #include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
@@ -27,6 +28,8 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Html, "htm", "HTML document", true, true},
     {DocumentFormat::Mhtml, "mhtml", "MHTML archive", true, true},
     {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
+    {DocumentFormat::Doc, "doc", "Word 97-2003 document", false, true},
+    {DocumentFormat::Doc, "dot", "Word 97-2003 template", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -81,6 +84,10 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         auto imported = parseOdt(bytes, format == DocumentFormat::Ott ? OdtKind::Template : OdtKind::Document);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
+    case DocumentFormat::Doc: {
+        auto imported = parseDoc(bytes);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
     case DocumentFormat::PlainText: {
         auto decoded = decodePlainText(bytes, textEncoding);
         Editor editor;
@@ -126,6 +133,7 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
         return serializeMhtml(document);
     case DocumentFormat::Dotx:
     case DocumentFormat::Ott:
+    case DocumentFormat::Doc:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

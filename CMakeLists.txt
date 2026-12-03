@@ -22,7 +22,8 @@ add_library(wordforge_layout core/typography/shaper.cpp core/layout/layout.cpp c
 target_link_libraries(wordforge_layout PUBLIC wordforge_core PkgConfig::TYPOGRAPHY)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
-                              core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp)
+                              core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
+                             core/formats/doc.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
 add_library(wordforge_rendering core/rendering/page_renderer.cpp core/rendering/page_export.cpp)
 target_link_libraries(wordforge_rendering PUBLIC wordforge_layout PkgConfig::SKIA)
@@ -93,7 +94,8 @@ if(BUILD_TESTING)
   target_link_libraries(layout_tests PRIVATE wordforge_layout GTest::gtest_main)
   add_test(NAME layout COMMAND layout_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
-                              tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp)
+                              tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
+                             tests/unit/doc_test.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats GTest::gtest_main)
   add_test(NAME formats COMMAND format_tests)
   add_executable(render_tests tests/integration/render_test.cpp)
