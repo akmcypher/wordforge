@@ -257,6 +257,47 @@ TEST(Odt, RoundTripsEditableRectangularTables) {
     EXPECT_THROW(wf::serializeOdt(custom), std::runtime_error);
 }
 
+TEST(Odt, RoundTripsMergedCellsAndRejectsTextHiddenByAMerge) {
+    const auto imported = wf::parseOdt(package(content(R"(
+      <tb:table><tb:table-row>
+        <tb:table-cell tb:number-rows-spanned="2" tb:number-columns-spanned="2"><p>Merged</p></tb:table-cell>
+        <tb:covered-table-cell/><tb:table-cell><p>Right</p></tb:table-cell>
+      </tb:table-row><tb:table-row>
+        <tb:covered-table-cell tb:number-columns-repeated="2"/><tb:table-cell><p>Below</p></tb:table-cell>
+      </tb:table-row></tb:table><p>After</p>)")));
+    ASSERT_EQ(imported.document.tables.size(), 1u);
+    const std::vector<wf::CellMerge> expected{{0, 0, 2, 2}};
+    EXPECT_EQ(imported.document.tables.front().merges, expected);
+    const auto bytes = wf::serializeOdt(imported.document);
+    EXPECT_NE(wf::opc::read(bytes).at("content.xml").find("style:column-width="), std::string::npos);
+    auto reopened = wf::parseOdt(bytes);
+    ASSERT_EQ(reopened.document.tables.size(), 1u);
+    EXPECT_EQ(reopened.document.tables.front().merges, expected);
+    ASSERT_EQ(reopened.document.paragraphs.size(), 7u);
+    EXPECT_EQ(reopened.document.paragraphs[0].text(), u"Merged");
+    EXPECT_EQ(reopened.document.paragraphs[2].text(), u"Right");
+    EXPECT_EQ(reopened.document.paragraphs[5].text(), u"Below");
+    EXPECT_EQ(reopened.document.paragraphs[6].text(), u"After");
+
+    auto &covered = reopened.document.paragraphs.edit(1).runs.front();
+    covered = wf::Run(u"Covered text", covered.style);
+    covered.direct = wf::AllCharacterFields;
+    EXPECT_THROW(wf::serializeOdt(reopened.document), std::runtime_error);
+}
+
+TEST(Odt, WarnsWhenMergedCellsAreMissingCoveredSlots) {
+    const auto imported = wf::parseOdt(package(content(R"(
+      <p>Before</p><tb:table><tb:table-row>
+        <tb:table-cell tb:number-columns-spanned="2"><p>Merged</p></tb:table-cell>
+        <tb:table-cell><p>Conflicts with the merge</p></tb:table-cell>
+      </tb:table-row></tb:table><p>After</p>)")));
+    EXPECT_TRUE(imported.document.tables.empty());
+    EXPECT_TRUE(warns(imported, "tables and their contents are omitted"));
+    ASSERT_EQ(imported.document.paragraphs.size(), 2u);
+    EXPECT_EQ(imported.document.paragraphs[0].text(), u"Before");
+    EXPECT_EQ(imported.document.paragraphs[1].text(), u"After");
+}
+
 TEST(Odt, ReportsLossAndKeepsSafeEditableText) {
     const auto result = wf::parseOdt(package(content(R"(
       <p>One<line-break/>Two <a l:href="file:///private">local</a>

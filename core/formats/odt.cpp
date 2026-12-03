@@ -990,9 +990,8 @@ struct Importer {
                     return false;
                 if (cell.type() != pugi::node_element)
                     continue;
-                if (!is(cell, "table:table-cell") ||
-                    attribute(cell, "table:number-rows-spanned") ||
-                    attribute(cell, "table:number-columns-spanned") ||
+                const bool covered = is(cell, "table:covered-table-cell");
+                if ((!covered && !is(cell, "table:table-cell")) ||
                     attribute(cell, "table:number-matrix-rows-spanned") ||
                     attribute(cell, "table:number-matrix-columns-spanned"))
                     return false;
@@ -1000,7 +999,11 @@ struct Importer {
                                                10 - cells.size());
                 if (!count)
                     return false;
-                warnAttributes(cell, {"table:number-columns-repeated"}, warnings);
+                if (covered)
+                    warnAttributes(cell, {"table:number-columns-repeated"}, warnings);
+                else
+                    warnAttributes(cell, {"table:number-columns-repeated", "table:number-rows-spanned",
+                                          "table:number-columns-spanned"}, warnings);
                 if (!cellParagraphs(cell))
                     return false;
                 cells.insert(cells.end(), count, cell);
@@ -1047,10 +1050,37 @@ struct Importer {
         }
         if (rows.empty())
             return false;
+        table.rows = rows.size();
+        std::vector<bool> covered(table.rows * table.columns);
+        for (std::size_t row = 0; row < table.rows; ++row) {
+            for (std::size_t column = 0; column < table.columns; ++column) {
+                const auto slot = row * table.columns + column;
+                const auto node = rows[row][column];
+                if (covered[slot] != is(node, "table:covered-table-cell"))
+                    return false;
+                if (covered[slot])
+                    continue;
+                const auto height = repeatCount(node, "table:number-rows-spanned", table.rows - row);
+                const auto width = repeatCount(node, "table:number-columns-spanned",
+                                               table.columns - column);
+                if (!height || !width)
+                    return false;
+                if (height == 1 && width == 1)
+                    continue;
+                table.merges.push_back({row, column, height, width});
+                for (std::size_t r = row; r < row + height; ++r) {
+                    for (std::size_t c = column; c < column + width; ++c) {
+                        const auto index = r * table.columns + c;
+                        if (covered[index])
+                            return false;
+                        covered[index] = index != slot;
+                    }
+                }
+            }
+        }
         warnings.emplace("OpenDocument table geometry and cell formatting are approximated.");
         finishTableBlock();
         table.id = document.allocateId();
-        table.rows = rows.size();
         for (std::size_t row = 0; row < table.rows; ++row) {
             for (std::size_t column = 0; column < table.columns; ++column) {
                 const auto first = document.paragraphs.size();
@@ -1290,8 +1320,9 @@ void checkExport(const Document &document) {
         supported.rows = table.rows;
         supported.columns = table.columns;
         supported.headerRows = table.headerRows;
+        supported.merges = table.merges;
         if (table != supported)
-            fail("ODT export does not support merged cells or custom table geometry and styling");
+            fail("ODT export does not support custom table geometry and styling");
     }
     std::size_t textUnits = 0, runs = 0;
     for (const auto &p : document.paragraphs) {
@@ -1397,6 +1428,7 @@ std::string serializeOdt(const Document &document) {
     std::map<std::uint64_t, const Table *> tables;
     for (const auto &table : document.tables)
         tables.emplace(table.id, &table);
+    std::map<std::size_t, std::string> columnStyles;
     auto paragraph = document.paragraphs.begin();
     const auto end = document.paragraphs.end();
     while (paragraph != end) {
@@ -1410,20 +1442,60 @@ std::string serializeOdt(const Document &document) {
         auto tableNode = text.append_child("table:table");
         const auto tableName = "Table" + std::to_string(table.id);
         tableNode.append_attribute("table:name").set_value(tableName.c_str());
-        auto columns = tableNode.append_child("table:table-column");
-        if (table.columns > 1)
-            columns.append_attribute("table:number-columns-repeated") =
-                static_cast<unsigned>(table.columns);
+        if (table.merges.empty()) {
+            auto columns = tableNode.append_child("table:table-column");
+            if (table.columns > 1)
+                columns.append_attribute("table:number-columns-repeated") =
+                    static_cast<unsigned>(table.columns);
+        } else {
+            // Word needs explicit column widths to resolve spans in an ODT text table.
+            const auto [entry, inserted] = columnStyles.try_emplace(table.columns);
+            if (inserted) {
+                entry->second = "WFColumn" + std::to_string(table.columns);
+                auto style = styles.node.append_child("style:style");
+                style.append_attribute("style:name").set_value(entry->second.c_str());
+                style.append_attribute("style:family") = "table-column";
+                const auto width = decimal(document.page.contentWidth() / table.columns) + "pt";
+                style.append_child("style:table-column-properties")
+                    .append_attribute("style:column-width").set_value(width.c_str());
+            }
+            auto columns = tableNode.append_child("table:table-columns");
+            for (std::size_t column = 0; column < table.columns; ++column)
+                columns.append_child("table:table-column")
+                    .append_attribute("table:style-name").set_value(entry->second.c_str());
+        }
         auto headers = table.headerRows ? tableNode.append_child("table:table-header-rows")
                                         : tableNode;
+        std::vector<const CellMerge *> merges(table.rows * table.columns);
+        for (const auto &merge : table.merges)
+            for (std::size_t row = merge.row; row < merge.row + merge.rows; ++row)
+                for (std::size_t column = merge.column; column < merge.column + merge.columns; ++column)
+                    merges[row * table.columns + column] = &merge;
         for (std::size_t row = 0; row < table.rows; ++row) {
             auto rowParent = row < table.headerRows ? headers : tableNode;
             auto rowNode = rowParent.append_child("table:table-row");
             for (std::size_t column = 0; column < table.columns; ++column) {
-                auto cellNode = rowNode.append_child("table:table-cell");
+                const auto *merge = merges[row * table.columns + column];
+                const bool covered = merge && (merge->row != row || merge->column != column);
+                auto cellNode = rowNode.append_child(covered ? "table:covered-table-cell"
+                                                             : "table:table-cell");
+                if (merge && !covered) {
+                    if (merge->rows > 1)
+                        cellNode.append_attribute("table:number-rows-spanned") =
+                            static_cast<unsigned>(merge->rows);
+                    if (merge->columns > 1)
+                        cellNode.append_attribute("table:number-columns-spanned") =
+                            static_cast<unsigned>(merge->columns);
+                }
                 const TableCell cell{table.id, row, column};
                 do {
-                    writeParagraph(cellNode, *paragraph++);
+                    if (covered && !paragraph->text().empty())
+                        fail("ODT export would hide text in a cell covered by a merge");
+                    // Word accepts a paragraph in the first column of a vertical continuation.
+                    // Covered slots to its right are represented by empty elements.
+                    if (!covered || column == merge->column)
+                        writeParagraph(cellNode, *paragraph);
+                    ++paragraph;
                 } while (paragraph != end && paragraph->cell == cell);
             }
         }
