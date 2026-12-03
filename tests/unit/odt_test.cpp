@@ -78,6 +78,66 @@ bool warns(const wf::OdtImport &result, std::string_view needle) {
     });
 }
 
+TEST(Odt, ImportsEditableBulletAndDecimalLists) {
+    const auto result = wf::parseOdt(package(content(R"(
+      <list t:style-name="Numbered">
+        <list-header><p>Header</p></list-header>
+        <list-item><p>First</p><p>More about the first item</p></list-item>
+        <list-item><p>Second</p><list><list-item><p>Nested</p></list-item></list></list-item>
+      </list>
+      <list t:style-name="Numbered"><list-item><p>New list</p></list-item></list>
+      <list t:style-name="Bullets"><list-item><p>Bullet</p></list-item></list>)",
+      R"(<o:automatic-styles>
+        <list-style s:name="Numbered">
+          <list-level-style-number t:level="1" s:num-format="1" s:num-prefix="(" s:num-suffix="&#41;" t:start-value="4"/>
+          <list-level-style-number t:level="2" s:num-format="1" s:num-suffix="."/>
+        </list-style>
+        <list-style s:name="Bullets">
+          <list-level-style-bullet t:level="1" t:bullet-char="★"/>
+        </list-style>
+      </o:automatic-styles>)")));
+    ASSERT_EQ(result.document.paragraphs.size(), 7u);
+    EXPECT_TRUE(result.warnings.empty());
+    EXPECT_EQ(result.document.paragraphs[0].text(), u"Header");
+    EXPECT_EQ(result.document.paragraphs[2].text(), u"More about the first item");
+    EXPECT_EQ(result.document.paragraphs[4].text(), u"Nested");
+    EXPECT_EQ(result.document.paragraphs[4].listLevel, 1u);
+    EXPECT_NE(result.document.paragraphs[1].listId, 0u);
+    EXPECT_EQ(result.document.paragraphs[3].listId, result.document.paragraphs[1].listId);
+    EXPECT_EQ(result.document.paragraphs[4].listId, result.document.paragraphs[1].listId);
+    EXPECT_NE(result.document.paragraphs[5].listId, result.document.paragraphs[1].listId);
+    EXPECT_EQ(result.document.paragraphs[6].list, wf::ListKind::Bullet);
+    wf::ListNumbering numbering(result.document.lists);
+    const std::u16string labels[] = {u"", u"(4)", u"", u"(5)", u"1.", u"(4)", u"★"};
+    for (std::size_t i = 0; i < std::size(labels); ++i) {
+        const auto &p = result.document.paragraphs[i];
+        EXPECT_EQ(numbering.next(p.list, p.listId, p.listLevel, 0), labels[i]);
+    }
+}
+
+TEST(Odt, ContinuesAnOpenDocumentListAcrossOrdinaryParagraphs) {
+    const auto result = wf::parseOdt(package(content(R"(
+      <list t:style-name="N" xml:id="original"><list-item><p>First</p></list-item></list>
+      <p>Interruption</p>
+      <list t:style-name="N" t:continue-numbering="true"><list-item><p>Second</p></list-item></list>
+      <list t:style-name="B"><list-item><p>Bullet</p></list-item></list>
+      <list t:style-name="N" t:continue-list="original"><list-item><p>Third</p></list-item></list>)",
+      R"(<o:automatic-styles>
+        <list-style s:name="N"><list-level-style-number t:level="1" s:num-format="1"/></list-style>
+        <list-style s:name="B"><list-level-style-bullet t:level="1" t:bullet-char="&#xf0b7;">
+          <s:text-properties s:font-name="Symbol"/>
+        </list-level-style-bullet></list-style>
+      </o:automatic-styles>)")));
+    ASSERT_EQ(result.document.paragraphs.size(), 5u);
+    EXPECT_TRUE(warns(result, "list label formatting"));
+    wf::ListNumbering numbering(result.document.lists);
+    const std::u16string labels[] = {u"1", u"", u"2", u"\u2022", u"3"};
+    for (std::size_t i = 0; i < std::size(labels); ++i) {
+        const auto &p = result.document.paragraphs[i];
+        EXPECT_EQ(numbering.next(p.list, p.listId, p.listLevel, 0), labels[i]);
+    }
+}
+
 TEST(Odt, ImportsEditableRectangularTablesWithRepeatedRowsAndCells) {
     const auto xml = content(R"(<p>Before</p>
       <tb:table tb:name="Example">
@@ -302,8 +362,8 @@ TEST(Odt, ReportsLossAndKeepsSafeEditableText) {
     const auto result = wf::parseOdt(package(content(R"(
       <p>One<line-break/>Two <a l:href="file:///private">local</a>
       <span xmlns="urn:foreign">omitted</span><page-number>9</page-number></p>
-      <list><list-item><p>not imported</p></list-item></list>)")));
-    ASSERT_EQ(result.document.paragraphs.size(), 2u);
+      <list><list-item><p>Editable item without a recognized style</p></list-item></list>)")));
+    ASSERT_EQ(result.document.paragraphs.size(), 3u);
     EXPECT_EQ(result.document.paragraphs[0].text(), u"One");
     EXPECT_EQ(result.document.paragraphs[1].text(), u"Two local 9");
     EXPECT_TRUE(warns(result, "line break"));
@@ -311,6 +371,8 @@ TEST(Odt, ReportsLossAndKeepsSafeEditableText) {
     EXPECT_TRUE(warns(result, "inline"));
     EXPECT_TRUE(warns(result, "field"));
     EXPECT_TRUE(warns(result, "list"));
+    EXPECT_EQ(result.document.paragraphs[2].text(), u"Editable item without a recognized style");
+    EXPECT_EQ(result.document.paragraphs[2].list, wf::ListKind::None);
     for (const auto &run : result.document.paragraphs[1].runs)
         EXPECT_TRUE(run.link.empty());
 }
@@ -332,7 +394,7 @@ TEST(Odt, RejectsMisidentifiedOrUnsafePackages) {
     EXPECT_THROW(wf::parseOdt(package(content(R"(<p><s t:c="999999999"/></p>)"))),
                  std::runtime_error);
     EXPECT_THROW(
-        wf::parseOdt(package(content("<list><list-item><p>only list</p></list-item></list>"))),
+        wf::parseOdt(package(content("<section><p>only unsupported section</p></section>"))),
         std::runtime_error);
 }
 
