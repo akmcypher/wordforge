@@ -67,7 +67,8 @@ std::string content(const std::string &body, const std::string &automatic = {},
             xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
             xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
             xmlns:f="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
-            xmlns:l="http://www.w3.org/1999/xlink">)" +
+            xmlns:l="http://www.w3.org/1999/xlink"
+            xmlns:tb="urn:oasis:names:tc:opendocument:xmlns:table:1.0">)" +
            automatic + "<o:body><o:text>" + body + "</o:text></o:body></o:document-content>";
 }
 
@@ -75,6 +76,75 @@ bool warns(const wf::OdtImport &result, std::string_view needle) {
     return std::any_of(result.warnings.begin(), result.warnings.end(), [&](const auto &warning) {
         return warning.find(needle) != std::string::npos;
     });
+}
+
+TEST(Odt, ImportsEditableRectangularTablesWithRepeatedRowsAndCells) {
+    const auto xml = content(R"(<p>Before</p>
+      <tb:table tb:name="Example">
+        <tb:table-columns><tb:table-column tb:number-columns-repeated="2"/></tb:table-columns>
+        <tb:table-header-rows><tb:table-row>
+          <tb:table-cell><t:list><t:list-item><p>First</p></t:list-item></t:list></tb:table-cell>
+          <tb:table-cell><p>Second</p></tb:table-cell>
+        </tb:table-row></tb:table-header-rows>
+        <tb:table-row tb:number-rows-repeated="2">
+          <tb:table-cell tb:number-columns-repeated="2">
+            <p>Cell<t:line-break/>more</p>
+          </tb:table-cell>
+        </tb:table-row>
+      </tb:table><p>After</p>)");
+    auto imported = wf::parseOdt(package(xml));
+    ASSERT_EQ(imported.document.tables.size(), 1u);
+    const auto &table = imported.document.tables.front();
+    EXPECT_EQ(table.rows, 3u);
+    EXPECT_EQ(table.columns, 2u);
+    EXPECT_EQ(table.headerRows, 1u);
+    ASSERT_EQ(imported.document.paragraphs.size(), 12u);
+    EXPECT_EQ(imported.document.paragraphs.front().text(), u"Before");
+    EXPECT_EQ(imported.document.paragraphs[1].text(), u"First");
+    EXPECT_TRUE(warns(imported, "without their numbering or bullets"));
+    EXPECT_EQ(imported.document.paragraphs.back().text(), u"After");
+    for (std::size_t index = 3; index < 11; ++index) {
+        const auto &paragraph = imported.document.paragraphs[index];
+        ASSERT_TRUE(paragraph.cell);
+        EXPECT_EQ(*paragraph.cell, (wf::TableCell{table.id, 1 + (index - 3) / 4,
+                                                ((index - 3) / 2) % 2}));
+        EXPECT_EQ(paragraph.text(), index % 2 ? u"Cell" : u"more");
+    }
+    const auto id = table.id;
+    wf::Editor editor;
+    editor.document = std::move(imported.document);
+    editor.selection = {{3, 0}, {3, 4}};
+    editor.replace(u"Edited");
+    EXPECT_EQ(editor.document.paragraphs[3].text(), u"Edited");
+    EXPECT_EQ(editor.document.paragraphs[3].cell->tableId, id);
+    EXPECT_EQ(editor.document.paragraphs[5].text(), u"Cell");
+}
+
+TEST(Odt, WarnsAndLeavesSurroundingContentWhenTableShapeIsUnsupported) {
+    const auto xml = content(R"(<p>Before</p><tb:table><tb:table-row>
+       <tb:table-cell tb:number-columns-repeated="1000000000"><p>Hidden</p></tb:table-cell>
+    </tb:table-row></tb:table><p>After</p>)");
+    const auto imported = wf::parseOdt(package(xml));
+    EXPECT_TRUE(imported.document.tables.empty());
+    EXPECT_EQ(imported.document.text(), u"Before\nAfter");
+    EXPECT_TRUE(warns(imported, "tables and their contents are omitted"));
+}
+
+TEST(Odt, ImportsEmptyCellsAndKeepsAdjacentTablesDistinct) {
+    const auto xml = content(R"(<tb:table><tb:table-row><tb:table-cell/></tb:table-row></tb:table>
+      <tb:table><tb:table-row><tb:table-cell><p>Next</p></tb:table-cell></tb:table-row></tb:table>)");
+    const auto imported = wf::parseOdt(package(xml));
+    ASSERT_EQ(imported.document.tables.size(), 2u);
+    ASSERT_EQ(imported.document.paragraphs.size(), 4u);
+    const auto &first = imported.document.paragraphs[0];
+    const auto &second = imported.document.paragraphs[2];
+    EXPECT_FALSE(imported.document.paragraphs[1].cell);
+    EXPECT_FALSE(imported.document.paragraphs[3].cell);
+    ASSERT_TRUE(first.cell);
+    ASSERT_TRUE(second.cell);
+    EXPECT_NE(first.cell->tableId, second.cell->tableId);
+    EXPECT_TRUE(first.text().empty());
+    EXPECT_EQ(second.text(), u"Next");
 }
 
 TEST(Odt, ImportsTemplateWithInheritedFormattingAndWhitespace) {

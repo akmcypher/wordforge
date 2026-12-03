@@ -730,8 +730,29 @@ struct Importer {
     Warnings warnings;
     Styles styles{warnings};
     Document document;
-    std::size_t textUnits = 0, runs = 0;
+    std::size_t textUnits = 0, runs = 0, contentVisits = 0;
     bool omittedBlock = false;
+
+    void visitContent() {
+        if (++contentVisits > maxNodes)
+            fail("Expanded OpenDocument content exceeds the XML structure limit");
+    }
+
+    static bool nonWhitespaceText(pugi::xml_node node) {
+        return (node.type() == pugi::node_pcdata || node.type() == pugi::node_cdata) &&
+               !std::ranges::all_of(utf16(node.value()), xmlSpace);
+    }
+
+    static std::size_t repeatCount(pugi::xml_node node, const char *name, std::size_t limit) {
+        const auto count = attribute(node, name);
+        if (!count)
+            return limit ? 1 : 0;
+        const std::string_view value = count.value();
+        std::size_t result = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+        return error == std::errc{} && end == value.data() + value.size() && result <= limit
+                   ? result : 0;
+    }
 
     struct InlineReader {
         Importer &import;
@@ -794,6 +815,7 @@ struct Importer {
         void read(pugi::xml_node node, const InlineFormat &format) {
             auto &warnings = import.warnings;
             for (auto item : node.children()) {
+                import.visitContent();
                 if (item.type() == pugi::node_pcdata || item.type() == pugi::node_cdata) {
                     text(utf16(item.value()), format);
                 } else if (is(item, "text:span")) {
@@ -855,6 +877,7 @@ struct Importer {
                     static_cast<ParagraphFormat &>(next) = paragraph;
                     next.direct = paragraph.direct;
                     next.style = paragraph.style;
+                    next.cell = paragraph.cell;
                     next.pageBreakBefore = false;
                     next.runs.clear();
                     if (pendingSpace) {
@@ -879,10 +902,11 @@ struct Importer {
         }
     };
 
-    void addParagraph(pugi::xml_node node) {
+    void addParagraph(pugi::xml_node node, std::optional<TableCell> cell = {}) {
         const bool heading = is(node, "text:h");
         warnAttributes(node, {"text:style-name", "text:outline-level"}, warnings);
         Paragraph p;
+        p.cell = cell;
         p.runs.clear();
         p.direct = AllParagraphFields;
         p.spaceAfter = 0;
@@ -906,12 +930,143 @@ struct Importer {
             overlayCharacter(character, rule->text);
         }
         applyParagraph(p, paragraph, warnings);
+        if (cell && p.pageBreakBefore) {
+            warnings.emplace("OpenDocument page breaks in table cells are omitted.");
+            p.pageBreakBefore = false;
+        }
         InlineFormat base;
         base.style.color = 0xff000000u;
         applyCharacter(base.style, character, styles);
         InlineReader reader{*this, std::move(p), std::move(base), {}, false};
         reader.read(node, reader.base);
         reader.finishParagraph();
+    }
+
+    bool cellParagraphs(pugi::xml_node parent, std::optional<TableCell> cell = {}) {
+        const bool list = is(parent, "text:list");
+        for (auto block : parent.children()) {
+            if (cell)
+                visitContent();
+            if (nonWhitespaceText(block))
+                return false;
+            if (block.type() != pugi::node_element)
+                continue;
+            if (list) {
+                if ((!is(block, "text:list-item") && !is(block, "text:list-header")) ||
+                    !cellParagraphs(block, cell))
+                    return false;
+            } else if (is(block, "text:p") || is(block, "text:h")) {
+                if (cell)
+                    addParagraph(block, cell);
+            } else if (is(block, "text:list")) {
+                if (cell)
+                    warnings.emplace("OpenDocument list items in table cells are imported as "
+                                     "paragraphs without their numbering or bullets.");
+                if (!cellParagraphs(block, cell))
+                    return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool addTable(pugi::xml_node node) {
+        // Preflight the entire grid before appending anything to the document. The native
+        // model requires a rectangular grid and a paragraph in each cell.
+        Table table;
+        using Row = std::vector<pugi::xml_node>;
+        std::vector<Row> rows;
+        auto addRow = [&](pugi::xml_node row) {
+            if (!is(row, "table:table-row"))
+                return false;
+            const auto repeat = repeatCount(row, "table:number-rows-repeated", 1000 - rows.size());
+            if (!repeat)
+                return false;
+            warnAttributes(row, {"table:number-rows-repeated"}, warnings);
+            Row cells;
+            for (auto cell : row.children()) {
+                if (nonWhitespaceText(cell))
+                    return false;
+                if (cell.type() != pugi::node_element)
+                    continue;
+                if (!is(cell, "table:table-cell") ||
+                    attribute(cell, "table:number-rows-spanned") ||
+                    attribute(cell, "table:number-columns-spanned") ||
+                    attribute(cell, "table:number-matrix-rows-spanned") ||
+                    attribute(cell, "table:number-matrix-columns-spanned"))
+                    return false;
+                const auto count = repeatCount(cell, "table:number-columns-repeated",
+                                               10 - cells.size());
+                if (!count)
+                    return false;
+                warnAttributes(cell, {"table:number-columns-repeated"}, warnings);
+                if (!cellParagraphs(cell))
+                    return false;
+                cells.insert(cells.end(), count, cell);
+            }
+            if (cells.empty() || (!rows.empty() && table.columns != cells.size()))
+                return false;
+            table.columns = cells.size();
+            rows.insert(rows.end(), repeat, cells);
+            return true;
+        };
+
+        warnAttributes(node, {"table:name"}, warnings);
+        bool headerSeen = false;
+        for (auto item : node.children()) {
+            if (nonWhitespaceText(item))
+                return false;
+            if (item.type() != pugi::node_element)
+                continue;
+            if (is(item, "table:table-column")) {
+                warnAttributes(item, {"table:number-columns-repeated"}, warnings);
+            } else if (is(item, "table:table-columns")) {
+                warnAttributes(item, {}, warnings);
+                for (auto column : item.children()) {
+                    if (is(column, "table:table-column"))
+                        warnAttributes(column, {"table:number-columns-repeated"}, warnings);
+                    else if (nonWhitespaceText(column) || column.type() == pugi::node_element)
+                        return false;
+                }
+            } else if (is(item, "table:table-header-rows") || is(item, "table:table-rows")) {
+                const bool header = is(item, "table:table-header-rows");
+                if (header && (headerSeen || !rows.empty()))
+                    return false;
+                warnAttributes(item, {}, warnings);
+                for (auto row : item.children())
+                    if (nonWhitespaceText(row) || (row.type() == pugi::node_element && !addRow(row)))
+                        return false;
+                if (header) {
+                    headerSeen = true;
+                    table.headerRows = rows.size();
+                }
+            } else if (!addRow(item)) {
+                return false;
+            }
+        }
+        if (rows.empty())
+            return false;
+        warnings.emplace("OpenDocument table geometry and cell formatting are approximated.");
+        finishTableBlock();
+        table.id = document.allocateId();
+        table.rows = rows.size();
+        for (std::size_t row = 0; row < table.rows; ++row) {
+            for (std::size_t column = 0; column < table.columns; ++column) {
+                const auto first = document.paragraphs.size();
+                const TableCell cell{table.id, row, column};
+                cellParagraphs(rows[row][column], cell);
+                if (document.paragraphs.size() == first)
+                    addParagraph({}, cell);
+            }
+        }
+        document.tables.push_back(std::move(table));
+        return true;
+    }
+
+    void finishTableBlock() {
+        if (!document.paragraphs.empty() && document.paragraphs.back().cell)
+            addParagraph({});
     }
 
     void addBody(pugi::xml_node root) {
@@ -928,7 +1083,8 @@ struct Importer {
         for (auto node : text.children()) {
             if (is(node, "text:p") || is(node, "text:h")) {
                 addParagraph(node);
-            } else if (is(node, "text:soft-page-break")) {
+            } else if (is(node, "text:soft-page-break") ||
+                       (is(node, "table:table") && addTable(node))) {
                 continue;
             } else if (node.type() == pugi::node_element) {
                 omittedBlock = true;
@@ -939,11 +1095,11 @@ struct Importer {
                 else
                     warnings.emplace("Unsupported OpenDocument blocks are omitted, including "
                                      "sections, indexes or tracked change definitions.");
-            } else if ((node.type() == pugi::node_pcdata || node.type() == pugi::node_cdata) &&
-                       !std::ranges::all_of(utf16(node.value()), xmlSpace)) {
+            } else if (nonWhitespaceText(node)) {
                 fail("Unexpected text outside an OpenDocument paragraph");
             }
         }
+        finishTableBlock();
         if (document.paragraphs.empty()) {
             if (omittedBlock)
                 fail("OpenDocument body contains no supported paragraphs");
