@@ -5,12 +5,52 @@
 #include <QTextFragment>
 #include <QTextList>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 namespace wf {
 namespace {
 constexpr std::size_t maxHtmlBytes = 4 * 1024 * 1024;
 constexpr std::size_t maxHtmlParagraphs = 50000;
+// Qt's HTML reader takes time quadratic in element nesting (about 4 s at 16,000 levels).
+constexpr std::size_t maxHtmlDepth = 256;
+
+// The deepest element nesting in `html`, counting elements that need a closing tag.
+// Elements HTML closes implicitly or that never close (p, li, td, br, img...) are not
+// counted, so ordinary pages with unclosed paragraphs or list items are not refused.
+std::size_t htmlNesting(std::string_view html) {
+    static constexpr std::string_view implicit[]{
+        "p",     "li",    "dt",   "dd",     "tr",    "td",    "th",     "option",
+        "br",    "hr",    "img",  "meta",   "link",  "input", "col",    "area",
+        "base",  "wbr",   "source", "embed", "param", "track", "colgroup", "thead",
+        "tbody", "tfoot", "rt",   "rp"};
+    std::size_t depth = 0, deepest = 0, close = 0; // close: the next '>' (linear overall)
+    for (auto at = html.find('<'); at != std::string_view::npos; at = html.find('<', at + 1)) {
+        const bool closing = at + 1 < html.size() && html[at + 1] == '/';
+        const auto start = at + 1 + closing;
+        auto end = start;
+        while (end < html.size() && (std::isalnum(static_cast<unsigned char>(html[end])) ||
+                                     html[end] == '-' || html[end] == ':'))
+            ++end;
+        if (end == start)
+            continue; // comments, doctypes, processing instructions, a stray '<'
+        std::string name(html.substr(start, end - start));
+        std::ranges::transform(name, name.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (std::ranges::find(implicit, name) != std::end(implicit))
+            continue;
+        if (close != std::string_view::npos && close < end)
+            close = html.find('>', end);
+        if (!closing && close != std::string_view::npos && html[close - 1] == '/')
+            continue; // self-closing
+        if (closing)
+            depth -= depth > 0;
+        else
+            deepest = std::max(deepest, ++depth);
+    }
+    return deepest;
+}
 
 class HtmlTextDocument : public QTextDocument {
   protected:
@@ -271,6 +311,8 @@ Document parseHtml(std::string_view bytes) {
         bytes.remove_prefix(3);
     if (bytes.find('\0') != std::string_view::npos)
         throw std::invalid_argument("HTML must use UTF-8 encoding");
+    if (htmlNesting(bytes) > maxHtmlDepth)
+        throw std::invalid_argument("HTML nests elements more than 256 levels deep");
     const auto html = QString::fromStdU16String(utf16(std::string(bytes)));
     Document document;
     document.paragraphs.clear();

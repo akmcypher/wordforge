@@ -48,3 +48,13 @@ For Ubuntu, use the dependency commands and pinned source-build helper in
 [docs/UBUNTU.md](docs/UBUNTU.md). Ubuntu 24.04 ARM64 with Qt 6.4.2 was built and
 tested natively, including a WSLg/X11 window launch. Linux x86_64 CI is configured
 but has not been executed remotely. Other Unix platforms remain unverified.
+
+## Parser hardening builds
+
+Configuring writes an SPDX 2.3 bill of materials, `wordforge.spdx.json`, to the build
+directory. `wordforge_fuzz` fuzzes every import adapter (ctest runs it briefly as `fuzz`;
+`--seconds N --seed N` for longer runs, `--iterations 0 FILE` to replay an input). On
+Linux with clang, configure a separate directory with
+`-DWORDFORGE_FORMATS_ONLY=ON -DWORDFORGE_SANITIZERS=address,undefined -DWORDFORGE_LIBFUZZER=ON`
+to build only the model and formats with sanitizers and `wordforge_format_fuzzer`, as the
+`formats-sanitizers` CI job does. See `docs/evidence/2026-12-03-parser-security.md`.
