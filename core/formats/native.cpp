@@ -503,10 +503,13 @@ std::string serializeNative(const Document &document) {
     const bool floating = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
         [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
             [](const Run &r) { return r.image() && r.image()->floating.has_value(); }); });
-    const bool semantic = floating || styled || banded || preserving || noted || reviewed || decorated ||
+    const bool equations = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+        [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
+            [](const Run &r) { return r.equation() != nullptr; }); });
+    const bool semantic = equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -769,7 +772,12 @@ std::string serializeNative(const Document &document) {
         }
         for (const auto &r : p.runs) {
             const auto *image = r.image();
-            auto run = paragraph.append_child(image ? "image" : r.note() ? "note" : "r");
+            auto run = paragraph.append_child(image ? "image" : r.note() ? "note" : r.equation() ? "equation" : "r");
+            if (const auto *equation = r.equation()) {
+                run.append_attribute("linear") = utf8(equation->linear).c_str();
+                if (equation->display)
+                    run.append_attribute("display") = true;
+            }
             if (r.note())
                 run.append_attribute("id") = static_cast<unsigned long long>(r.note()->id);
             if (r.note() && r.note()->endnote)
@@ -831,7 +839,7 @@ std::string serializeNative(const Document &document) {
                 run.append_attribute("ins") = static_cast<unsigned long long>(r.inserted);
             if (r.deleted)
                 run.append_attribute("del") = static_cast<unsigned long long>(r.deleted);
-            if (!image && !r.note())
+            if (!image && !r.note() && !r.equation())
                 run.append_child(pugi::node_pcdata).set_value(utf8(r.text()).c_str());
         }
     }
@@ -892,13 +900,15 @@ Document parseNative(const std::string &input) {
          version != "6" && version != "7" && version != "8" && version != "9" && version != "10" &&
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
-         version != "19" && version != "20" && version != "21" && version != "22" && version != "23"))
+         version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
+         version != "24"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
-    const bool v23 = version == "23";
+    const bool v24 = version == "24";
+    const bool v23 = version == "23" || v24;
     const bool v22 = version == "22" || v23;
     const bool v21 = version == "21" || v22;
     const bool v20 = version == "20" || v21;
@@ -1395,7 +1405,8 @@ Document parseNative(const std::string &input) {
             const bool image =
                 (version == "4" || version == "5" || v6) && std::string_view(r.name()) == "image";
             const bool note = v9 && std::string_view(r.name()) == "note";
-            if (std::string_view(r.name()) != "r" && !image && !note)
+            const bool equation = v24 && std::string_view(r.name()) == "equation";
+            if (std::string_view(r.name()) != "r" && !image && !note && !equation)
                 throw std::runtime_error("Unknown inline content; refusing lossy import");
             if (note)
                 attributes(r, {"id", "family", "size", "bold", "italic", "underline", "color",
@@ -1425,6 +1436,10 @@ Document parseNative(const std::string &input) {
                                v23 ? "overlap" : "resource",
                                v23 ? "inCell" : "resource",
                                v23 ? "locked" : "resource"});
+            else if (equation)
+                attributes(r, {"linear", "display", "family", "size", "bold", "italic", "underline", "color",
+                               "strike", "highlight", "direct", "cstyle", "ins", "del", "theme", "link",
+                               "baseline", "spacing", "underlineStyle", "caps", "smallCaps"});
             else
                 attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
                                "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
@@ -1433,12 +1448,12 @@ Document parseNative(const std::string &input) {
                                v18 ? "spacing" : "family", v21 ? "underlineStyle" : "family",
                                v21 ? "caps" : "family", v21 ? "smallCaps" : "family"});
             for (auto child : r.children())
-                if (image || note
+                if (image || note || equation
                         ? !indentation(child)
                           : child.type() != pugi::node_pcdata && child.type() != pugi::node_cdata)
                     throw std::runtime_error("Unexpected nested inline content");
             Run run;
-            if (!image && !note)
+            if (!image && !note && !equation)
                 for (auto child : r.children())
                     run.appendText(utf16(child.value()));
             for (auto ch : run.text())
@@ -1471,6 +1486,13 @@ Document parseNative(const std::string &input) {
                     parseThemeColorText(r.attribute("theme").value(), run.style.color);
             if (note)
                 run = Run::fromNote({identifier(r, "id"), boolean(r, "endnote")}, run.style);
+            if (equation) {
+                try {
+                    run = Run::fromEquation({utf16(r.attribute("linear").value()), boolean(r, "display")}, run.style);
+                } catch (const std::invalid_argument &error) {
+                    throw std::runtime_error(std::string("Invalid equation: ") + error.what());
+                }
+            }
             if (image) {
                 InlineImage value{identifier(r, "resource"), number(r, "width", 0, 0, 2880),
                                   number(r, "height", 0, 0, 2880), r.attribute("description").value()};

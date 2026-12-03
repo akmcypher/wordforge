@@ -1,4 +1,5 @@
 #include "core/typography/shaper.hpp"
+#include "core/typography/math_layout.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -324,6 +325,7 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
         const NoteReference *note = nullptr;
         std::size_t number = 0;
         bool reduced = false; // a small capital, drawn smaller
+        const Equation *equation = nullptr;
     };
     for (int32_t visual = 0; visual < count; ++visual) {
         int32_t logical = 0, length = 0;
@@ -342,7 +344,8 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
                     spans.push_back(
                         {begin, finish, shown, nullptr, previousScript, false, run.image(),
                          run.note(),
-                         endnote ? firstEndnote + endnotesBefore : firstNote + notesBefore});
+                         endnote ? firstEndnote + endnotesBefore : firstNote + notesBefore, false,
+                         run.equation()});
                 if (run.note())
                     ++(endnote ? endnotesBefore : notesBefore);
                 runStart += 1;
@@ -376,6 +379,35 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
         if (rtl)
             std::reverse(spans.begin(), spans.end());
         for (auto span : spans) {
+            if (span.equation) {
+                // Every piece starts at the equation's origin; only the last carries its
+                // width, so the runs after it follow the whole equation.
+                auto box = layoutEquation(*this, *span.equation, span.style);
+                if (box.runs.empty()) {
+                    GlyphRun blank;
+                    blank.style = span.style;
+                    box.runs.push_back(std::move(blank));
+                }
+                box.runs.back().rules = std::move(box.rules);
+                for (auto &run : box.runs) {
+                    run.start = span.begin;
+                    run.end = span.end;
+                    run.rtl = false;
+                    run.x = result.width;
+                    run.width = 0;
+                    run.ascent = box.ascent;
+                    run.descent = box.descent;
+                    for (auto &glyph : run.glyphs)
+                        glyph.cluster = span.begin;
+                }
+                box.runs.back().width = box.width;
+                result.width += box.width;
+                result.ascent = std::max(result.ascent, box.ascent);
+                result.descent = std::max(result.descent, box.descent);
+                for (auto &run : box.runs)
+                    result.runs.push_back(std::move(run));
+                continue;
+            }
             if (span.note) {
                 // A superscript number, shaped as its own small label.
                 auto style = span.style;

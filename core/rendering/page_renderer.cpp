@@ -204,6 +204,11 @@ std::string pageKey(const Layout &layout, std::size_t page) {
                 keyValue(key, glyph.x);
                 keyValue(key, glyph.y);
             }
+            for (const auto &rule : run.rules) {
+                keyValue(key, rule.x0), keyValue(key, rule.y0);
+                keyValue(key, rule.x1), keyValue(key, rule.y1);
+                keyValue(key, rule.width);
+            }
         });
     }
     return key;
@@ -409,6 +414,21 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
                                           SkSamplingOptions(SkFilterMode::kLinear), nullptr);
                     return;
                 }
+                if (!run.rules.empty()) {
+                    SkPaint stroke;
+                    stroke.setAntiAlias(true);
+                    stroke.setColor(run.style.color);
+                    stroke.setStyle(SkPaint::kStroke_Style);
+                    stroke.setStrokeCap(SkPaint::kSquare_Cap);
+                    for (const auto &rule : run.rules) {
+                        stroke.setStrokeWidth(static_cast<float>(rule.width));
+                        canvas->drawLine(static_cast<float>(x + rule.x0), static_cast<float>(line.baseline + rule.y0),
+                                         static_cast<float>(x + rule.x1), static_cast<float>(line.baseline + rule.y1),
+                                         stroke);
+                    }
+                }
+                if (run.glyphs.empty())
+                    return;
                 SkFont font(impl_->typeface(run), static_cast<float>(run.style.size));
                 font.setEdging(SkFont::Edging::kAntiAlias);
                 font.setSubpixel(true);

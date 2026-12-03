@@ -15,15 +15,16 @@ if(NOT SKIA_VERSION MATCHES "^143($|[.])")
   message(FATAL_ERROR "Wordforge currently targets Skia m143; validate API changes before upgrading")
 endif()
 include(CTest)
-add_library(wordforge_core core/document/document.cpp core/document/anchors.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp)
+add_library(wordforge_core core/document/document.cpp core/document/anchors.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp core/document/math.cpp)
 target_include_directories(wordforge_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(wordforge_core PUBLIC PkgConfig::ICU)
-add_library(wordforge_layout core/typography/shaper.cpp core/layout/layout.cpp core/layout/inspect.cpp)
+add_library(wordforge_layout core/typography/shaper.cpp core/typography/math_layout.cpp core/layout/layout.cpp core/layout/inspect.cpp)
 target_link_libraries(wordforge_layout PUBLIC wordforge_core PkgConfig::TYPOGRAPHY)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
                               core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
-                             core/formats/doc.cpp core/formats/doc_export.cpp)
+                             core/formats/doc.cpp core/formats/doc_export.cpp
+                             core/formats/omml.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
 add_library(wordforge_rendering core/rendering/page_renderer.cpp core/rendering/page_export.cpp)
 target_link_libraries(wordforge_rendering PUBLIC wordforge_layout PkgConfig::SKIA)
@@ -87,15 +88,15 @@ if(BUILD_TESTING)
   find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
   find_package(GTest CONFIG REQUIRED)
   add_executable(core_tests tests/unit/document_test.cpp tests/unit/table_test.cpp
-                            tests/unit/shared_paragraphs_test.cpp)
+                            tests/unit/shared_paragraphs_test.cpp tests/unit/math_test.cpp)
   target_link_libraries(core_tests PRIVATE wordforge_core GTest::gtest_main)
   add_test(NAME document COMMAND core_tests)
-  add_executable(layout_tests tests/unit/layout_test.cpp tests/unit/incremental_layout_test.cpp tests/unit/floating_layout_test.cpp)
+  add_executable(layout_tests tests/unit/layout_test.cpp tests/unit/incremental_layout_test.cpp tests/unit/floating_layout_test.cpp tests/unit/math_layout_test.cpp)
   target_link_libraries(layout_tests PRIVATE wordforge_layout GTest::gtest_main)
   add_test(NAME layout COMMAND layout_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
                               tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
-                             tests/unit/doc_test.cpp)
+                             tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats GTest::gtest_main)
   add_test(NAME formats COMMAND format_tests)
   add_executable(render_tests tests/integration/render_test.cpp)

@@ -543,7 +543,7 @@ void MainWindow::buildUi() {
 
     auto *insert = new QMenu("&Insert", this);
     fill(insert, {"pageBreak", "sectionBreakNextPage", "sectionBreakContinuous",
-                  "removeSectionBreak", "", "picture", "table", "date", "", "tableOfContents",
+                  "removeSectionBreak", "", "picture", "table", "equation", "editEquation", "date", "", "tableOfContents",
                   "updateTableOfContents", "", "link", "removeLink", "",
                   "footnote", "endnote", "editFootnote", "comment", "editComment", "deleteComment", "",
                   "headerFooter"});

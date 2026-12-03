@@ -1,4 +1,5 @@
 #include "core/formats/docx.hpp"
+#include "core/formats/omml.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
 #include <cctype>
@@ -2323,6 +2324,30 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                             paragraph.runs[i].inserted = insertedMark;
                             paragraph.runs[i].deleted = deletedMark;
                         }
+                } else if (isOmml(run, "oMath") || isOmml(run, "oMathPara")) {
+                    // Equations: a display equation (m:oMathPara) holds one or more m:oMath.
+                    const bool display = isOmml(run, "oMathPara");
+                    std::vector<pugi::xml_node> equations;
+                    if (display) {
+                        for (auto item : run.children())
+                            if (isOmml(item, "oMath"))
+                                equations.push_back(item);
+                    } else {
+                        equations.push_back(run);
+                    }
+                    for (auto item : equations) {
+                        const auto linear = linearMath(readOmml(item, warnings));
+                        if (linear.empty())
+                            continue;
+                        try {
+                            auto equation = Run::fromEquation({linear, display}, base);
+                            equation.inserted = insertedMark;
+                            equation.deleted = deletedMark;
+                            paragraph.runs.push_back(std::move(equation));
+                        } catch (const std::invalid_argument &) {
+                            warn(warnings, "An equation too long or too deeply nested for Wordforge was omitted.");
+                        }
+                    }
                 } else
                     opaqueWarning(
                          "Unsupported paragraph content was omitted: " + local(run.name()));
@@ -3575,6 +3600,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
     root.append_attribute("xmlns:a") = "http://schemas.openxmlformats.org/drawingml/2006/main";
     root.append_attribute("xmlns:pic") = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+    root.append_attribute("xmlns:m") = mathNs;
     unsigned long long drawingId = 0;
     unsigned long long changeId = 0; // w:ins / w:del identifiers
     std::set<std::uint64_t> imageIds;
@@ -4057,6 +4083,11 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                     if (!revision->date.empty())
                         set(container, "date", revision->date);
                 }
+            }
+            if (const auto *equation = run.equation()) {
+                auto parent = equation->display ? container.append_child("m:oMathPara") : container;
+                writeOmml(parseLinearMath(equation->linear), parent.append_child("m:oMath"));
+                continue;
             }
             auto r = element(container, "r");
             auto rpr = element(r, "rPr");

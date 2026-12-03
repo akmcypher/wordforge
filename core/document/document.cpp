@@ -200,6 +200,8 @@ void validateDocument(const Document &document, const Document *validated) {
             if (const auto *note = run.note())
                 if (!document.footnote(note->id) || !noteReferences.insert(note->id).second)
                     throw std::invalid_argument("Footnote reference without a unique footnote");
+            if (const auto *equation = run.equation())
+                validateEquation(equation->linear);
             utf8(run.text());
             for (auto ch : run.text())
                 if (ch < 32 && ch != u'\t')
