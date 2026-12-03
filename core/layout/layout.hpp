@@ -84,7 +84,17 @@ struct ComposeLimit {
 };
 class LayoutEngine {
   public:
-    explicit LayoutEngine(Shaper &shaper) : shaper_(shaper) {}
+    // Measured paragraph lines are kept for reuse by later compositions, up to about
+    // `measurementBudget` bytes; beyond it the least recently used are dropped (between
+    // paragraphs, so a long composition stays within it too). Dropping only costs
+    // measuring again. Zero keeps nothing between paragraphs.
+    static constexpr std::size_t defaultMeasurementBudget = std::size_t{64} << 20;
+    explicit LayoutEngine(Shaper &shaper, std::size_t measurementBudget = defaultMeasurementBudget)
+        : shaper_(shaper), budget_(measurementBudget) {}
+    // Approximate bytes of measured lines currently kept.
+    std::size_t measurementBytes() const {
+        return cacheBytes_;
+    }
     Layout compose(const Document &);
     // The same result as compose(document), recomposed from the earliest paragraph whose
     // pagination inputs changed and reusing `previous` (this engine's latest result) before
@@ -100,6 +110,7 @@ class LayoutEngine {
     Layout compose(const Document &, Layout &&previous, const ComposeLimit &limit);
     void clear() {
         cache_.clear();
+        cacheBytes_ = 0;
         generation_ = 0;
     }
 
@@ -111,6 +122,8 @@ class LayoutEngine {
         std::vector<Line> lines;
         std::u16string label; // the list label it was measured with
         std::size_t firstNote = 1, firstEndnote = 1;
+        std::size_t bytes = 0;  // approximate size of `lines`
+        std::uint64_t used = 0; // when last measured or reused, for eviction
     };
     struct NoteBlock {
         std::uint64_t id = 0, text = 0; // the note and a hash of its text
@@ -132,6 +145,11 @@ class LayoutEngine {
     Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     Shaper &shaper_;
     std::unordered_map<std::uint64_t, Cached> cache_;
+    std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;
+    std::uint64_t uses_ = 0;
+    void forget(std::uint64_t id);
+    // Drops least recently used measurements until at most `target` bytes remain.
+    void trimCache(std::size_t target);
     // Retained from the latest composition: each paragraph's pagination key and id, the
     // checkpoints (one per paragraph plus the state after the last), endnote order.
     std::uint64_t generation_ = 0, globalKey_ = 0;

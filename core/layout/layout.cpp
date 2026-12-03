@@ -175,6 +175,43 @@ std::uint64_t tableKey(const Table &table) {
 constexpr std::size_t bandLine = noBox;
 std::atomic<std::uint64_t> generations{0}, stamps{0};
 } // namespace
+namespace {
+std::size_t approximateBytes(const ShapedLine &shaped) {
+    std::size_t bytes = shaped.runs.capacity() * sizeof(GlyphRun);
+    for (const auto &run : shaped.runs)
+        bytes += run.fontPath.capacity() + run.style.family.capacity() +
+                 run.glyphs.capacity() * sizeof(Glyph) + run.text.capacity() * sizeof(char16_t);
+    return bytes;
+}
+std::size_t approximateBytes(const std::vector<Line> &lines) {
+    std::size_t bytes = lines.capacity() * sizeof(Line);
+    for (const auto &line : lines)
+        bytes += approximateBytes(line.shaped) + approximateBytes(line.marker) +
+                 line.markerText.capacity() * sizeof(char16_t) +
+                 line.caretStops.capacity() * sizeof(line.caretStops.front());
+    return bytes;
+}
+} // namespace
+void LayoutEngine::forget(std::uint64_t id) {
+    if (const auto found = cache_.find(id); found != cache_.end()) {
+        cacheBytes_ -= found->second.bytes;
+        cache_.erase(found);
+    }
+}
+void LayoutEngine::trimCache(std::size_t target) {
+    if (cacheBytes_ <= target)
+        return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> byUse; // (used, id)
+    byUse.reserve(cache_.size());
+    for (const auto &[id, entry] : cache_)
+        byUse.emplace_back(entry.used, id);
+    std::sort(byUse.begin(), byUse.end());
+    for (const auto &[used, id] : byUse) {
+        if (cacheBytes_ <= target)
+            break;
+        forget(id);
+    }
+}
 Layout LayoutEngine::compose(const Document &document) {
     return paginate(document, nullptr, nullptr);
 }
@@ -484,7 +521,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                                ids.begin() + static_cast<std::ptrdiff_t>(suffixStart));
         for (auto i = firstChanged; i < oldSuffixStart; ++i)
             if (!kept.contains(ids_[i]))
-                cache_.erase(ids_[i]);
+                forget(ids_[i]);
     } else {
         checkpoints.assign(count + 1, Checkpoint{});
         result.pageStyles = {page};
@@ -643,11 +680,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 lines.push_back(std::move(line));
                 start = fit;
             } while (start < text.size());
-            cache_.insert_or_assign(paragraph.id,
-                                    Cached{paragraph.revision, width, from, std::move(lines), label,
-                                           firstNote, firstEndnote});
-            found = cache_.find(paragraph.id);
+            forget(paragraph.id);
+            const auto bytes = approximateBytes(lines);
+            found = cache_.emplace(paragraph.id, Cached{paragraph.revision, width, from,
+                                                        std::move(lines), label, firstNote,
+                                                        firstEndnote, bytes})
+                        .first;
+            cacheBytes_ += bytes;
         }
+        found->second.used = ++uses_;
         return found->second.lines;
     };
     // Footnotes: numbered in reference order, laid out at the bottom of the page holding
@@ -880,6 +921,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             break;
         }
         record(checkpoints[index]);
+        // No measured lines are referenced between paragraphs, so the cache can shrink
+        // here; it is trimmed to three quarters of its budget to do so rarely.
+        if (cacheBytes_ > budget_ + budget_ / 4)
+            trimCache(budget_ - budget_ / 4);
         if (stoppable && index > resume && index > limit->through && checkpoints[index].valid &&
             pageIndex >= limit->pages && (!limit->stop || limit->stop())) {
             stoppedAt = index;
@@ -1552,7 +1597,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     }
     flushNotes();
     if (!incremental)
-        std::erase_if(cache_, [&](const auto &entry) { return !liveIds.contains(entry.first); });
+        std::erase_if(cache_, [&](const auto &entry) {
+            if (liveIds.contains(entry.first))
+                return false;
+            cacheBytes_ -= entry.second.bytes;
+            return true;
+        });
+    trimCache(budget_);
     for (const auto &paragraph : document.paragraphs)
         if (floating && paragraph.cell) {
             std::size_t offset = 0;

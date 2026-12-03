@@ -659,7 +659,7 @@ QImage PageView::pageThumbnail(std::size_t page, QSize bounds) const {
         auto *canvas = surface->getCanvas();
         canvas->clear(SK_ColorWHITE);
         canvas->scale(factor, factor);
-        renderer_.drawPage(*canvas, page);
+        renderer_.drawPage(*canvas, layout_, page);
         return image;
     }
     return {};
@@ -845,7 +845,7 @@ void PageView::paintEvent(QPaintEvent *) {
                                                   sheet.height * scale()),
                                  shadow);
                 transform(canvas);
-                renderer_.drawPage(*canvas, page);
+                renderer_.drawPage(*canvas, layout_, page);
                 canvas->restore();
             }
             if (overlay) {
@@ -1325,7 +1325,7 @@ void PageView::print(QPrinter &printer) {
         if (!surface)
             throw std::runtime_error("Could not prepare the page for printing");
         surface->getCanvas()->scale(static_cast<float>(dpi / 72), static_cast<float>(dpi / 72));
-        renderer.drawPage(*surface->getCanvas(), static_cast<std::size_t>(page - 1));
+        renderer.drawPage(*surface->getCanvas(), committed, static_cast<std::size_t>(page - 1));
         painter.drawImage(target, image);
     }
     if (!painter.end())

@@ -15,6 +15,13 @@ fields each.
 Incremental layout at 36,000 paragraphs went from 3.6–4.2 ms to 4.2–5.2 ms. Evidence and
 the full distributions: `docs/evidence/2026-12-03-incremental-validation.md`.
 
+## Layout and renderer memory budgets (2026-12-03)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, peak working set, two alternating
+runs each: 526.2–526.5 → 422.5–423.7 MiB at 32,000 paragraphs (1,067 pages) and
+2,308.9–2,391.8 → 1,638.7–1,639.3 MiB at 160,000 paragraphs (5,334 pages). Timings are
+unchanged within noise. Evidence: `docs/evidence/2026-12-03-resource-budgets.md`.
+
 ## Visible-page-first pagination (2026-12-03)
 
 `wordforge_desktop_benchmark --long 38000 100` (1,267 pages): the first three pages show

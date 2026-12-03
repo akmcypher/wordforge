@@ -573,3 +573,31 @@ TEST(ProgressiveLayout, EditsAndStopsWhileIncompleteStillReachTheFullLayout) {
     EXPECT_TRUE(layout.complete);
     expectSame(layout, oracle.compose(editor.document));
 }
+TEST(LayoutResources, MeasurementCacheStaysWithinItsBudgetAndLayoutIsUnchanged) {
+    auto editor = annotatedLongDocument(1200);
+    LayoutEngine unbounded(sharedShaper());
+    const auto full = unbounded.compose(editor.document);
+    const auto everything = unbounded.measurementBytes();
+    constexpr std::size_t budget = 256 * 1024;
+    ASSERT_GT(everything, 8 * budget);
+    LayoutEngine bounded(sharedShaper(), budget);
+    auto layout = bounded.compose(editor.document);
+    EXPECT_LE(bounded.measurementBytes(), budget);
+    expectSame(layout, full);
+    // Edits early and late recompose from measurements that may have been dropped.
+    for (const auto at : {std::size_t{3}, std::size_t{1100}}) {
+        caret(editor, at);
+        editor.replace(u"words that make this paragraph longer than it was before ");
+        layout = bounded.compose(editor.document, std::move(layout));
+        EXPECT_LE(bounded.measurementBytes(), budget);
+        LayoutEngine oracle(sharedShaper());
+        expectSame(layout, oracle.compose(editor.document));
+    }
+    // A zero budget keeps nothing and still composes the same layout.
+    LayoutEngine none(sharedShaper(), 0);
+    expectSame(none.compose(editor.document), bounded.compose(editor.document));
+    EXPECT_EQ(none.measurementBytes(), 0u);
+    // Clearing forgets every measurement.
+    unbounded.clear();
+    EXPECT_EQ(unbounded.measurementBytes(), 0u);
+}

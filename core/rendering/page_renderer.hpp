@@ -4,12 +4,23 @@
 #include <include/core/SkPicture.h>
 #include <memory>
 namespace wf {
+// Keeps a recorded picture of each page of the latest synchronized layout, up to about
+// `pictureBudget` bytes of pictures; beyond it pages are recorded when first drawn and
+// the least recently drawn pictures are dropped (and recorded again when needed).
+inline constexpr std::size_t defaultPictureBudget = std::size_t{128} << 20;
 class PageRenderer {
   public:
-    PageRenderer();
+    explicit PageRenderer(std::size_t pictureBudget = defaultPictureBudget);
     ~PageRenderer();
+    // Returns the number of pages recorded.
     std::size_t synchronize(const Layout &);
+    // Draws a recorded page; throws std::logic_error for one beyond the budget.
     void drawPage(SkCanvas &, std::size_t page) const;
+    // Draws a page, recording it first if needed. `layout` must be the one last
+    // synchronized.
+    void drawPage(SkCanvas &, const Layout &, std::size_t page) const;
+    // Approximate bytes of the pictures kept.
+    std::size_t pictureBytes() const;
     void drawSelection(SkCanvas &, const Layout &, Selection, std::size_t page,
                        std::uint32_t color = 0x66805a3b) const;
 

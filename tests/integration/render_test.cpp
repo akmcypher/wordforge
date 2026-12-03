@@ -524,3 +524,50 @@ TEST(Rendering, FloatingBehindTextLayerIsBelowForegroundImage) {
     SkPixmap pixels; surface->peekPixels(&pixels);
     EXPECT_EQ(pixels.getColor(60,20) & 0xffffff, 0xff0000); // front red covers back blue
 }
+TEST(Rendering, PicturesStayWithinTheirBudgetAndEvictedPagesRenderTheSame) {
+    std::u16string text;
+    for (int n = 0; n < 400; ++n)
+        text += (n ? u"\n" : u"") + std::u16string(u"Paragraph text that fills a line or so of the page.");
+    Editor editor;
+    editor.replace(text);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(editor.document);
+    ASSERT_GT(layout.pageCount, 6u);
+    PageRenderer unbounded;
+    unbounded.synchronize(layout);
+    // A budget of about two pages' pictures.
+    const auto budget = 2 * unbounded.pictureBytes() / layout.pageCount;
+    PageRenderer bounded(budget);
+    EXPECT_LT(bounded.synchronize(layout), layout.pageCount);
+    auto pixels = [&](const PageRenderer &source, std::size_t page) {
+        const auto &style = layout.pageStyle(page);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(
+            static_cast<int>(style.width), static_cast<int>(style.height)));
+        source.drawPage(*surface->getCanvas(), layout, page);
+        SkPixmap map;
+        surface->peekPixels(&map);
+        const auto *bytes = static_cast<const char *>(map.addr());
+        return std::string(bytes, map.computeByteSize());
+    };
+    // Every page, twice over in both directions, is recorded on demand and evicted again.
+    for (int pass = 0; pass < 2; ++pass)
+        for (std::size_t i = 0; i < layout.pageCount; ++i) {
+            const auto page = pass ? layout.pageCount - 1 - i : i;
+            EXPECT_EQ(pixels(bounded, page), pixels(unbounded, page)) << "page " << page;
+            EXPECT_LE(bounded.pictureBytes(), 2 * budget); // the budget plus the page drawn
+        }
+    // A page whose picture was dropped is recorded again rather than drawn stale.
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(
+        static_cast<int>(layout.pageStyle(0).width), static_cast<int>(layout.pageStyle(0).height)));
+    EXPECT_THROW(bounded.drawPage(*surface->getCanvas(), layout.pageCount - 1), std::logic_error);
+    // An edit re-records only within the budget; dropped pages keep their identity.
+    editor.selection = {{200, 0}, {200, 0}};
+    editor.replace(u"x");
+    layout = engine.compose(editor.document, std::move(layout));
+    EXPECT_LE(bounded.synchronize(layout), 1u);
+    unbounded.synchronize(layout);
+    for (std::size_t page = 0; page < layout.pageCount; ++page)
+        EXPECT_EQ(pixels(bounded, page), pixels(unbounded, page)) << "page " << page;
+    EXPECT_LE(bounded.pictureBytes(), 2 * budget);
+}
