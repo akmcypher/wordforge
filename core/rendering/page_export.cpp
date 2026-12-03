@@ -314,7 +314,7 @@ std::string renderPdf(const Layout &layout, const Document *document, const std:
     for (std::size_t page = 0; page < layout.pageCount; ++page) {
         auto *canvas = pdf->beginPage(static_cast<float>(layout.pageStyle(page).width),
                                       static_cast<float>(layout.pageStyle(page).height));
-        renderer.drawPage(*canvas, page);
+        renderer.drawPage(*canvas, layout, page);
         if (!bookmarks.pages.empty())
             for (const auto &bookmark : bookmarks.pages[page])
                 SkAnnotateNamedDestination(canvas, bookmark.point, bookmark.name.get());
@@ -360,7 +360,7 @@ std::string renderPagePng(const Layout &layout, std::size_t page, double dpi) {
     auto *canvas = surface->getCanvas();
     canvas->clear(SK_ColorWHITE);
     canvas->scale(static_cast<float>(dpi / 72), static_cast<float>(dpi / 72));
-    renderer.drawPage(*canvas, page);
+    renderer.drawPage(*canvas, layout, page);
     SkPixmap pixels;
     if (!surface->peekPixels(&pixels))
         throw std::runtime_error("Could not read the page image");

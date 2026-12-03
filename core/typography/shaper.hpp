@@ -39,7 +39,9 @@ struct ShapedLine {
 std::string romanNumeral(std::size_t); // 4 -> "iv"
 class Shaper {
   public:
-    explicit Shaper(const std::vector<std::string> &fontFiles);
+    // A zero limit disables caching. Oversized family or grapheme keys are never retained.
+    explicit Shaper(const std::vector<std::string> &fontFiles,
+                    std::size_t fontChoiceLimit = 4096);
     ~Shaper();
     Shaper(const Shaper &) = delete;
     Shaper &operator=(const Shaper &) = delete;
@@ -49,6 +51,7 @@ class Shaper {
                      std::size_t firstNote = 1, std::size_t firstEndnote = 1,
                      double lineOrigin = 0);
     std::vector<std::string> families() const;
+    std::size_t cachedFontChoices() const;
 
   private:
     struct Impl;

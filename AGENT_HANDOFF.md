@@ -6,6 +6,15 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- Owner requested pushing the 0.6.22 checkpoint and starting 0.6.23.
+  The 0.6.22 checkpoint e9b91c9 includes the ODT/OTT adapter and regression
+  fixes and is the head of draft PR #87.
+  The `codex/word-navigation-0623` branch adds Go to page (Ctrl+G) and a
+  Navigation pane with a heading tree and page thumbnails. The 0.6.23
+  engineering-hardening ledger in `docs/compat/0.6.23.md` records current
+  implementation, verification and release gaps.
+  Do not mistake the checkpoint for full 22-target completion or a release.
+
 - Published 0.6.21 supports WFG1–23. Snap stable is 0.6.21-preview, amd64 122
   and arm64 121, verified by run 46870715476. Development for 0.6.22 is on
   `codex/word-fidelity-0622`. The owner requires all 22 compatibility and

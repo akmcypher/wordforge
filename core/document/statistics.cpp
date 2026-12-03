@@ -65,12 +65,7 @@ void add(TextCount &total, const TextCount &part, bool subtract = false) {
 } // namespace
 const TextCount &DocumentCounter::count(const Document &document) {
     const auto &now = document.paragraphs;
-    std::size_t prefix = 0, suffix = 0;
-    while (prefix < previous_.size() && prefix < now.size() && now.shares(prefix, previous_, prefix))
-        ++prefix;
-    while (suffix < previous_.size() - prefix && suffix < now.size() - prefix &&
-           now.shares(now.size() - 1 - suffix, previous_, previous_.size() - 1 - suffix))
-        ++suffix;
+    const auto [prefix, suffix] = now.sharedSpan(previous_);
     const auto oldEnd = previous_.size() - suffix, newEnd = now.size() - suffix;
     for (auto i = prefix; i < oldEnd; ++i)
         add(total_, counts_[i], true);

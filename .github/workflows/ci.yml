@@ -48,6 +48,53 @@ jobs:
             out/packages/*.snap
             out/packages/*.sha256
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wordforge-sbom-linux-x64
+          path: ~/wordforge-build/wordforge.spdx.json
+          if-no-files-found: error
+  formats-sanitizers:
+    # Parser hardening: the model and format adapters with AddressSanitizer and
+    # UndefinedBehaviorSanitizer, their tests, and a two-minute libFuzzer run over every
+    # adapter from writer-produced seeds.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install format dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config qt6-base-dev \
+            libicu-dev libpugixml-dev libzip-dev libgtest-dev
+      - name: Build with sanitizers
+        run: |
+          cmake -S . -B build/sanitizers -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=clang++ -DWORDFORGE_FORMATS_ONLY=ON \
+            -DWORDFORGE_SANITIZERS=address,undefined -DWORDFORGE_LIBFUZZER=ON
+          cmake --build build/sanitizers
+      - name: Format tests and seeded fuzz run under sanitizers
+        env:
+          QT_QPA_PLATFORM: offscreen
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build/sanitizers --output-on-failure
+      - name: libFuzzer run over every adapter
+        env:
+          QT_QPA_PLATFORM: offscreen
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          build/sanitizers/wordforge_fuzz --write-seeds "$RUNNER_TEMP/corpus"
+          mkdir -p "$RUNNER_TEMP/crashes"
+          build/sanitizers/wordforge_format_fuzzer -max_total_time=120 -timeout=20 \
+            -rss_limit_mb=2048 -max_len=262144 -artifact_prefix="$RUNNER_TEMP/crashes/" \
+            "$RUNNER_TEMP/corpus"
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/crashes
+          if-no-files-found: ignore
   windows-arm64:
     runs-on: windows-11-arm
     timeout-minutes: 25
@@ -83,5 +130,22 @@ jobs:
           cmake --build --preset release
       - name: Test real document and desktop paths
         run: ctest --preset release
+      - name: Format tests and fuzzing with bounds-checked containers
+        # The toolchain has no sanitizer runtime; libc++ hardening traps out-of-bounds
+        # container access, which found a DOC import heap overflow that Release missed.
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake -S . -B build/hardened -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=clang++ -DWORDFORGE_FORMATS_ONLY=ON \
+            -DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+          cmake --build build/hardened
+          ctest --test-dir build/hardened --output-on-failure
+          build/hardened/wordforge_fuzz --seconds 60 --seed "$GITHUB_RUN_ID"
       - name: Record installed dependencies
         run: pacman -Q
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wordforge-sbom-windows-arm64
+          path: build/release/wordforge.spdx.json
+          if-no-files-found: error

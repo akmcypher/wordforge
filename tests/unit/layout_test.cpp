@@ -488,6 +488,35 @@ TEST(Layout, RightToLeftImageCaretUsesLogicalEdges) {
         layout.hitTest(line.x + picture->x + picture->width, line.baseline - 5, line.page).offset,
         3);
 }
+TEST(Typography, FontChoiceCacheStaysBoundedAndPreservesShaping) {
+    const auto fonts = systemFontFiles();
+    Shaper shaper(fonts, 2);
+    Shaper uncached(fonts, 0);
+    Paragraph paragraph;
+    auto shape = [&](Shaper &engine, std::u16string text, std::string family = {}) {
+        paragraph.runs = {{std::move(text), {}}};
+        if (!family.empty())
+            paragraph.runs[0].style.family = std::move(family);
+        return engine.shape(paragraph, 0, paragraph.runs.front().text().size());
+    };
+    const auto before = shape(shaper, u"a");
+    EXPECT_EQ(shaper.cachedFontChoices(), 1u);
+    shape(shaper, u"b");
+    shape(shaper, u"c");
+    EXPECT_EQ(shaper.cachedFontChoices(), 2u);
+    const auto after = shape(shaper, u"a");
+    ASSERT_EQ(before.runs.size(), after.runs.size());
+    EXPECT_EQ(before.width, after.width);
+    for (std::size_t i = 0; i < before.runs.size(); ++i)
+        EXPECT_EQ(before.runs[i].fontPath, after.runs[i].fontPath);
+    EXPECT_EQ(shape(uncached, u"a").width, before.width);
+    EXPECT_EQ(uncached.cachedFontChoices(), 0u);
+
+    Shaper oversized(fonts, 2);
+    EXPECT_GT(shape(oversized, u"a" + std::u16string(2048, u'\u0301')).width, 0);
+    EXPECT_GT(shape(oversized, u"text", std::string(1024, 'x')).width, 0);
+    EXPECT_EQ(oversized.cachedFontChoices(), 0u);
+}
 TEST(Typography, UbuntuBitmapEmojiUsesRequestedPointSize) {
     const std::string path = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
     if (!std::filesystem::exists(path))

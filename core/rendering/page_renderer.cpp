@@ -36,6 +36,11 @@ std::span<const Line> pageLines(const std::vector<Line> &lines, std::size_t page
 template <class T> void keyValue(std::string &key, const T &value) {
     key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
+std::size_t textCluster(const GlyphRun &run, const Glyph &glyph) {
+    return glyph.cluster >= run.start && glyph.cluster - run.start < run.text.size()
+               ? glyph.cluster - run.start
+               : 0;
+}
 // An underline from `left` to `right` at `y`, in the run's underline style. `paint` carries
 // the text colour; the dash effect and stroke settings are reset afterwards.
 void drawUnderline(SkCanvas &canvas, SkPaint &paint, const CharacterStyle &style, float left,
@@ -119,12 +124,8 @@ sk_sp<SkTextBlob> textBlob(const GlyphRun &run, const std::vector<SkGlyphID> &gl
     std::copy(glyphs.begin(), glyphs.end(), buffer.glyphs);
     std::copy(positions.begin(), positions.end(), buffer.points());
     std::copy(utf8.begin(), utf8.end(), buffer.utf8text);
-    for (std::size_t i = 0; i < run.glyphs.size(); ++i) {
-        const auto cluster = run.glyphs[i].cluster;
-        buffer.clusters[i] = cluster >= run.start && cluster - run.start < run.text.size()
-                                 ? offset[cluster - run.start]
-                                 : 0;
-    }
+    for (std::size_t i = 0; i < run.glyphs.size(); ++i)
+        buffer.clusters[i] = offset[textCluster(run, run.glyphs[i])];
     return builder.make();
 }
 template <class Callback> void paintRuns(const Line &line, Callback callback) {
@@ -199,10 +200,16 @@ std::string pageKey(const Layout &layout, std::size_t page) {
                     throw std::runtime_error("Missing picture resource");
                 keyValue(key, found->second.get());
             }
+            // A retained text blob also carries Unicode text and character mappings for PDF.
+            keyValue(key, run.text.size());
+            key.append(reinterpret_cast<const char *>(run.text.data()),
+                       run.text.size() * sizeof(char16_t));
+            keyValue(key, run.glyphs.size());
             for (const auto &glyph : run.glyphs) {
                 keyValue(key, glyph.id);
                 keyValue(key, glyph.x);
                 keyValue(key, glyph.y);
+                keyValue(key, textCluster(run, glyph));
             }
             for (const auto &rule : run.rules) {
                 keyValue(key, rule.x0), keyValue(key, rule.y0);
@@ -217,10 +224,38 @@ std::string pageKey(const Layout &layout, std::size_t page) {
 struct PageRenderer::Impl {
     struct Page {
         std::string key;
-        sk_sp<SkPicture> picture;
+        sk_sp<SkPicture> picture; // null until recorded, or after eviction
         std::uint64_t stamp = 0;
+        std::size_t bytes = 0;    // the picture's approximate size
+        std::uint64_t used = 0;   // when last recorded or drawn, for eviction
     };
     std::vector<Page> pages;
+    std::size_t budget = defaultPictureBudget, bytes = 0;
+    std::uint64_t uses = 0;
+    sk_sp<SkPicture> record(const Layout &, std::size_t page);
+    void keep(Page &page, sk_sp<SkPicture> picture) {
+        page.picture = std::move(picture);
+        page.bytes = page.picture->approximateBytesUsed();
+        page.used = ++uses;
+        bytes += page.bytes;
+    }
+    // Drops the least recently drawn pictures, except page `except`'s, beyond the budget.
+    void trim(std::size_t except) {
+        if (bytes <= budget)
+            return;
+        std::vector<std::pair<std::uint64_t, std::size_t>> byUse; // (used, page)
+        for (std::size_t i = 0; i < pages.size(); ++i)
+            if (pages[i].picture && i != except)
+                byUse.emplace_back(pages[i].used, i);
+        std::sort(byUse.begin(), byUse.end());
+        for (const auto &[used, i] : byUse) {
+            if (bytes <= budget)
+                break;
+            bytes -= pages[i].bytes;
+            pages[i].picture.reset();
+            pages[i].bytes = 0;
+        }
+    }
     sk_sp<SkFontMgr> fonts;
     std::map<std::pair<std::string, int>, sk_sp<SkTypeface>> typefaces;
     struct ImageEntry {
@@ -273,8 +308,173 @@ struct PageRenderer::Impl {
         return image;
     }
 };
-PageRenderer::PageRenderer() : impl_(std::make_unique<Impl>()) {}
+PageRenderer::PageRenderer(std::size_t pictureBudget) : impl_(std::make_unique<Impl>()) {
+    impl_->budget = pictureBudget;
+}
 PageRenderer::~PageRenderer() = default;
+sk_sp<SkPicture> PageRenderer::Impl::record(const Layout &layout, std::size_t page) {
+    SkPictureRecorder recorder;
+    auto *canvas = recorder.beginRecording(static_cast<float>(layout.pageStyle(page).width),
+                                           static_cast<float>(layout.pageStyle(page).height));
+    canvas->clear(SK_ColorWHITE);
+    auto paintFloating = [&](bool behind) {
+        std::vector<const FloatingBox *> boxes;
+        for (const auto &box : layout.floatingImages)
+            if (box.page == page && box.image.floating->behindText == behind) boxes.push_back(&box);
+        std::stable_sort(boxes.begin(), boxes.end(), [](const auto *a, const auto *b) {
+            return a->image.floating->relativeHeight < b->image.floating->relativeHeight;
+        });
+        for (const auto *box : boxes) {
+            auto bitmap = image(box->image.resourceId, layout.images);
+            canvas->drawImageRect(bitmap.get(), SkRect::MakeXYWH(box->x, box->y, box->image.width, box->image.height),
+                SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+        }
+    };
+    paintFloating(true);
+    // Cell fills first, then every border over them.
+    for (const auto &cell : layout.cells)
+        if (cell.page == page && cell.fill) {
+            SkPaint fill;
+            fill.setColor(cell.fill);
+            canvas->drawRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height), fill);
+        }
+    // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
+    // the corners by half their width so that sides meet like a rectangle's.
+    for (const auto &cell : layout.cells)
+        if (cell.page == page)
+            for (int side = 0; side < 6; ++side) {
+                const auto &line = cell.borders[side];
+                if (line.width <= 0)
+                    continue;
+                const auto width = static_cast<float>(line.width);
+                SkPaint border;
+                border.setAntiAlias(true);
+                border.setColor(line.color);
+                border.setStyle(SkPaint::kStroke_Style);
+                border.setStrokeWidth(width);
+                // Diagonals end at the corners; sides reach past them to meet.
+                border.setStrokeCap(side < 4 ? SkPaint::kSquare_Cap : SkPaint::kButt_Cap);
+                // Dashes and dots as Word draws them: dashes three widths long (at
+                // least 3 points), dots one width apart. Their ends are cut square.
+                if (line.style == BorderStyle::Dashed ||
+                    line.style == BorderStyle::Dotted) {
+                    const bool dashed = line.style == BorderStyle::Dashed;
+                    const float intervals[] = {
+                        dashed ? std::max(3.0f, 3 * width) : width,
+                        dashed ? std::max(2.0f, 2 * width) : width};
+                    border.setStrokeCap(SkPaint::kButt_Cap);
+                    border.setPathEffect(SkDashPathEffect::Make(intervals, 0));
+                }
+                // A double line: two lines a third of the width each, a third apart.
+                const bool twin = line.style == BorderStyle::Double;
+                if (twin)
+                    border.setStrokeWidth(width / 3);
+                for (const float offset :
+                     {twin ? -width / 3 : 0.0f, twin ? width / 3 : 0.0f}) {
+                    const auto left = static_cast<float>(cell.x),
+                               top = static_cast<float>(cell.y),
+                               right = static_cast<float>(cell.x + cell.width),
+                               bottom = static_cast<float>(cell.y + cell.height);
+                    switch (side) {
+                    case 0: canvas->drawLine(left, top + offset, right, top + offset, border); break;
+                    case 1: canvas->drawLine(right + offset, top, right + offset, bottom, border); break;
+                    case 2: canvas->drawLine(left, bottom + offset, right, bottom + offset, border); break;
+                    case 4: canvas->drawLine(left, top + offset, right, bottom + offset, border); break;
+                    case 5: canvas->drawLine(left, bottom + offset, right, top + offset, border); break;
+                    default: canvas->drawLine(left + offset, top, left + offset, bottom, border); break;
+                    }
+                    if (!twin)
+                        break;
+                }
+            }
+    for (const auto &[notePage, noteY] : layout.noteSeparators)
+        if (notePage == page) {
+            SkPaint rule;
+            rule.setAntiAlias(true);
+            rule.setColor(0xff8a8f99);
+            rule.setStrokeWidth(0.6f);
+            const auto left = static_cast<float>(layout.pageStyle(page).marginLeft);
+            canvas->drawLine(left, static_cast<float>(noteY), left + 120,
+                             static_cast<float>(noteY), rule);
+        }
+    for (const auto *source : {&layout.lines, &layout.furniture})
+    for (const auto &line : pageLines(*source, page)) {
+        const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
+        SkAutoCanvasRestore restore(canvas, clip);
+        if (clip) {
+            const auto &cell = layout.cells[line.box];
+            canvas->clipRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height));
+        }
+        paintRuns(line, [&](const GlyphRun &run, double x) {
+            if (run.style.highlight) {
+                SkPaint background;
+                background.setColor(run.style.highlight);
+                canvas->drawRect(SkRect::MakeXYWH(x, line.baseline - line.shaped.ascent,
+                                                  run.width,
+                                                  line.shaped.ascent + line.shaped.descent),
+                                 background);
+            }
+        });
+        paintRuns(line, [&](const GlyphRun &run, double x) {
+            if (run.image) {
+                auto bitmap = image(run.image->resourceId, layout.images);
+                canvas->drawImageRect(bitmap.get(),
+                                      SkRect::MakeXYWH(x, line.baseline - run.image->height,
+                                                       run.image->width, run.image->height),
+                                      SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+                return;
+            }
+            if (!run.rules.empty()) {
+                SkPaint stroke;
+                stroke.setAntiAlias(true);
+                stroke.setColor(run.style.color);
+                stroke.setStyle(SkPaint::kStroke_Style);
+                stroke.setStrokeCap(SkPaint::kSquare_Cap);
+                for (const auto &rule : run.rules) {
+                    stroke.setStrokeWidth(static_cast<float>(rule.width));
+                    canvas->drawLine(static_cast<float>(x + rule.x0), static_cast<float>(line.baseline + rule.y0),
+                                     static_cast<float>(x + rule.x1), static_cast<float>(line.baseline + rule.y1),
+                                     stroke);
+                }
+            }
+            if (run.glyphs.empty())
+                return;
+            SkFont font(typeface(run), static_cast<float>(run.style.size));
+            font.setEdging(SkFont::Edging::kAntiAlias);
+            font.setSubpixel(true);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setColor(run.style.color);
+            std::vector<SkGlyphID> glyphs;
+            std::vector<SkPoint> positions;
+            glyphs.reserve(run.glyphs.size());
+            positions.reserve(run.glyphs.size());
+            for (const auto &glyph : run.glyphs) {
+                glyphs.push_back(glyph.id);
+                positions.push_back(
+                    SkPoint::Make(static_cast<float>(glyph.x), static_cast<float>(glyph.y)));
+            }
+            const SkPoint origin =
+                SkPoint::Make(static_cast<float>(x), static_cast<float>(line.baseline));
+            if (auto blob = textBlob(run, glyphs, positions, font))
+                canvas->drawTextBlob(blob, origin.x(), origin.y(), paint);
+            else
+                canvas->drawGlyphs({glyphs.data(), glyphs.size()},
+                                   {positions.data(), positions.size()}, origin, font, paint);
+            if (run.style.underline)
+                drawUnderline(*canvas, paint, run.style, static_cast<float>(x),
+                              static_cast<float>(x + run.width),
+                              static_cast<float>(line.baseline + run.baselineOffset + 2));
+            if (run.style.strike) {
+                paint.setStrokeWidth(std::max(0.6f, static_cast<float>(run.style.size / 16)));
+                const auto y = static_cast<float>(line.baseline + run.baselineOffset - run.style.size * 0.32);
+                canvas->drawLine(x, y, x + run.width, y, paint);
+            }
+        });
+    }
+    paintFloating(false);
+    return recorder.finishRecordingAsPicture();
+}
 std::size_t PageRenderer::synchronize(const Layout &layout) {
     std::erase_if(impl_->images, [&](const auto &entry) {
         const auto found = layout.images.find(entry.first);
@@ -284,194 +484,64 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
     // Pages whose layout stamp is unchanged are reused without comparing their content,
     // even where an edit moved them to another index; other pages compare content keys.
     auto previous = std::move(impl_->pages);
+    // Pages whose picture was dropped keep their stamp and key, and are recorded again
+    // when drawn.
     std::unordered_map<std::uint64_t, std::size_t> stamped;
     for (std::size_t i = 0; i < previous.size(); ++i)
-        if (previous[i].stamp && previous[i].picture)
+        if (previous[i].stamp && !previous[i].key.empty())
             stamped.emplace(previous[i].stamp, i);
     impl_->pages.assign(layout.pageCount, {});
+    impl_->bytes = 0;
     for (std::size_t page = 0; page < layout.pageCount; ++page) {
         const auto stamp = page < layout.pageStamps.size() ? layout.pageStamps[page] : 0;
         auto &cached = impl_->pages[page];
-        if (const auto found = stamped.find(stamp); stamp && found != stamped.end()) {
+        // An entry already taken by a content match below has an empty key.
+        if (const auto found = stamped.find(stamp);
+            stamp && found != stamped.end() && !previous[found->second].key.empty()) {
             cached = std::move(previous[found->second]);
             stamped.erase(found);
-            if (cached.picture)
-                continue;
-        }
-        auto key = pageKey(layout, page);
-        if (page < previous.size() && previous[page].picture && previous[page].key == key) {
-            cached = {std::move(key), std::move(previous[page].picture), stamp};
+            impl_->bytes += cached.bytes;
             continue;
         }
-        SkPictureRecorder recorder;
-        auto *canvas = recorder.beginRecording(static_cast<float>(layout.pageStyle(page).width),
-                                               static_cast<float>(layout.pageStyle(page).height));
-        canvas->clear(SK_ColorWHITE);
-        auto paintFloating = [&](bool behind) {
-            std::vector<const FloatingBox *> boxes;
-            for (const auto &box : layout.floatingImages)
-                if (box.page == page && box.image.floating->behindText == behind) boxes.push_back(&box);
-            std::stable_sort(boxes.begin(), boxes.end(), [](const auto *a, const auto *b) {
-                return a->image.floating->relativeHeight < b->image.floating->relativeHeight;
-            });
-            for (const auto *box : boxes) {
-                auto image = impl_->image(box->image.resourceId, layout.images);
-                canvas->drawImageRect(image.get(), SkRect::MakeXYWH(box->x, box->y, box->image.width, box->image.height),
-                    SkSamplingOptions(SkFilterMode::kLinear), nullptr);
-            }
-        };
-        paintFloating(true);
-        // Cell fills first, then every border over them.
-        for (const auto &cell : layout.cells)
-            if (cell.page == page && cell.fill) {
-                SkPaint fill;
-                fill.setColor(cell.fill);
-                canvas->drawRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height), fill);
-            }
-        // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
-        // the corners by half their width so that sides meet like a rectangle's.
-        for (const auto &cell : layout.cells)
-            if (cell.page == page)
-                for (int side = 0; side < 6; ++side) {
-                    const auto &line = cell.borders[side];
-                    if (line.width <= 0)
-                        continue;
-                    const auto width = static_cast<float>(line.width);
-                    SkPaint border;
-                    border.setAntiAlias(true);
-                    border.setColor(line.color);
-                    border.setStyle(SkPaint::kStroke_Style);
-                    border.setStrokeWidth(width);
-                    // Diagonals end at the corners; sides reach past them to meet.
-                    border.setStrokeCap(side < 4 ? SkPaint::kSquare_Cap : SkPaint::kButt_Cap);
-                    // Dashes and dots as Word draws them: dashes three widths long (at
-                    // least 3 points), dots one width apart. Their ends are cut square.
-                    if (line.style == BorderStyle::Dashed ||
-                        line.style == BorderStyle::Dotted) {
-                        const bool dashed = line.style == BorderStyle::Dashed;
-                        const float intervals[] = {
-                            dashed ? std::max(3.0f, 3 * width) : width,
-                            dashed ? std::max(2.0f, 2 * width) : width};
-                        border.setStrokeCap(SkPaint::kButt_Cap);
-                        border.setPathEffect(SkDashPathEffect::Make(intervals, 0));
-                    }
-                    // A double line: two lines a third of the width each, a third apart.
-                    const bool twin = line.style == BorderStyle::Double;
-                    if (twin)
-                        border.setStrokeWidth(width / 3);
-                    for (const float offset :
-                         {twin ? -width / 3 : 0.0f, twin ? width / 3 : 0.0f}) {
-                        const auto left = static_cast<float>(cell.x),
-                                   top = static_cast<float>(cell.y),
-                                   right = static_cast<float>(cell.x + cell.width),
-                                   bottom = static_cast<float>(cell.y + cell.height);
-                        switch (side) {
-                        case 0: canvas->drawLine(left, top + offset, right, top + offset, border); break;
-                        case 1: canvas->drawLine(right + offset, top, right + offset, bottom, border); break;
-                        case 2: canvas->drawLine(left, bottom + offset, right, bottom + offset, border); break;
-                        case 4: canvas->drawLine(left, top + offset, right, bottom + offset, border); break;
-                        case 5: canvas->drawLine(left, bottom + offset, right, top + offset, border); break;
-                        default: canvas->drawLine(left + offset, top, left + offset, bottom, border); break;
-                        }
-                        if (!twin)
-                            break;
-                    }
-                }
-        for (const auto &[notePage, noteY] : layout.noteSeparators)
-            if (notePage == page) {
-                SkPaint rule;
-                rule.setAntiAlias(true);
-                rule.setColor(0xff8a8f99);
-                rule.setStrokeWidth(0.6f);
-                const auto left = static_cast<float>(layout.pageStyle(page).marginLeft);
-                canvas->drawLine(left, static_cast<float>(noteY), left + 120,
-                                 static_cast<float>(noteY), rule);
-            }
-        for (const auto *source : {&layout.lines, &layout.furniture})
-        for (const auto &line : pageLines(*source, page)) {
-            const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
-            SkAutoCanvasRestore restore(canvas, clip);
-            if (clip) {
-                const auto &cell = layout.cells[line.box];
-                canvas->clipRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height));
-            }
-            paintRuns(line, [&](const GlyphRun &run, double x) {
-                if (run.style.highlight) {
-                    SkPaint background;
-                    background.setColor(run.style.highlight);
-                    canvas->drawRect(SkRect::MakeXYWH(x, line.baseline - line.shaped.ascent,
-                                                      run.width,
-                                                      line.shaped.ascent + line.shaped.descent),
-                                     background);
-                }
-            });
-            paintRuns(line, [&](const GlyphRun &run, double x) {
-                if (run.image) {
-                    auto image = impl_->image(run.image->resourceId, layout.images);
-                    canvas->drawImageRect(image.get(),
-                                          SkRect::MakeXYWH(x, line.baseline - run.image->height,
-                                                           run.image->width, run.image->height),
-                                          SkSamplingOptions(SkFilterMode::kLinear), nullptr);
-                    return;
-                }
-                if (!run.rules.empty()) {
-                    SkPaint stroke;
-                    stroke.setAntiAlias(true);
-                    stroke.setColor(run.style.color);
-                    stroke.setStyle(SkPaint::kStroke_Style);
-                    stroke.setStrokeCap(SkPaint::kSquare_Cap);
-                    for (const auto &rule : run.rules) {
-                        stroke.setStrokeWidth(static_cast<float>(rule.width));
-                        canvas->drawLine(static_cast<float>(x + rule.x0), static_cast<float>(line.baseline + rule.y0),
-                                         static_cast<float>(x + rule.x1), static_cast<float>(line.baseline + rule.y1),
-                                         stroke);
-                    }
-                }
-                if (run.glyphs.empty())
-                    return;
-                SkFont font(impl_->typeface(run), static_cast<float>(run.style.size));
-                font.setEdging(SkFont::Edging::kAntiAlias);
-                font.setSubpixel(true);
-                SkPaint paint;
-                paint.setAntiAlias(true);
-                paint.setColor(run.style.color);
-                std::vector<SkGlyphID> glyphs;
-                std::vector<SkPoint> positions;
-                glyphs.reserve(run.glyphs.size());
-                positions.reserve(run.glyphs.size());
-                for (const auto &glyph : run.glyphs) {
-                    glyphs.push_back(glyph.id);
-                    positions.push_back(
-                        SkPoint::Make(static_cast<float>(glyph.x), static_cast<float>(glyph.y)));
-                }
-                const SkPoint origin =
-                    SkPoint::Make(static_cast<float>(x), static_cast<float>(line.baseline));
-                if (auto blob = textBlob(run, glyphs, positions, font))
-                    canvas->drawTextBlob(blob, origin.x(), origin.y(), paint);
-                else
-                    canvas->drawGlyphs({glyphs.data(), glyphs.size()},
-                                       {positions.data(), positions.size()}, origin, font, paint);
-                if (run.style.underline)
-                    drawUnderline(*canvas, paint, run.style, static_cast<float>(x),
-                                  static_cast<float>(x + run.width),
-                                  static_cast<float>(line.baseline + run.baselineOffset + 2));
-                if (run.style.strike) {
-                    paint.setStrokeWidth(std::max(0.6f, static_cast<float>(run.style.size / 16)));
-                    const auto y = static_cast<float>(line.baseline + run.baselineOffset - run.style.size * 0.32);
-                    canvas->drawLine(x, y, x + run.width, y, paint);
-                }
-            });
+        auto key = pageKey(layout, page);
+        if (page < previous.size() && !previous[page].key.empty() && previous[page].key == key) {
+            cached = std::move(previous[page]);
+            cached.stamp = stamp;
+            impl_->bytes += cached.bytes;
+            continue;
         }
-        paintFloating(false);
-        cached = {std::move(key), recorder.finishRecordingAsPicture(), stamp};
-        ++rebuilt;
+        cached = {std::move(key), nullptr, stamp};
+        // Pages beyond the picture budget are recorded when first drawn.
+        if (impl_->bytes < impl_->budget) {
+            impl_->keep(cached, impl_->record(layout, page));
+            ++rebuilt;
+        }
     }
+    impl_->trim(layout.pageCount);
     return rebuilt;
 }
 void PageRenderer::drawPage(SkCanvas &canvas, std::size_t page) const {
     if (page >= impl_->pages.size())
         throw std::out_of_range("Page outside retained scene");
-    canvas.drawPicture(impl_->pages[page].picture);
+    auto &cached = impl_->pages[page];
+    if (!cached.picture)
+        throw std::logic_error("Page beyond the picture budget: draw it with its layout");
+    cached.used = ++impl_->uses;
+    canvas.drawPicture(cached.picture);
+}
+void PageRenderer::drawPage(SkCanvas &canvas, const Layout &layout, std::size_t page) const {
+    if (page >= impl_->pages.size() || page >= layout.pageCount)
+        throw std::out_of_range("Page outside retained scene");
+    auto &cached = impl_->pages[page];
+    if (!cached.picture) {
+        impl_->keep(cached, impl_->record(layout, page));
+        impl_->trim(page);
+    }
+    cached.used = ++impl_->uses;
+    canvas.drawPicture(cached.picture);
+}
+std::size_t PageRenderer::pictureBytes() const {
+    return impl_->bytes;
 }
 void PageRenderer::drawSelection(SkCanvas &canvas, const Layout &layout, Selection selection,
                                  std::size_t page, std::uint32_t color) const {

@@ -45,6 +45,11 @@ struct Layout {
     // The rule above each page's footnotes: (page, y).
     std::vector<std::pair<std::size_t, double>> noteSeparators;
     std::size_t pageCount = 1, measuredParagraphs = 0;
+    // False for a composition stopped early by a ComposeLimit: only the first completePages
+    // pages are final (the last page shown may be partly filled, and page counts in headers
+    // and footers are provisional). Passing it back to compose() continues from there.
+    bool complete = true;
+    std::size_t completePages = 1;
     // Steps (paragraphs or table row groups) paginated by this composition; an incremental
     // one skips the unchanged ones before and after an edit.
     std::size_t composedParagraphs = 0;
@@ -68,17 +73,44 @@ struct Layout {
     };
     Caret caret(Position) const;
 };
+// Bounds a composition so that the pages in view can be shown before the rest of a long
+// document is paginated. The composition stops at the first paragraph boundary after at
+// least `pages` pages are complete and paragraph `through` is composed at which `stop`
+// (when given) agrees; for example a time budget.
+struct ComposeLimit {
+    std::size_t pages = 0;
+    std::function<bool()> stop;
+    std::size_t through = 0;
+};
 class LayoutEngine {
   public:
-    explicit LayoutEngine(Shaper &shaper) : shaper_(shaper) {}
+    // Measured paragraph lines are kept for reuse by later compositions, up to about
+    // `measurementBudget` bytes; beyond it the least recently used are dropped (between
+    // paragraphs, so a long composition stays within it too). Dropping only costs
+    // measuring again. Zero keeps nothing between paragraphs.
+    static constexpr std::size_t defaultMeasurementBudget = std::size_t{64} << 20;
+    explicit LayoutEngine(Shaper &shaper, std::size_t measurementBudget = defaultMeasurementBudget)
+        : shaper_(shaper), budget_(measurementBudget) {}
+    // Approximate bytes of measured lines currently kept.
+    std::size_t measurementBytes() const {
+        return cacheBytes_;
+    }
     Layout compose(const Document &);
     // The same result as compose(document), recomposed from the earliest paragraph whose
     // pagination inputs changed and reusing `previous` (this engine's latest result) before
     // that point and, where pagination converges again, after it. Any other `previous`
     // gives a full composition. `previous` is consumed either way.
     Layout compose(const Document &, Layout &&previous);
+    // As above, stopping early as `limit` allows. Continue an incomplete result by passing
+    // it back as `previous`, with this or another limit, until Layout::complete. The
+    // complete result equals compose(document). A composition that can still converge with
+    // `previous`'s later pages continues until it does, so a complete layout stays complete
+    // after a local edit. Documents with floating pictures are always composed in full.
+    Layout compose(const Document &, const ComposeLimit &limit);
+    Layout compose(const Document &, Layout &&previous, const ComposeLimit &limit);
     void clear() {
         cache_.clear();
+        cacheBytes_ = 0;
         generation_ = 0;
     }
 
@@ -90,6 +122,8 @@ class LayoutEngine {
         std::vector<Line> lines;
         std::u16string label; // the list label it was measured with
         std::size_t firstNote = 1, firstEndnote = 1;
+        std::size_t bytes = 0;  // approximate size of `lines`
+        std::uint64_t used = 0; // when last measured or reused, for eviction
     };
     struct NoteBlock {
         std::uint64_t id = 0, text = 0; // the note and a hash of its text
@@ -108,14 +142,34 @@ class LayoutEngine {
         State state;
         std::size_t lines = 0, cells = 0, furniture = 0, separators = 0; // output so far
     };
-    Layout paginate(const Document &, Layout *previous);
+    Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     Shaper &shaper_;
     std::unordered_map<std::uint64_t, Cached> cache_;
+    std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;
+    std::uint64_t uses_ = 0;
+    void forget(std::uint64_t id);
+    // Drops least recently used measurements until at most `target` bytes remain.
+    void trimCache(std::size_t target);
     // Retained from the latest composition: each paragraph's pagination key and id, the
     // checkpoints (one per paragraph plus the state after the last), endnote order.
-    std::uint64_t generation_ = 0, globalKey_ = 0, bandKey_ = 0;
+    std::uint64_t generation_ = 0, globalKey_ = 0;
     std::vector<std::uint64_t> keys_, ids_, endnoteIds_;
+    std::vector<std::uint64_t> pageBands_; // each page's header and footer key
     std::vector<Checkpoint> checkpoints_;
+    // Paragraphs [0, composedUntil_) were composed by the latest composition; an incomplete
+    // one stopped at the checkpoint of paragraph composedUntil_.
+    std::size_t composedUntil_ = 0;
+    // The parts besides paragraphs that the latest composition's keys were made from.
+    PageStyle page_;
+    std::vector<Table> tables_;
+    std::vector<Footnote> footnotes_;
+    std::vector<ListDefinition> lists_;
+    // Derived from the same inputs and reused while they are unchanged (between the slices
+    // of a long document): each paragraph's section, contextual spacing and list label.
+    std::vector<PageStyle> sectionPages_;
+    std::vector<std::size_t> sectionOf_;
+    std::vector<char> dropBefore_, dropAfter_;
+    std::vector<std::u16string> labels_;
     // Each paragraph's own pagination inputs, kept for the paragraphs of the latest
     // composition (shared paragraphs are unchanged, so their entries carry over).
     struct Local {
@@ -126,8 +180,13 @@ class LayoutEngine {
         ListKind list{};
         std::uint8_t listLevel = 0;
         bool sectionBreak = false, cell = false, notes = false, contextual = false;
+        bool floating = false; // holds a floating picture
+        // The paragraph itself, kept alive by paragraphs_. Indexing the chunked paragraph
+        // list is slower than reading a vector, and pagination reads neighbours many times.
+        const Paragraph *paragraph = nullptr;
     };
     ParagraphList paragraphs_;
     std::vector<Local> locals_;
+    std::size_t floatingLocals_ = 0; // locals_ holding a floating picture
 };
 } // namespace wf

@@ -175,33 +175,81 @@ std::uint64_t tableKey(const Table &table) {
 constexpr std::size_t bandLine = noBox;
 std::atomic<std::uint64_t> generations{0}, stamps{0};
 } // namespace
+namespace {
+std::size_t approximateBytes(const ShapedLine &shaped) {
+    std::size_t bytes = shaped.runs.capacity() * sizeof(GlyphRun);
+    for (const auto &run : shaped.runs)
+        bytes += run.fontPath.capacity() + run.style.family.capacity() +
+                 run.glyphs.capacity() * sizeof(Glyph) + run.text.capacity() * sizeof(char16_t);
+    return bytes;
+}
+std::size_t approximateBytes(const std::vector<Line> &lines) {
+    std::size_t bytes = lines.capacity() * sizeof(Line);
+    for (const auto &line : lines)
+        bytes += approximateBytes(line.shaped) + approximateBytes(line.marker) +
+                 line.markerText.capacity() * sizeof(char16_t) +
+                 line.caretStops.capacity() * sizeof(line.caretStops.front());
+    return bytes;
+}
+} // namespace
+void LayoutEngine::forget(std::uint64_t id) {
+    if (const auto found = cache_.find(id); found != cache_.end()) {
+        cacheBytes_ -= found->second.bytes;
+        cache_.erase(found);
+    }
+}
+void LayoutEngine::trimCache(std::size_t target) {
+    if (cacheBytes_ <= target)
+        return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> byUse; // (used, id)
+    byUse.reserve(cache_.size());
+    for (const auto &[id, entry] : cache_)
+        byUse.emplace_back(entry.used, id);
+    std::sort(byUse.begin(), byUse.end());
+    for (const auto &[used, id] : byUse) {
+        if (cacheBytes_ <= target)
+            break;
+        forget(id);
+    }
+}
 Layout LayoutEngine::compose(const Document &document) {
-    return paginate(document, nullptr);
+    return paginate(document, nullptr, nullptr);
 }
 Layout LayoutEngine::compose(const Document &document, Layout &&previous) {
-    return paginate(document, &previous);
+    return paginate(document, &previous, nullptr);
 }
-Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
+Layout LayoutEngine::compose(const Document &document, const ComposeLimit &limit) {
+    return paginate(document, nullptr, &limit);
+}
+Layout LayoutEngine::compose(const Document &document, Layout &&previous,
+                             const ComposeLimit &limit) {
+    return paginate(document, &previous, &limit);
+}
+Layout LayoutEngine::paginate(const Document &document, Layout *previous,
+                              const ComposeLimit *limit) {
     validatePage(document.page);
     const auto count = document.paragraphs.size();
-    // Each paragraph's section settings, from the section break that ends its section.
-    std::vector<PageStyle> sectionPages{document.page};
-    std::vector<std::size_t> sectionOf(count);
+    // Whether every paragraph is the previous composition's (as when a long document is
+    // paginated in slices).
+    bool sameParagraphs = false;
+    // The edited range: paragraphs [spanStart, spanEnd) replaced the previous composition's
+    // [spanStart, oldSpanEnd). `plainSpan`: both ranges are non-empty and hold only body
+    // paragraphs outside lists, tables and section ends, so the sections, list labels and
+    // table keys of the other paragraphs are unchanged by the edit.
+    std::size_t spanStart = 0, spanEnd = 0, oldSpanEnd = 0;
+    bool plainSpan = false;
     // Each paragraph's own inputs, recomputed only where the paragraphs aren't shared with
     // the previous composition's.
     {
         const auto &now = document.paragraphs;
-        std::size_t prefix = 0, suffix = 0;
-        while (prefix < paragraphs_.size() && prefix < count && now.shares(prefix, paragraphs_, prefix))
-            ++prefix;
-        while (suffix < paragraphs_.size() - prefix && suffix < count - prefix &&
-               now.shares(count - 1 - suffix, paragraphs_, paragraphs_.size() - 1 - suffix))
-            ++suffix;
+        const auto [prefix, suffix] = now.sharedSpan(paragraphs_);
+        sameParagraphs = prefix == count && paragraphs_.size() == count;
         std::vector<Local> changed;
         changed.reserve(count - suffix - prefix);
         for (auto i = prefix; i < count - suffix; ++i) {
             const auto &p = now[i];
             Local local;
+            local.paragraph = &p;
             Key key;
             key.add(p.id).add(p.revision)
                 .add(static_cast<std::uint64_t>(p.list)).add(static_cast<std::uint64_t>(p.alignment))
@@ -241,22 +289,38 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             local.listLevel = p.listLevel;
             local.sectionBreak = p.sectionBreak.has_value();
             local.cell = p.cell.has_value();
+            local.floating = std::any_of(p.runs.begin(), p.runs.end(), [](const Run &r) {
+                return r.image() && r.image()->floating.has_value();
+            });
             changed.push_back(local);
         }
+        const auto plain = [](const Local &local) {
+            return local.list == ListKind::None && !local.cell && !local.sectionBreak;
+        };
+        spanStart = prefix;
+        spanEnd = count - suffix;
+        oldSpanEnd = locals_.size() - suffix;
+        plainSpan = spanStart < spanEnd && spanStart < oldSpanEnd &&
+                    std::all_of(changed.begin(), changed.end(), plain) &&
+                    std::all_of(locals_.begin() + static_cast<std::ptrdiff_t>(spanStart),
+                                locals_.begin() + static_cast<std::ptrdiff_t>(oldSpanEnd), plain);
+        const auto floatingIn = [](auto first, auto last) {
+            return static_cast<std::size_t>(
+                std::count_if(first, last, [](const Local &local) { return local.floating; }));
+        };
+        floatingLocals_ -= floatingIn(locals_.begin() + static_cast<std::ptrdiff_t>(spanStart),
+                                      locals_.begin() + static_cast<std::ptrdiff_t>(oldSpanEnd));
+        floatingLocals_ += floatingIn(changed.begin(), changed.end());
         const auto at = locals_.begin() + static_cast<std::ptrdiff_t>(prefix);
-        locals_.erase(at, locals_.end() - static_cast<std::ptrdiff_t>(suffix));
-        locals_.insert(locals_.begin() + static_cast<std::ptrdiff_t>(prefix), changed.begin(),
-                       changed.end());
+        if (spanEnd == oldSpanEnd) {
+            std::copy(changed.begin(), changed.end(), at);
+        } else {
+            locals_.erase(at, locals_.end() - static_cast<std::ptrdiff_t>(suffix));
+            locals_.insert(locals_.begin() + static_cast<std::ptrdiff_t>(prefix), changed.begin(),
+                           changed.end());
+        }
         paragraphs_ = now;
     }
-    for (auto i = count; i-- > 0;) {
-        if (locals_[i].sectionBreak)
-            sectionPages.push_back(sectionPage(document, i));
-        sectionOf[i] = sectionPages.size() - 1;
-    }
-    auto sectionAt = [&](std::size_t i) -> const PageStyle & {
-        return sectionPages[sectionOf[i]];
-    };
     auto noteStyle = resolveStyle(document.styles, "Normal").character;
     noteStyle.size = 10;
     noteStyle.bold = noteStyle.italic = noteStyle.underline = noteStyle.strike = false;
@@ -274,40 +338,104 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     for (const auto &[id, resource] : document.images)
         global.add(id).add(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(resource.get())));
     const auto globalKey = global.value;
+    // With the same paragraphs and the same parts they refer to, the sections, spacing,
+    // labels, pagination keys (and the table structure validated last time) are the
+    // previous composition's.
+    const bool sameInputs = sameParagraphs && generation_ && globalKey == globalKey_ &&
+                            document.page == page_ && document.tables == tables_ &&
+                            document.footnotes == footnotes_ && document.lists == lists_;
+    // Each paragraph's section settings, from the section break that ends its section.
+    auto &sectionPages = sectionPages_;
+    auto &sectionOf = sectionOf_;
     // Contextual spacing: which paragraphs drop their space before or after because a
     // neighbour has the same style.
-    std::vector<char> dropBefore(count), dropAfter(count);
-    for (std::size_t i = 0; i < count; ++i)
-        if (locals_[i].contextual) {
-            dropBefore[i] = i > 0 && locals_[i - 1].group == locals_[i].group;
-            dropAfter[i] = i + 1 < count && locals_[i + 1].group == locals_[i].group;
+    auto &dropBefore = dropBefore_, &dropAfter = dropAfter_;
+    // List labels depend only on the paragraphs before, never on pagination.
+    auto &labels = labels_;
+    // A plain edit with the other inputs unchanged: splice the derived vectors around the
+    // edited range instead of recomputing them for every paragraph.
+    const auto oldCount = keys_.size();
+    const bool splice = !sameInputs && plainSpan && generation_ && globalKey == globalKey_ &&
+                        document.page == page_ && document.tables == tables_ &&
+                        document.footnotes == footnotes_ && document.lists == lists_ &&
+                        count - spanEnd == oldCount - oldSpanEnd && sectionOf.size() == oldCount &&
+                        dropBefore.size() == oldCount && labels.size() == oldCount &&
+                        ids_.size() == oldCount &&
+                        // Neighbours are keyed afresh without the table keys.
+                        (!spanStart || !locals_[spanStart - 1].cell) &&
+                        (spanEnd == count || !locals_[spanEnd].cell);
+    // Replaces [spanStart, oldSpanEnd) of `values` with spanEnd - spanStart copies of `fill`.
+    const auto spliceVector = [&](auto &values, const auto &fill) {
+        const auto first = values.begin() + static_cast<std::ptrdiff_t>(spanStart);
+        if (spanEnd == oldSpanEnd) { // the same length, as when typing: no shifting
+            std::fill(first, values.begin() + static_cast<std::ptrdiff_t>(spanEnd), fill);
+            return;
         }
+        values.erase(first, values.begin() + static_cast<std::ptrdiff_t>(oldSpanEnd));
+        values.insert(values.begin() + static_cast<std::ptrdiff_t>(spanStart), spanEnd - spanStart,
+                      fill);
+    };
+    // Contextual spacing of paragraphs [from, to).
+    const auto contextualSpacing = [&](std::size_t from, std::size_t to) {
+        for (auto i = from; i < to; ++i) {
+            dropBefore[i] = locals_[i].contextual && i > 0 && locals_[i - 1].group == locals_[i].group;
+            dropAfter[i] = locals_[i].contextual && i + 1 < count && locals_[i + 1].group == locals_[i].group;
+        }
+    };
+    if (splice) {
+        // No section ends in either range: the edited paragraphs belong to the section of the
+        // paragraph after them (the last section at the end of the document).
+        const auto section = oldSpanEnd < oldCount ? sectionOf[oldSpanEnd] : std::size_t{0};
+        spliceVector(sectionOf, section);
+        spliceVector(dropBefore, char{0});
+        spliceVector(dropAfter, char{0});
+        contextualSpacing(spanStart ? spanStart - 1 : 0, std::min(count, spanEnd + 1));
+        spliceVector(labels, std::u16string{});
+    } else if (!sameInputs) {
+        sectionPages.assign(1, document.page);
+        sectionOf.assign(count, 0);
+        for (auto i = count; i-- > 0;) {
+            if (locals_[i].sectionBreak)
+                sectionPages.push_back(sectionPage(document, i));
+            sectionOf[i] = sectionPages.size() - 1;
+        }
+        dropBefore.assign(count, 0);
+        dropAfter.assign(count, 0);
+        contextualSpacing(0, count);
+        labels.assign(count, {});
+        if (std::any_of(locals_.begin(), locals_.end(),
+                        [](const Local &local) { return local.list != ListKind::None; })) {
+            ListNumbering numbering(document.lists);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto &local = locals_[i];
+                labels[i] = numbering.next(local.list, local.listId, local.listLevel, local.container);
+            }
+        }
+    }
+    auto sectionAt = [&](std::size_t i) -> const PageStyle & {
+        return sectionPages[sectionOf[i]];
+    };
     auto spaceBefore = [&](std::size_t i) {
-        return dropBefore[i] ? 0.0 : document.paragraphs[i].spaceBefore;
+        return dropBefore[i] ? 0.0 : locals_[i].paragraph->spaceBefore;
     };
     auto spaceAfter = [&](std::size_t i) {
-        return dropAfter[i] ? 0.0 : document.paragraphs[i].spaceAfter;
+        return dropAfter[i] ? 0.0 : locals_[i].paragraph->spaceAfter;
     };
     // y already includes the preceding paragraph's space after. Word overlaps the
     // two margins, so only the excess of space before remains to be added.
     auto bodySpaceBefore = [&](std::size_t i) {
-        if (!i || document.paragraphs[i - 1].cell ||
-            document.paragraphs[i - 1].sectionBreak || document.paragraphs[i].pageBreakBefore)
+        if (!i || locals_[i - 1].paragraph->cell ||
+            locals_[i - 1].paragraph->sectionBreak || locals_[i].paragraph->pageBreakBefore)
             return spaceBefore(i);
         return std::max(0.0, spaceBefore(i) - spaceAfter(i - 1));
     };
-    // List labels depend only on the paragraphs before, never on pagination.
-    std::vector<std::u16string> labels(count);
-    if (std::any_of(locals_.begin(), locals_.end(),
-                    [](const Local &local) { return local.list != ListKind::None; })) {
-        ListNumbering numbering(document.lists);
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto &local = locals_[i];
-            labels[i] = numbering.next(local.list, local.listId, local.listLevel, local.container);
-        }
-    }
-    std::vector<std::uint64_t> keys(count), ids(count);
-    {
+    // The keys and ids are taken over (not copied) when the inputs are the same; the old
+    // ones are then these.
+    std::vector<std::uint64_t> keys, ids;
+    if (sameInputs) {
+        keys = std::move(keys_);
+        ids = std::move(ids_);
+    } else {
         std::vector<std::uint64_t> sectionKeys;
         for (const auto &section : sectionPages)
             sectionKeys.push_back(Key{}.geometry(section).value);
@@ -315,23 +443,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         std::unordered_map<std::uint64_t, std::size_t> headerRows;
         for (const auto &note : document.footnotes)
             notes.emplace(note.id, Key{}.add(note.text).value);
-        for (const auto &table : document.tables) {
-            tables.emplace(table.id, tableKey(table));
-            if (table.headerRows)
-                headerRows.emplace(table.id, table.headerRows);
-        }
-        // A body row renders its leading headers again on continuation pages.
-        // Editing a header must therefore invalidate the entire table suffix.
-        if (!headerRows.empty())
-            for (std::size_t i = 0; i < count; ++i)
-                if (const auto &cell = document.paragraphs[i].cell) {
-                    const auto header = headerRows.find(cell->tableId);
-                    if (header != headerRows.end() && cell->row < header->second) {
-                        auto &key = tables.at(cell->tableId);
-                        key = Key{}.add(key).add(locals_[i].key).value;
-                    }
-                }
-        for (std::size_t i = 0; i < count; ++i) {
+        const auto keyOf = [&](std::size_t i) {
             const auto &local = locals_[i];
             Key key;
             key.add(local.key).add(sectionKeys[sectionOf[i]]).add(dropBefore[i] != 0)
@@ -343,35 +455,78 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 key.add(found == tables.end() ? std::uint64_t{0} : found->second);
             }
             if (local.notes)
-                for (const auto &run : document.paragraphs[i].runs)
+                for (const auto &run : locals_[i].paragraph->runs)
                     if (const auto *note = run.note()) {
                         const auto found = notes.find(note->id);
                         key.add(found == notes.end() ? std::uint64_t{0} : found->second);
                     }
-            keys[i] = key.value;
-            ids[i] = local.id;
+            return key.value;
+        };
+        if (splice) {
+            // The edited paragraphs and their neighbours (spacing) are keyed afresh. No
+            // edited paragraph is in a table, so the table keys are not needed.
+            keys = keys_;
+            ids = ids_;
+            spliceVector(keys, std::uint64_t{0});
+            spliceVector(ids, std::uint64_t{0});
+            for (auto i = spanStart ? spanStart - 1 : 0; i < std::min(count, spanEnd + 1); ++i) {
+                keys[i] = keyOf(i);
+                ids[i] = locals_[i].id;
+            }
+        } else {
+            keys.resize(count);
+            ids.resize(count);
+            for (const auto &table : document.tables) {
+                tables.emplace(table.id, tableKey(table));
+                if (table.headerRows)
+                    headerRows.emplace(table.id, table.headerRows);
+            }
+            // A body row renders its leading headers again on continuation pages.
+            // Editing a header must therefore invalidate the entire table suffix.
+            if (!headerRows.empty())
+                for (std::size_t i = 0; i < count; ++i)
+                    if (const auto &cell = locals_[i].paragraph->cell) {
+                        const auto header = headerRows.find(cell->tableId);
+                        if (header != headerRows.end() && cell->row < header->second) {
+                            auto &key = tables.at(cell->tableId);
+                            key = Key{}.add(key).add(locals_[i].key).value;
+                        }
+                    }
+            for (std::size_t i = 0; i < count; ++i) {
+                keys[i] = keyOf(i);
+                ids[i] = locals_[i].id;
+            }
         }
     }
     // Incremental composition: resume at the checkpoint before the first changed paragraph
     // (and before any keep-with-next chain running into it); after the changed range, stop
     // when the state matches the previous composition's at the same paragraph.
-    const bool floating = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
-        [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
-            [](const Run &r) { return r.image() && r.image()->floating.has_value(); }); });
+    const bool floating = floatingLocals_ > 0;
     // Exclusion geometry reaches across paragraph checkpoints. Until it is part of State,
     // recompose floating documents (and removal of their final float) with fresh stamps.
     const bool incremental = !floating && (!previous || previous->floatingImages.empty()) && previous && generation_ && previous->generation == generation_ &&
-                             globalKey == globalKey_ && checkpoints_.size() == keys_.size() + 1;
-    const auto oldCount = keys_.size();
+                             globalKey == globalKey_ &&
+                             checkpoints_.size() == (sameInputs ? keys : keys_).size() + 1;
+    const auto &oldKeys = sameInputs ? keys : keys_;
+    const auto &oldIds = sameInputs ? ids : ids_;
     std::size_t resume = 0, firstChanged = 0, suffixStart = count, oldSuffixStart = oldCount;
     if (incremental) {
+        // The same inputs give the same keys throughout.
+        if (sameInputs)
+            firstChanged = count;
         while (firstChanged < count && firstChanged < oldCount &&
-               keys[firstChanged] == keys_[firstChanged])
+               keys[firstChanged] == oldKeys[firstChanged])
             ++firstChanged;
         std::size_t same = 0;
         while (same < count - firstChanged && same < oldCount - firstChanged &&
-               keys[count - 1 - same] == keys_[oldCount - 1 - same])
+               keys[count - 1 - same] == oldKeys[oldCount - 1 - same])
             ++same;
+        // After an incomplete composition only its composed paragraphs can be reused, and
+        // nothing converges with an old suffix it never reached.
+        if (composedUntil_ < oldCount) {
+            firstChanged = std::min(firstChanged, composedUntil_);
+            same = 0;
+        }
         suffixStart = count - same;
         oldSuffixStart = oldCount - same;
         resume = std::min(firstChanged, oldCount);
@@ -380,7 +535,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 --resume;
         };
         stepBack();
-        while (resume > 0 && document.paragraphs[resume - 1].keepWithNext) {
+        while (resume > 0 && locals_[resume - 1].paragraph->keepWithNext) {
             --resume;
             stepBack();
         }
@@ -455,12 +610,21 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         result.pageStyles.push_back(page);
         endnoteIds.assign(oldEndnotes.begin(),
                           oldEndnotes.begin() + static_cast<std::ptrdiff_t>(state.endnotes));
-        // Paragraphs removed by the edit leave the measurement cache.
-        std::unordered_set<std::uint64_t> kept(ids.begin() + static_cast<std::ptrdiff_t>(firstChanged),
-                                               ids.begin() + static_cast<std::ptrdiff_t>(suffixStart));
-        for (auto i = firstChanged; i < oldSuffixStart; ++i)
-            if (!kept.contains(ids_[i]))
-                cache_.erase(ids_[i]);
+        // Paragraphs removed by the edit leave the measurement cache. Paragraphs at the same
+        // place at either end of the range are kept, so only the rest is hashed (an
+        // incomplete layout's range runs to the end of the document).
+        if (!sameInputs) {
+            auto low = firstChanged, newHigh = suffixStart, oldHigh = oldSuffixStart;
+            while (low < newHigh && low < oldHigh && ids[low] == oldIds[low])
+                ++low;
+            while (newHigh > low && oldHigh > low && ids[newHigh - 1] == oldIds[oldHigh - 1])
+                --newHigh, --oldHigh;
+            std::unordered_set<std::uint64_t> kept(ids.begin() + static_cast<std::ptrdiff_t>(low),
+                                                   ids.begin() + static_cast<std::ptrdiff_t>(newHigh));
+            for (auto i = low; i < oldHigh; ++i)
+                if (!kept.contains(oldIds[i]))
+                    forget(oldIds[i]);
+        }
     } else {
         checkpoints.assign(count + 1, Checkpoint{});
         result.pageStyles = {page};
@@ -477,7 +641,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         return page.marginLeft + static_cast<double>(column) * (columnWidth + page.columnGap);
     };
     std::unordered_set<std::uint64_t> liveIds;
-    validateTables(document);
+    // Table membership is unchanged when the inputs are, or when a plain edit (no table
+    // paragraph on either side) left the tables equal.
+    if (!sameInputs && !splice)
+        validateTables(document);
     auto measure = [&](const Paragraph &paragraph, double width, const std::u16string &label,
                        std::size_t firstNote,
                        std::size_t firstEndnote = 1, std::size_t from = 0) -> const std::vector<Line> & {
@@ -624,11 +791,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 lines.push_back(std::move(line));
                 start = fit;
             } while (start < text.size());
-            cache_.insert_or_assign(paragraph.id,
-                                    Cached{paragraph.revision, width, from, std::move(lines), label,
-                                           firstNote, firstEndnote});
-            found = cache_.find(paragraph.id);
+            forget(paragraph.id);
+            const auto bytes = approximateBytes(lines);
+            found = cache_.emplace(paragraph.id, Cached{paragraph.revision, width, from,
+                                                        std::move(lines), label, firstNote,
+                                                        firstEndnote, bytes})
+                        .first;
+            cacheBytes_ += bytes;
         }
+        found->second.used = ++uses_;
         return found->second.lines;
     };
     // Footnotes: numbered in reference order, laid out at the bottom of the page holding
@@ -784,7 +955,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             value = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(value) + by);
         };
         const auto headerParagraph = [&](std::size_t old) {
-            const auto id = ids_.at(old);
+            const auto id = oldIds.at(old);
             const auto found = std::find(ids.begin(), ids.end(), id);
             if (found == ids.end())
                 throw std::logic_error("Reused table header no longer exists");
@@ -848,22 +1019,38 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         return true;
     };
     bool converged = false;
+    // A limited composition stops at a paragraph whose checkpoint is valid (not inside a
+    // table row group) once enough pages are complete, unless it can still converge with
+    // the previous composition's later pages, which would then be lost. Floating pictures
+    // can be placed on pages before their anchors, so those documents are always composed
+    // in full.
+    const bool stoppable = limit && !floating && (!incremental || suffixStart == count);
+    std::optional<std::size_t> stoppedAt;
     for (std::size_t index = resume; index < count; ++index) {
         if (converge(index)) {
             converged = true;
             break;
         }
         record(checkpoints[index]);
+        // No measured lines are referenced between paragraphs, so the cache can shrink
+        // here; it is trimmed to three quarters of its budget to do so rarely.
+        if (cacheBytes_ > budget_ + budget_ / 4)
+            trimCache(budget_ - budget_ / 4);
+        if (stoppable && index > resume && index > limit->through && checkpoints[index].valid &&
+            pageIndex >= limit->pages && (!limit->stop || limit->stop())) {
+            stoppedAt = index;
+            break;
+        }
         ++result.composedParagraphs;
-        const auto &paragraph = document.paragraphs[index];
-        if (index && document.paragraphs[index - 1].sectionBreak) {
+        const auto &paragraph = *locals_[index].paragraph;
+        if (index && locals_[index - 1].paragraph->sectionBreak) {
             const auto &next = sectionAt(index);
             const bool sameSheet = next.width == page.width && next.height == page.height &&
                                    next.marginTop == page.marginTop &&
                                    next.marginBottom == page.marginBottom &&
                                    next.marginLeft == page.marginLeft &&
                                    next.marginRight == page.marginRight;
-            if (document.paragraphs[index - 1].sectionBreak->continuous && sameSheet) {
+            if (locals_[index - 1].paragraph->sectionBreak->continuous && sameSheet) {
                 // Continues on this page below the previous section's text.
                 y = std::max(y, sectionBottom);
                 useSection(next);
@@ -896,7 +1083,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     const auto &rectangle = result.cells[i];
                     if (rectangle.repeatedHeader)
                         continue;
-                    const auto &source = document.paragraphs[rectangle.firstParagraph].cell;
+                    const auto &source = locals_[rectangle.firstParagraph].paragraph->cell;
                     if (!source || source->tableId != table.id || source->row >= table.headerRows)
                         continue;
                     const auto *merge = table.mergeAt(source->row, source->column);
@@ -995,7 +1182,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             std::map<std::size_t, std::size_t> firstNotes;
             auto end = index;
             for (; end < document.paragraphs.size(); ++end) {
-                const auto &p = document.paragraphs[end];
+                const auto &p = *locals_[end].paragraph;
                 if (!p.cell || p.cell->tableId != cell.tableId || p.cell->row >= groupEnd)
                     break;
                 const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
@@ -1149,7 +1336,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                             }
                             for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
                                 const auto &line = box.lines[i];
-                                for (auto &block : notesIn(document.paragraphs[line.paragraph],
+                                for (auto &block : notesIn(*locals_[line.paragraph].paragraph,
                                         firstNotes.at(line.paragraph), line.start, line.end)) {
                                     firstNoteTop = std::min(firstNoteTop,
                                         line.baseline - line.shaped.ascent - box.from);
@@ -1269,11 +1456,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             auto noteNumber = notesSoFar + 1;
             auto endnoteNumber = endnoteIds.size() + 1;
             for (auto k = index; k < document.paragraphs.size(); ++k) {
-                const auto &p = document.paragraphs[k];
+                const auto &p = *locals_[k].paragraph;
                 const bool follows = p.keepWithNext && !p.sectionBreak &&
                     k + 1 < document.paragraphs.size() &&
-                    !document.paragraphs[k + 1].cell &&
-                    !document.paragraphs[k + 1].pageBreakBefore;
+                    !locals_[k + 1].paragraph->cell &&
+                    !locals_[k + 1].paragraph->pageBreakBefore;
                 const auto &lines = measure(p, columnWidth, labels[k], noteNumber, endnoteNumber);
                 const bool whole = p.keepLines || follows;
                 const auto minimum = whole ? lines.size() :
@@ -1308,8 +1495,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 return fitsWritingArea(bodyHeight, noteHeight, before);
             };
             const bool startsChain = chainHasLink &&
-                (index == 0 || !document.paragraphs[index - 1].keepWithNext ||
-                 document.paragraphs[index - 1].sectionBreak);
+                (index == 0 || !locals_[index - 1].paragraph->keepWithNext ||
+                 locals_[index - 1].paragraph->sectionBreak);
             if ((startsChain && oversized) || (!fitsHere() && freshNeed <= availableHeight)) {
                 advance();
                 // A continuous section or notes already on this page can leave all
@@ -1445,9 +1632,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             // If all three lines cannot share this area with their kept heading, the
             // feasible heading + opening pair takes priority over widow control.
             if (n == 0 && reserve == 3 && !fits() && index &&
-                document.paragraphs[index - 1].keepWithNext &&
-                !document.paragraphs[index - 1].sectionBreak &&
-                !document.paragraphs[index - 1].cell && !paragraph.pageBreakBefore) {
+                locals_[index - 1].paragraph->keepWithNext &&
+                !locals_[index - 1].paragraph->sectionBreak &&
+                !locals_[index - 1].paragraph->cell && !paragraph.pageBreakBefore) {
                 const auto pair = reservation(n, 2);
                 if (fitsWritingArea(pair.first, pair.second))
                     std::tie(bodyHeight, noteHeight) = pair;
@@ -1495,11 +1682,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         }
         y += spaceAfter(index);
     }
-    if (!converged)
+    if (!converged && !stoppedAt)
         record(checkpoints[count]);
     // Endnotes follow the text below a short rule, continuing onto new pages as needed
     // (footnotes keep their room at the bottom of each page).
-    if (!endnoteIds.empty()) {
+    if (!endnoteIds.empty() && !stoppedAt) {
         y = std::max(y, sectionBottom); // below every column
         if (y + 2 * noteGap + notesHeight > page.height - page.marginBottom)
             newPage();
@@ -1521,9 +1708,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     }
     flushNotes();
     if (!incremental)
-        std::erase_if(cache_, [&](const auto &entry) { return !liveIds.contains(entry.first); });
+        std::erase_if(cache_, [&](const auto &entry) {
+            if (liveIds.contains(entry.first))
+                return false;
+            cacheBytes_ -= entry.second.bytes;
+            return true;
+        });
+    trimCache(budget_);
     for (const auto &paragraph : document.paragraphs)
-        if (paragraph.cell) {
+        if (floating && paragraph.cell) {
             std::size_t offset = 0;
             for (const auto &run : paragraph.runs) {
                 if (const auto *image = run.image(); image && image->floating)
@@ -1533,59 +1726,82 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             }
         }
     result.pageCount = pageIndex + 1;
+    result.complete = !stoppedAt;
+    result.completePages = stoppedAt ? pageIndex : result.pageCount;
     result.pageStyles.resize(result.pageCount, page);
     // Headers and footers sit centred in the top and bottom margins (when there is room).
+    // A page's bands depend on its geometry, whether it is the first or an even page, its
+    // number (for {PAGE}) and the page count (for {NUMPAGES}); a page whose band key is
+    // unchanged keeps its band lines, so adding pages does not redraw the others. An
+    // incomplete composition leaves out band text showing the page count.
     auto bandStyle = resolveStyle(document.styles, "Normal").character;
     bandStyle.size = 10;
     bandStyle.bold = bandStyle.italic = bandStyle.underline = bandStyle.strike = false;
     bandStyle.highlight = 0;
     bandStyle.color = 0xff5f6673;
-    Key bandKey;
-    bandKey.add(bandStyle).add(document.page.differentFirstPage)
-        .add(document.page.differentOddEven)
-        .add(static_cast<std::uint64_t>(result.pageCount));
+    Key bandBase;
+    bandBase.add(bandStyle).add(document.page.differentFirstPage)
+        .add(document.page.differentOddEven);
+    bool numbered = false, counted = false;
     for (const auto *band :
          {&document.page.header, &document.page.footer, &document.page.evenHeader,
           &document.page.evenFooter, &document.page.firstHeader, &document.page.firstFooter})
-        bandKey.add(band->left).add(band->center).add(band->right);
-    for (const auto &style : result.pageStyles)
-        bandKey.geometry(style);
-    std::vector<Line> bands;
-    const bool bandsKept = incremental && bandKey.value == bandKey_;
-    if (bandsKept)
-        bands = std::move(oldBands);
-    else if (document.page.anyBand()) {
+        for (const auto *text : {&band->left, &band->center, &band->right}) {
+            bandBase.add(*text);
+            numbered = numbered || text->find(u"{PAGE}") != std::u16string::npos;
+            counted = counted || text->find(u"{NUMPAGES}") != std::u16string::npos;
+        }
+    const bool banded = document.page.anyBand();
+    std::vector<std::uint64_t> pageBands(result.pageCount);
+    if (banded)
         for (std::size_t number = 0; number < result.pageCount; ++number) {
-            const auto &page = result.pageStyles[number];
-            const double width = page.contentWidth();
-            if (!document.page.band(true, number))
-                continue;
-            for (const bool top : {true, false}) {
-                if ((top ? page.marginTop : page.marginBottom) < 24)
-                    continue; // no room for the band in that margin
-                const auto &band = *document.page.band(top, number);
-                const std::u16string *texts[] = {&band.left, &band.center, &band.right};
-                for (int position = 0; position < 3; ++position) {
-                    if (texts[position]->empty())
-                        continue;
-                    Paragraph label;
-                    label.runs = {
-                        {bandText(*texts[position], number + 1, result.pageCount), bandStyle}};
-                    Line line;
-                    line.paragraph = bandLine;
-                    line.page = number;
-                    line.end = label.runs.front().text().size();
-                    line.shaped = shaper_.shape(label, 0, line.end);
-                    line.height = line.shaped.ascent + line.shaped.descent;
-                    const double remaining = std::max(0.0, width - line.shaped.width);
-                    line.x = page.marginLeft + (position == 1   ? remaining / 2
-                                            : position == 2 ? remaining
-                                                            : 0);
-                    const double middle =
-                        top ? page.marginTop / 2 : page.height - page.marginBottom / 2;
-                    line.baseline = middle - line.height / 2 + line.shaped.ascent;
-                    bands.push_back(std::move(line));
-                }
+            Key key;
+            key.add(bandBase.value).geometry(result.pageStyles[number]).add(number == 0)
+                .add(number % 2 == 1);
+            if (numbered)
+                key.add(static_cast<std::uint64_t>(number));
+            if (counted)
+                key.add(static_cast<std::uint64_t>(stoppedAt ? 0 : result.pageCount));
+            pageBands[number] = key.value;
+        }
+    std::vector<Line> bands;
+    std::size_t oldBand = 0; // old band lines are in page order
+    for (std::size_t number = 0; number < result.pageCount && banded; ++number) {
+        while (oldBand < oldBands.size() && oldBands[oldBand].page < number)
+            ++oldBand;
+        if (incremental && number < pageBands_.size() && pageBands_[number] == pageBands[number]) {
+            while (oldBand < oldBands.size() && oldBands[oldBand].page == number)
+                bands.push_back(std::move(oldBands[oldBand++]));
+            continue;
+        }
+        const auto &page = result.pageStyles[number];
+        const double width = page.contentWidth();
+        for (const bool top : {true, false}) {
+            if ((top ? page.marginTop : page.marginBottom) < 24)
+                continue; // no room for the band in that margin
+            const auto &band = *document.page.band(top, number);
+            const std::u16string *texts[] = {&band.left, &band.center, &band.right};
+            for (int position = 0; position < 3; ++position) {
+                if (texts[position]->empty() ||
+                    (stoppedAt && texts[position]->find(u"{NUMPAGES}") != std::u16string::npos))
+                    continue;
+                Paragraph label;
+                label.runs = {
+                    {bandText(*texts[position], number + 1, result.pageCount), bandStyle}};
+                Line line;
+                line.paragraph = bandLine;
+                line.page = number;
+                line.end = label.runs.front().text().size();
+                line.shaped = shaper_.shape(label, 0, line.end);
+                line.height = line.shaped.ascent + line.shaped.descent;
+                const double remaining = std::max(0.0, width - line.shaped.width);
+                line.x = page.marginLeft + (position == 1   ? remaining / 2
+                                        : position == 2 ? remaining
+                                                        : 0);
+                const double middle =
+                    top ? page.marginTop / 2 : page.height - page.marginBottom / 2;
+                line.baseline = middle - line.height / 2 + line.shaped.ascent;
+                bands.push_back(std::move(line));
             }
         }
     }
@@ -1600,17 +1816,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                    [](const Line &a, const Line &b) { return a.page < b.page; });
         result.furniture = std::move(furniture);
     }
-    // New stamps for every page this composition drew; reused pages keep theirs. New
-    // header or footer text (page numbers after a page count change) touches every page.
+    // New stamps for every page this composition drew; reused pages keep theirs unless
+    // their header or footer changed.
     result.pageStamps.resize(result.pageCount);
-    const bool everyPage = !incremental || (!bandsKept && !bands.empty());
     // Without endnotes the last page holds only reused text and footnotes, which the
     // converged state reproduces exactly; endnotes are recomposed, so their pages are new.
     if (converged && endnoteIds.empty() && oldEndnotes.empty())
         ++tailEnd;
     for (std::size_t page = 0; page < result.pageCount; ++page) {
         std::optional<std::size_t> old;
-        if (!everyPage) {
+        if (incremental) {
             if (page < keptPrefix)
                 old = page;
             else if (converged) {
@@ -1619,6 +1834,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     from < static_cast<std::ptrdiff_t>(tailEnd))
                     old = static_cast<std::size_t>(from);
             }
+            if (old && (*old >= pageBands_.size() || pageBands_[*old] != pageBands[page]))
+                old.reset();
         }
         result.pageStamps[page] = old && *old < oldStamps.size() ? oldStamps[*old] : ++stamps;
     }
@@ -1626,8 +1843,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     ids_ = std::move(ids);
     endnoteIds_ = std::move(endnoteIds);
     checkpoints_ = std::move(checkpoints);
+    composedUntil_ = stoppedAt ? *stoppedAt : count;
+    if (!sameInputs) {
+        page_ = document.page;
+        tables_ = document.tables;
+        footnotes_ = document.footnotes;
+        lists_ = document.lists;
+    }
     globalKey_ = globalKey;
-    bandKey_ = bandKey.value;
+    pageBands_ = std::move(pageBands);
     generation_ = result.generation = ++generations;
     return result;
 }
@@ -1698,15 +1922,35 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
 }
 Layout::Caret Layout::caret(Position position) const {
     const Line *match = nullptr;
-    for (const auto &line : lines) {
-        if (line.box != noBox && cells[line.box].repeatedHeader)
-            continue;
-        if (line.paragraph == position.paragraph && position.offset >= line.start &&
-            position.offset <= line.end)
-            match = &line;
-        if (match && position.offset < line.end)
-            break;
-    }
+    // Body lines run in paragraph order, so a body paragraph's lines are found by binary
+    // search (a long document has hundreds of thousands of lines, and the caret is asked for
+    // on every keystroke). Table lines need not be in order (repeated header rows), so a
+    // paragraph in a table, or a search that lands anywhere unexpected, takes the full scan.
+    const auto first = std::partition_point(lines.begin(), lines.end(), [&](const Line &line) {
+        return line.paragraph < position.paragraph;
+    });
+    if (first == lines.begin() || std::prev(first)->paragraph < position.paragraph)
+        for (auto line = first; line != lines.end() && line->paragraph == position.paragraph;
+             ++line) {
+            if (line->box != noBox) {
+                match = nullptr;
+                break;
+            }
+            if (position.offset >= line->start && position.offset <= line->end)
+                match = &*line;
+            if (match && position.offset < line->end)
+                break;
+        }
+    if (!match)
+        for (const auto &line : lines) {
+            if (line.box != noBox && cells[line.box].repeatedHeader)
+                continue;
+            if (line.paragraph == position.paragraph && position.offset >= line.start &&
+                position.offset <= line.end)
+                match = &line;
+            if (match && position.offset < line.end)
+                break;
+        }
     if (!match)
         return {page.marginLeft, page.marginTop, 14, 0};
     double x = 0;

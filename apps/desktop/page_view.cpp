@@ -29,6 +29,7 @@
 #include <QScrollBar>
 #include <QWheelEvent>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <include/core/SkData.h>
 #include <include/core/SkPaint.h>
@@ -56,6 +57,9 @@ PageView::PageView(QWidget *parent)
         caretVisible_ = !caretVisible_;
         viewport()->update(caretRectangle());
     });
+    pagination_.setSingleShot(true);
+    pagination_.setInterval(0);
+    connect(&pagination_, &QTimer::timeout, this, &PageView::continuePagination);
     connect(verticalScrollBar(), &QScrollBar::valueChanged, this, &PageView::invalidateScene);
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, &PageView::invalidateScene);
     refresh(false);
@@ -152,7 +156,59 @@ void PageView::refresh(bool content) {
     emit layoutChanged();
     present(content);
 }
+ComposeLimit PageView::viewLimit(const Editor &editor, std::size_t pages) const {
+    if (!pages)
+        pages = (layout_.pageCount ? pageAtY(viewport()->height()) : 0) + 1;
+    const auto &selection = editor.selection;
+    // Two pages beyond those in view, so scrolling a little finds them composed.
+    return {pages + 2, {}, std::max(selection.anchor.paragraph, selection.focus.paragraph)};
+}
+void PageView::continuePagination() {
+    if (layout_.complete || !preedit_.isEmpty())
+        return;
+    try {
+        // About one frame's work per slice; input and painting run in between.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+        auto next = engine_.compose(editor_.document, std::move(layout_),
+                                    {0, [deadline] { return std::chrono::steady_clock::now() >= deadline; }});
+        renderer_.synchronize(next);
+        layout_ = std::move(next);
+    } catch (const std::exception &error) {
+        engine_.clear();
+        refresh(false);
+        emit errorOccurred(QString::fromUtf8(error.what()));
+        return;
+    }
+    invalidateScene();
+    updateScrollbars();
+    viewport()->update();
+    emit layoutChanged();
+    if (!layout_.complete)
+        pagination_.start();
+}
+void PageView::composeThroughSelection() {
+    const auto &selection = editor_.selection;
+    const auto through = std::max(selection.anchor.paragraph, selection.focus.paragraph);
+    if (layout_.complete || !preedit_.isEmpty() ||
+        (!layout_.lines.empty() && layout_.lines.back().paragraph >= through))
+        return;
+    auto next = engine_.compose(editor_.document, std::move(layout_), viewLimit(editor_, 1));
+    renderer_.synchronize(next);
+    layout_ = std::move(next);
+    invalidateScene();
+    emit layoutChanged();
+}
 void PageView::present(bool content) {
+    try {
+        composeThroughSelection();
+    } catch (const std::exception &error) {
+        engine_.clear();
+        refresh(false);
+        emit errorOccurred(QString::fromUtf8(error.what()));
+        return;
+    }
+    if (!layout_.complete)
+        pagination_.start();
     selectionDirty_ = true;
     updateScrollbars();
     caretVisible_ = true;
@@ -251,8 +307,10 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
             present(false);
             return true;
         }
-        // Recomposes only around the change; the failure path below recomposes fully.
-        auto nextLayout = engine_.compose(candidate.document, std::move(layout_));
+        // Recomposes only around the change and, in a document still being paginated, only
+        // as far as the view needs; the failure path below recomposes fully.
+        const auto limit = viewLimit(candidate);
+        auto nextLayout = engine_.compose(candidate.document, std::move(layout_), limit);
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);
@@ -273,7 +331,10 @@ void PageView::setDocument(Document d) {
     Editor candidate = editor_;
     candidate.reset(std::move(d));
     try {
-        auto nextLayout = engine_.compose(candidate.document);
+        // The first screen of pages; the rest is composed between events.
+        const auto screen = static_cast<std::size_t>(
+            viewport()->height() / std::max(1.0, candidate.document.page.height * scale()));
+        auto nextLayout = engine_.compose(candidate.document, viewLimit(candidate, screen + 1));
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);
@@ -735,7 +796,7 @@ QImage PageView::pageThumbnail(std::size_t page, QSize bounds) const {
         auto *canvas = surface->getCanvas();
         canvas->clear(SK_ColorWHITE);
         canvas->scale(factor, factor);
-        renderer_.drawPage(*canvas, page);
+        renderer_.drawPage(*canvas, layout_, page);
         return image;
     }
     return {};
@@ -917,7 +978,7 @@ void PageView::paintEvent(QPaintEvent *) {
                                                   sheet.height * scale()),
                                  shadow);
                 transform(canvas);
-                renderer_.drawPage(*canvas, page);
+                renderer_.drawPage(*canvas, layout_, page);
                 // Text everyone may edit in a read-only document is shaded, as in Word.
                 if (editor_.document.protection.mode == ProtectionMode::ReadOnly)
                     for (const auto &region : editor_.document.editableRegions) {
@@ -1417,7 +1478,7 @@ void PageView::print(QPrinter &printer) {
         if (!surface)
             throw std::runtime_error("Could not prepare the page for printing");
         surface->getCanvas()->scale(static_cast<float>(dpi / 72), static_cast<float>(dpi / 72));
-        renderer.drawPage(*surface->getCanvas(), static_cast<std::size_t>(page - 1));
+        renderer.drawPage(*surface->getCanvas(), committed, static_cast<std::size_t>(page - 1));
         painter.drawImage(target, image);
     }
     if (!painter.end())

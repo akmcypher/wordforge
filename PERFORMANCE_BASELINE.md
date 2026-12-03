@@ -1,5 +1,49 @@
 # Performance evidence register
 
+## Long documents, 1,000 to 10,000 pages (2026-12-04)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, five alternating runs per build;
+medians, with the keystroke P50 range in brackets.
+
+| Paragraphs (pages) | Keystroke P50 ms before → after | P99 ms before → after | Peak MiB |
+|---:|---|---|---|
+| 32,000 (1,067) | 8.1 (5.4–16.1) → 2.0 (1.8–4.1) | 16.0 → 7.7 | 418–420, unchanged |
+| 160,000 (5,334) | 31.9 (23.9–35.2) → 6.0 (3.3–12.1) | 49.9 → 16.4 | 1,431–1,761, unchanged |
+| 300,000 (10,000) | 58.9 (54.4–60.7) → 7.6 (5.6–8.8) | 144.5 → 19.2 | 2,255–2,960, unchanged |
+
+Whole-document pagination (about 74 s at 10,000 pages) and the time to show the first
+pages are unchanged within this machine's noise. Evidence:
+`docs/evidence/2026-12-04-long-documents.md`.
+
+## Incremental validation and chunked paragraphs (2026-12-03)
+
+`wordforge_transaction_benchmark --typing`, Windows ARM64 Release, one run per row; P50
+over 200–300 keystrokes typed mid-document. Anchors: that many comments, bookmarks and
+fields each.
+
+| Paragraphs | Anchors | Keystroke P50 ms before → after | Validation P50 ms before → after |
+|---:|---:|---|---|
+| 34,000 | 0 | 0.617 → 0.037 | 1.693 → 0.005 |
+| 340,000 | 0 | 6.083 → 0.067 | 22.579 → 0.014 |
+| 340,000 | 100 | 55.224 → 0.082 | 393.604 → 0.052 |
+
+Incremental layout at 36,000 paragraphs went from 3.6–4.2 ms to 4.2–5.2 ms. Evidence and
+the full distributions: `docs/evidence/2026-12-03-incremental-validation.md`.
+
+## Layout and renderer memory budgets (2026-12-03)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, peak working set, two alternating
+runs each: 526.2–526.5 → 422.5–423.7 MiB at 32,000 paragraphs (1,067 pages) and
+2,308.9–2,391.8 → 1,638.7–1,639.3 MiB at 160,000 paragraphs (5,334 pages). Timings are
+unchanged within noise. Evidence: `docs/evidence/2026-12-03-resource-budgets.md`.
+
+## Visible-page-first pagination (2026-12-03)
+
+`wordforge_desktop_benchmark --long 38000 100` (1,267 pages): the first three pages show
+107–109 ms after `setDocument` (whole-document composition before: 3,399–3,525 ms); the
+rest is composed in about 12 ms slices between events, complete at 4,179–4,188 ms.
+Evidence: `docs/evidence/2026-12-03-progressive-pagination.md`.
+
 ## Incremental pagination (2026-11-23, Phase 2A)
 
 `wordforge_benchmark`, Windows ARM64 Release, one run; the edit is typing in the middle

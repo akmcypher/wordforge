@@ -2,6 +2,8 @@
 #include "core/document/lists.hpp"
 #include "core/document/math.hpp"
 #include "core/document/styles.hpp"
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -311,11 +313,34 @@ struct Paragraph : ParagraphFormat {
 // copies; edit(i) gives a paragraph that may be changed, cloning it first if it is shared.
 // A reference from edit(i) is valid until the list is next copied, resized or edited
 // again at another index; never keep one across a copy of the list.
+//
+// The list is held in shared chunks of about chunkSize paragraphs, so a change to a list
+// that shares its paragraphs with another (an undo snapshot) copies one chunk and the
+// chunk table, not a pointer for every paragraph of the document.
 class ParagraphList {
     using Node = std::shared_ptr<Paragraph>;
-    using Nodes = std::vector<Node>;
+    using Chunk = std::vector<Node>;
+    struct Tree {
+        std::vector<std::shared_ptr<Chunk>> chunks; // never empty ones
+        std::vector<std::size_t> starts;            // index of each chunk's first paragraph
+        std::size_t size = 0;
+        // Chunks before this one hold exactly chunkSize paragraphs each, so paragraph i of
+        // them is found by division.
+        std::size_t full = 0;
+        // Changes with every mutation of this list (unique across lists), so iterators can
+        // tell when the chunk they remember may be gone.
+        std::uint64_t stamp = nextStamp();
+        Tree() = default;
+        Tree(const Tree &other)
+            : chunks(other.chunks), starts(other.starts), size(other.size), full(other.full) {}
+    };
+    static std::uint64_t nextStamp() {
+        static std::atomic<std::uint64_t> stamps{0};
+        return ++stamps;
+    }
 
   public:
+    static constexpr std::size_t chunkSize = 256;
     class const_iterator {
       public:
         using iterator_category = std::random_access_iterator_tag;
@@ -326,7 +351,17 @@ class ParagraphList {
         const_iterator() = default;
         const_iterator(const ParagraphList *list, std::size_t index) : list_(list), index_(index) {}
         reference operator*() const {
-            return (*list_)[index_];
+            // The iterator remembers the chunk it last read, so walking the list finds each
+            // chunk once.
+            if (index_ - first_ >= count_ || stamp_ != list_->tree_->stamp) {
+                const auto [chunk, offset] = list_->locate(index_);
+                const auto &nodes = *list_->tree_->chunks[chunk];
+                nodes_ = nodes.data();
+                first_ = index_ - offset;
+                count_ = nodes.size();
+                stamp_ = list_->tree_->stamp;
+            }
+            return *nodes_[index_ - first_];
         }
         pointer operator->() const {
             return &**this;
@@ -384,12 +419,15 @@ class ParagraphList {
       private:
         const ParagraphList *list_ = nullptr;
         std::size_t index_ = 0;
+        mutable const Node *nodes_ = nullptr;
+        mutable std::size_t first_ = 0, count_ = 0;
+        mutable std::uint64_t stamp_ = 0;
     };
     using iterator = const_iterator;
     using value_type = Paragraph;
     using size_type = std::size_t;
 
-    ParagraphList() : nodes_(std::make_shared<Nodes>()) {}
+    ParagraphList() : tree_(std::make_shared<Tree>()) {}
     ParagraphList(std::initializer_list<Paragraph> paragraphs)
         : ParagraphList(paragraphs.begin(), paragraphs.end()) {}
     ParagraphList(std::vector<Paragraph> paragraphs)
@@ -397,20 +435,23 @@ class ParagraphList {
                         std::make_move_iterator(paragraphs.end())) {}
     template <std::input_iterator It> ParagraphList(It first, It last) : ParagraphList() {
         for (; first != last; ++first)
-            nodes_->push_back(std::make_shared<Paragraph>(*first));
+            push_back(*first);
     }
 
     std::size_t size() const {
-        return nodes_->size();
+        return tree_->size;
     }
     bool empty() const {
-        return nodes_->empty();
+        return !tree_->size;
     }
     const Paragraph &operator[](std::size_t i) const {
-        return *(*nodes_)[i];
+        const auto [chunk, offset] = locate(i);
+        return *(*tree_->chunks[chunk])[offset];
     }
     const Paragraph &at(std::size_t i) const {
-        return *nodes_->at(i);
+        if (i >= size())
+            throw std::out_of_range("Paragraph index outside the document");
+        return (*this)[i];
     }
     const Paragraph &front() const {
         return (*this)[0];
@@ -426,7 +467,10 @@ class ParagraphList {
     }
     // Paragraph `i`, to be changed.
     Paragraph &edit(std::size_t i) {
-        auto &node = own()->at(i);
+        if (i >= size())
+            throw std::out_of_range("Paragraph index outside the document");
+        const auto [chunk, offset] = locate(i);
+        auto &node = (*ownChunk(chunk))[offset];
         if (node.use_count() > 1)
             node = std::make_shared<Paragraph>(std::as_const(*node));
         return *node;
@@ -441,69 +485,106 @@ class ParagraphList {
         }
     }
 
-    void reserve(std::size_t n) {
-        own()->reserve(n);
-    }
+    void reserve(std::size_t) {}
     void clear() {
-        own()->clear();
+        tree_ = std::make_shared<Tree>();
     }
     void push_back(Paragraph p) {
-        own()->push_back(std::make_shared<Paragraph>(std::move(p)));
+        Chunk added{std::make_shared<Paragraph>(std::move(p))};
+        splice(size(), 0, std::move(added));
     }
     template <class... Args> Paragraph &emplace_back(Args &&...args) {
-        return *own()->emplace_back(std::make_shared<Paragraph>(std::forward<Args>(args)...));
+        push_back(Paragraph(std::forward<Args>(args)...));
+        return edit(size() - 1);
     }
     void pop_back() {
-        own()->pop_back();
+        splice(size() - 1, 1, {});
     }
     const_iterator insert(const_iterator at, Paragraph p) {
-        own()->insert(position(at), std::make_shared<Paragraph>(std::move(p)));
+        Chunk added{std::make_shared<Paragraph>(std::move(p))};
+        splice(at.index(), 0, std::move(added));
         return at;
     }
     template <std::input_iterator It> const_iterator insert(const_iterator at, It first, It last) {
-        Nodes added;
+        Chunk added;
         for (; first != last; ++first)
             added.push_back(std::make_shared<Paragraph>(*first));
-        own()->insert(position(at), std::make_move_iterator(added.begin()),
-                      std::make_move_iterator(added.end()));
+        splice(at.index(), 0, std::move(added));
         return at;
     }
     const_iterator erase(const_iterator at) {
         return erase(at, at + 1);
     }
     const_iterator erase(const_iterator first, const_iterator last) {
-        own()->erase(position(first), position(last));
+        splice(first.index(), last.index() - first.index(), {});
         return first;
     }
 
     // Whether paragraph `i` here and paragraph `j` of `other` are one shared object, so
     // they are equal without comparing them.
     bool shares(std::size_t i, const ParagraphList &other, std::size_t j) const {
-        return (*nodes_)[i] == (*other.nodes_)[j];
+        return node(i) == other.node(j);
     }
+    // The longest run of leading paragraphs, and then of trailing ones (never overlapping
+    // the leading run in either list), that this list shares with `other`. Shared chunks
+    // are skipped whole, so this costs about one step per chunk.
+    std::pair<std::size_t, std::size_t> sharedSpan(const ParagraphList &other) const;
     bool operator==(const ParagraphList &other) const {
-        if (nodes_ == other.nodes_)
+        if (tree_ == other.tree_)
             return true;
         if (size() != other.size())
             return false;
-        for (std::size_t i = 0; i < size(); ++i)
+        const auto [prefix, suffix] = sharedSpan(other);
+        for (std::size_t i = prefix; i < size() - suffix; ++i)
             if (!shares(i, other, i) && (*this)[i] != other[i])
                 return false;
         return true;
     }
 
   private:
-    std::shared_ptr<Nodes> nodes_;
-    Nodes *own() {
-        if (nodes_.use_count() > 1)
-            nodes_ = std::make_shared<Nodes>(*nodes_);
-        return nodes_.get();
+    std::shared_ptr<Tree> tree_;
+    // The chunk holding paragraph `i` and its place there. Chunks start out full, so the
+    // estimate i / chunkSize is usually right or a step away.
+    std::pair<std::size_t, std::size_t> locate(std::size_t i) const {
+        if (i / chunkSize < tree_->full)
+            return {i / chunkSize, i % chunkSize};
+        const auto &starts = tree_->starts;
+        const auto count = starts.size();
+        auto chunk = std::min(i / chunkSize, count - 1);
+        for (int step = 0; step < 4; ++step) {
+            if (starts[chunk] > i)
+                --chunk;
+            else if (chunk + 1 < count && starts[chunk + 1] <= i)
+                ++chunk;
+            else
+                return {chunk, i - starts[chunk]};
+        }
+        chunk = static_cast<std::size_t>(std::upper_bound(starts.begin(), starts.end(), i) -
+                                         starts.begin()) - 1;
+        return {chunk, i - starts[chunk]};
     }
-    Nodes::iterator position(const_iterator at) {
-        return own()->begin() + static_cast<std::ptrdiff_t>(at.index());
+    const Node &node(std::size_t i) const {
+        const auto [chunk, offset] = locate(i);
+        return (*tree_->chunks[chunk])[offset];
     }
-};
-struct Position {
+    Tree &ownTree() {
+        if (tree_.use_count() > 1)
+            tree_ = std::make_shared<Tree>(*tree_);
+        else
+            tree_->stamp = nextStamp();
+        return *tree_;
+    }
+    Chunk *ownChunk(std::size_t chunk) {
+        auto &held = ownTree().chunks[chunk];
+        if (held.use_count() > 1)
+            held = std::make_shared<Chunk>(*held);
+        return held.get();
+    }
+    // Replaces `count` paragraphs from `at` with `added`.
+    void splice(std::size_t at, std::size_t count, Chunk added);
+    // Recounts the leading full chunks after a change from chunk `changed` on.
+    static void countFull(Tree &tree, std::size_t changed);
+};struct Position {
     std::size_t paragraph = 0, offset = 0;
     auto operator<=>(const Position &) const = default;
 };
@@ -667,6 +748,10 @@ struct Document {
     // Positions of every anchor (bookmarks with their ends, then each comment's start and
     // end, then each field's).
     std::vector<Position> bookmarkPositions() const;
+    // Like bookmarkPositions(), but only anchors in paragraphs first..last (inclusive) are
+    // resolved and checked; every other anchor gets the paragraph index npos. Its cost
+    // follows the anchors and the span, not the document.
+    std::vector<Position> anchorPositionsIn(std::size_t first, std::size_t last) const;
     std::vector<Anchor *> anchors();
     std::vector<const Anchor *> anchors() const;
     const CharacterStyle &styleAt(Position) const;
@@ -677,7 +762,10 @@ struct Document {
     const Revision *findRevision(std::uint64_t id) const;
 };
 // Throws unless `document` is consistent. `validated`, when given, is a document that
-// already passed; paragraphs `document` still shares with it skip their own checks.
+// already passed; paragraphs `document` still shares with it skip their own checks, and
+// the checks that join them with the rest (identifiers, references, tables, anchors)
+// look at them only when what changed could affect them, so an edit costs about its own
+// size plus the number of non-paragraph parts, not the document's length.
 void validateDocument(const Document &, const Document *validated = nullptr);
 // Effective formatting of a paragraph style after following its based-on chain.
 struct ResolvedStyle {
