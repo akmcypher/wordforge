@@ -52,7 +52,7 @@ target_link_libraries(wordforge_core PUBLIC PkgConfig::ICU)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
                               core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
-                             core/formats/doc.cpp)
+                             core/formats/doc.cpp core/formats/doc_export.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
 # Format fuzzing: a seeded mutation driver that ctest runs briefly on every platform, and
 # with WORDFORGE_LIBFUZZER a libFuzzer target (see tools/fuzz).
