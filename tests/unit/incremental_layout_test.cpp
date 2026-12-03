@@ -456,3 +456,120 @@ TEST(IncrementalLayout, TableGeometryChangesMatchFreshComposition) {
     for (int i = 0; i < 3; ++i)
         s.edit([](Editor &editor) { editor.undo(); });
 }
+namespace {
+// Body lines, cells, note lines and note rules on the first `pages` pages of `partial`
+// match those of the full layout `full`. Header and footer lines are left out: an
+// incomplete composition does not yet know the page count they may show.
+void expectSamePages(const Layout &partial, const Layout &full, std::size_t pages) {
+    auto before = [&](const auto &items) {
+        std::size_t n = 0;
+        while (n < items.size() && items[n].page < pages)
+            ++n;
+        return n;
+    };
+    const auto lines = before(full.lines);
+    ASSERT_GE(partial.lines.size(), lines);
+    EXPECT_EQ(before(partial.lines), lines);
+    for (std::size_t i = 0; i < lines; ++i)
+        expectSameLine(partial.lines[i], full.lines[i], "line", i);
+    const auto cells = before(full.cells);
+    ASSERT_EQ(before(partial.cells), cells);
+    for (std::size_t i = 0; i < cells; ++i) {
+        EXPECT_DOUBLE_EQ(partial.cells[i].y, full.cells[i].y) << "cell " << i;
+        EXPECT_DOUBLE_EQ(partial.cells[i].height, full.cells[i].height) << "cell " << i;
+    }
+    auto notes = [&](const Layout &layout) {
+        std::vector<const Line *> found;
+        for (const auto &line : layout.furniture)
+            if (line.page < pages && line.paragraph != noBox)
+                found.push_back(&line);
+        return found;
+    };
+    const auto a = notes(partial), b = notes(full);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i)
+        expectSameLine(*a[i], *b[i], "note", i);
+    for (std::size_t page = 0; page < pages; ++page)
+        EXPECT_EQ(partial.pageStyle(page), full.pageStyle(page)) << "page " << page;
+}
+Editor annotatedLongDocument(std::size_t paragraphs) {
+    auto editor = longDocument(paragraphs);
+    caret(editor, 40, 2);
+    editor.insertFootnote(u"An early footnote.");
+    caret(editor, paragraphs / 3);
+    editor.insertTable(30, 2);
+    editor.setTableHeaderRows(1);
+    caret(editor, paragraphs / 2, 3);
+    editor.insertFootnote(u"A footnote in the middle.");
+    caret(editor, paragraphs * 2 / 3);
+    editor.insertSectionBreak(false);
+    auto page = editor.sectionPage();
+    page.footer.center = u"{PAGE} of {NUMPAGES}";
+    editor.setPage(page);
+    return editor;
+}
+} // namespace
+TEST(ProgressiveLayout, LimitedCompositionsContinueToTheFullLayout) {
+    const auto editor = annotatedLongDocument(1200);
+    LayoutEngine oracle(sharedShaper());
+    const auto full = oracle.compose(editor.document);
+    ASSERT_GT(full.pageCount, 40u);
+    LayoutEngine engine(sharedShaper());
+    auto layout = engine.compose(editor.document, ComposeLimit{3});
+    EXPECT_FALSE(layout.complete);
+    EXPECT_GE(layout.completePages, 3u);
+    EXPECT_LT(layout.completePages, 6u);
+    expectSamePages(layout, full, layout.completePages);
+    std::size_t slices = 1;
+    while (!layout.complete) {
+        const auto before = layout.completePages;
+        const auto stamps = layout.pageStamps;
+        layout = engine.compose(editor.document, std::move(layout), ComposeLimit{before + 7});
+        ASSERT_GT(layout.completePages, before);
+        if (!layout.complete) {
+            expectSamePages(layout, full, layout.completePages);
+            // Pages finished earlier are not drawn again while more are added.
+            for (std::size_t page = 0; page < before; ++page)
+                EXPECT_EQ(layout.pageStamps[page], stamps[page]) << "page " << page;
+        }
+        ASSERT_LT(++slices, 100u);
+    }
+    EXPECT_GT(slices, 5u);
+    EXPECT_EQ(layout.completePages, layout.pageCount);
+    expectSame(layout, full);
+}
+TEST(ProgressiveLayout, EditsAndStopsWhileIncompleteStillReachTheFullLayout) {
+    auto editor = annotatedLongDocument(900);
+    LayoutEngine engine(sharedShaper());
+    // A predicate (a time budget or a revision check in the application) ends the
+    // composition at the first paragraph boundary it allows.
+    int calls = 0;
+    auto layout = engine.compose(editor.document, ComposeLimit{0, [&] { return ++calls >= 40; }});
+    EXPECT_FALSE(layout.complete);
+    EXPECT_EQ(calls, 40);
+    const auto stoppedAt = layout.completePages;
+    // Edits before the stop, after it and across it, each composed only a little further.
+    caret(editor, 5);
+    editor.replace(u"an early edit long enough to need another line in this paragraph ");
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{2});
+    EXPECT_FALSE(layout.complete);
+    caret(editor, 800);
+    editor.replace(u"late ");
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{stoppedAt + 3});
+    editor.selection = {{10, 0}, {60, 0}};
+    editor.eraseBackward();
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{4});
+    LayoutEngine oracle(sharedShaper());
+    const auto full = oracle.compose(editor.document);
+    expectSamePages(layout, full, layout.completePages);
+    // Without a limit the composition finishes, equal to a fresh full composition.
+    layout = engine.compose(editor.document, std::move(layout));
+    EXPECT_TRUE(layout.complete);
+    expectSame(layout, full);
+    // A complete layout recomposed with a limit stays complete when it converges.
+    caret(editor, 400);
+    editor.replace(u"z");
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{1});
+    EXPECT_TRUE(layout.complete);
+    expectSame(layout, oracle.compose(editor.document));
+}

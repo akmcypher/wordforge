@@ -9,8 +9,28 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
 
 namespace {
+double peakMiB() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return 0;
+    return counters.PeakWorkingSetSize / (1024.0 * 1024.0);
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage))
+        return 0;
+    return usage.ru_maxrss / 1024.0;
+#endif
+}
 bool positiveInt(std::string_view text, int &value) {
     const auto end = text.data() + text.size();
     const auto parsed = std::from_chars(text.data(), end, value);
@@ -48,8 +68,13 @@ int main(int argc, char **argv) {
         opened.start();
         view->setDocument(std::move(document));
         const auto open = opened.nsecsElapsed() / 1e6;
-        const auto pages = view->layout().pageCount;
+        const auto shown = view->layout().completePages;
         window.show();
+        // The rest of the document is paginated between events.
+        while (!view->layout().complete)
+            QApplication::processEvents();
+        const auto complete = opened.nsecsElapsed() / 1e6;
+        const auto pages = view->layout().pageCount;
         view->setFocus();
         QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
         QApplication::sendEvent(view, &end);
@@ -71,9 +96,10 @@ int main(int argc, char **argv) {
                            samples.size() * static_cast<unsigned long long>(100 - percent) / 100];
         };
         std::printf("paragraphs,pages,open_ms,keystrokes,p50_keystroke_ms,p95_keystroke_ms,"
-                    "p99_keystroke_ms,max_keystroke_ms\n%d,%zu,%.2f,%zu,%.2f,%.2f,%.2f,%.2f\n",
+                    "p99_keystroke_ms,max_keystroke_ms,first_pages,paginated_ms,peak_mib\n"
+                    "%d,%zu,%.2f,%zu,%.2f,%.2f,%.2f,%.2f,%zu,%.2f,%.1f\n",
                     paragraphs, pages, open, samples.size(), percentile(50), percentile(95),
-                    percentile(99), samples.back());
+                    percentile(99), samples.back(), shown, complete, peakMiB());
         return 0;
     }
     wf::MainWindow window;

@@ -45,6 +45,11 @@ struct Layout {
     // The rule above each page's footnotes: (page, y).
     std::vector<std::pair<std::size_t, double>> noteSeparators;
     std::size_t pageCount = 1, measuredParagraphs = 0;
+    // False for a composition stopped early by a ComposeLimit: only the first completePages
+    // pages are final (the last page shown may be partly filled, and page counts in headers
+    // and footers are provisional). Passing it back to compose() continues from there.
+    bool complete = true;
+    std::size_t completePages = 1;
     // Steps (paragraphs or table row groups) paginated by this composition; an incremental
     // one skips the unchanged ones before and after an edit.
     std::size_t composedParagraphs = 0;
@@ -68,6 +73,15 @@ struct Layout {
     };
     Caret caret(Position) const;
 };
+// Bounds a composition so that the pages in view can be shown before the rest of a long
+// document is paginated. The composition stops at the first paragraph boundary after at
+// least `pages` pages are complete and paragraph `through` is composed at which `stop`
+// (when given) agrees; for example a time budget.
+struct ComposeLimit {
+    std::size_t pages = 0;
+    std::function<bool()> stop;
+    std::size_t through = 0;
+};
 class LayoutEngine {
   public:
     explicit LayoutEngine(Shaper &shaper) : shaper_(shaper) {}
@@ -77,6 +91,13 @@ class LayoutEngine {
     // that point and, where pagination converges again, after it. Any other `previous`
     // gives a full composition. `previous` is consumed either way.
     Layout compose(const Document &, Layout &&previous);
+    // As above, stopping early as `limit` allows. Continue an incomplete result by passing
+    // it back as `previous`, with this or another limit, until Layout::complete. The
+    // complete result equals compose(document). A composition that can still converge with
+    // `previous`'s later pages continues until it does, so a complete layout stays complete
+    // after a local edit. Documents with floating pictures are always composed in full.
+    Layout compose(const Document &, const ComposeLimit &limit);
+    Layout compose(const Document &, Layout &&previous, const ComposeLimit &limit);
     void clear() {
         cache_.clear();
         generation_ = 0;
@@ -108,14 +129,24 @@ class LayoutEngine {
         State state;
         std::size_t lines = 0, cells = 0, furniture = 0, separators = 0; // output so far
     };
-    Layout paginate(const Document &, Layout *previous);
+    Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     Shaper &shaper_;
     std::unordered_map<std::uint64_t, Cached> cache_;
     // Retained from the latest composition: each paragraph's pagination key and id, the
     // checkpoints (one per paragraph plus the state after the last), endnote order.
-    std::uint64_t generation_ = 0, globalKey_ = 0, bandKey_ = 0;
+    std::uint64_t generation_ = 0, globalKey_ = 0;
     std::vector<std::uint64_t> keys_, ids_, endnoteIds_;
+    std::vector<std::uint64_t> pageBands_; // each page's header and footer key
     std::vector<Checkpoint> checkpoints_;
+    // Paragraphs [0, composedUntil_) were composed by the latest composition; an incomplete
+    // one stopped at the checkpoint of paragraph composedUntil_.
+    std::size_t composedUntil_ = 0;
+    bool floating_ = false; // whether those paragraphs hold floating pictures
+    // The parts besides paragraphs that the latest composition's keys were made from.
+    PageStyle page_;
+    std::vector<Table> tables_;
+    std::vector<Footnote> footnotes_;
+    std::vector<ListDefinition> lists_;
     // Each paragraph's own pagination inputs, kept for the paragraphs of the latest
     // composition (shared paragraphs are unchanged, so their entries carry over).
     struct Local {

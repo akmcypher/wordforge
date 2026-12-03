@@ -55,6 +55,44 @@
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
+    void longDocumentsShowTheirFirstPagesAndPaginateTheRestBetweenEvents() {
+        std::u16string text;
+        for (int n = 0; n < 6000; ++n)
+            text += u"Paragraph " + QString::number(n).toStdU16String() +
+                    u" of a long document that is paginated in slices after its first pages.\n";
+        wf::Editor editor;
+        editor.replace(text);
+        wf::PageView view;
+        view.resize(800, 600);
+        QSignalSpy layouts(&view, &wf::PageView::layoutChanged);
+        view.setDocument(editor.document);
+        // The first screen is composed before setDocument returns, the rest is not.
+        QVERIFY(!view.layout().complete);
+        QVERIFY(view.layout().completePages >= 2);
+        QVERIFY(view.layout().completePages < 20);
+        // Typing on the first page while the rest is paginated.
+        view.insertText("typed ");
+        QVERIFY(view.document().paragraphs[0].text().starts_with(u"typed "));
+        // Moving to the end composes through the caret before showing it.
+        QTest::keyClick(&view, Qt::Key_End, Qt::ControlModifier);
+        const auto last = view.document().paragraphs.size() - 1;
+        QCOMPARE(view.selection().focus.paragraph, last);
+        QVERIFY(!view.layout().lines.empty());
+        QCOMPARE(view.layout().lines.back().paragraph, last);
+        QTRY_VERIFY_WITH_TIMEOUT(view.layout().complete, 60000);
+        QVERIFY(layouts.count() > 2);
+        wf::Shaper shaper(wf::systemFontFiles());
+        wf::LayoutEngine engine(shaper);
+        const auto full = engine.compose(view.document());
+        QCOMPARE(view.layout().pageCount, full.pageCount);
+        QCOMPARE(view.layout().lines.size(), full.lines.size());
+        for (std::size_t i = 0; i < full.lines.size(); i += 97) {
+            QCOMPARE(view.layout().lines[i].paragraph, full.lines[i].paragraph);
+            QCOMPARE(view.layout().lines[i].page, full.lines[i].page);
+            QCOMPARE(view.layout().lines[i].baseline, full.lines[i].baseline);
+        }
+        QCOMPARE(view.layout().furniture.size(), full.furniture.size());
+    }
     void wordEditingRestrictionsOpenInReadOnlyView() {
         wf::Editor editor;
         editor.replace(u"Protected text");

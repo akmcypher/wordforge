@@ -185,6 +185,9 @@ class PageView : public QAbstractScrollArea {
     PageRenderer renderer_;
     Layout layout_;
     QTimer blink_;
+    // Composes the rest of a long document in short slices between events, after the
+    // pages in view (see ComposeLimit). Each slice continues the current layout.
+    QTimer pagination_;
     bool caretVisible_ = true;
     bool readOnly_ = false;
     double zoom_ = 1;
@@ -205,6 +208,12 @@ class PageView : public QAbstractScrollArea {
     bool change(const std::function<void(Editor &)> &);
     void refresh(bool content = true);
     void present(bool content);
+    // What a composition must reach before showing: the pages in view (`pages`, or as
+    // the current layout places them) and the selection's paragraphs of `editor`.
+    ComposeLimit viewLimit(const Editor &editor, std::size_t pages = 0) const;
+    void continuePagination();
+    // Composes as far as the selection when it moved past an incomplete layout.
+    void composeThroughSelection();
     void updateScrollbars();
     void revealCaret();
     void moveCaret(Position, bool extend);
