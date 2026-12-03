@@ -27,8 +27,9 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports
   as a template copy. The File menu has New from template for DOTX and OTT.
-  Rectangular ODT tables import as editable cells. The release ledger records
-  the Word fixture verification and the remaining table limitations.
+  Plain rectangular ODT tables with editable cells and leading header rows
+  import and export. The release ledger records Word fixture verification and
+  the remaining table limitations.
   See `docs/evidence/2026-12-02-odt-checkpoint.md` for current verification.
   DOCM and DOTM use the guarded `DocxSource` save path and retain VBA parts as
   opaque bytes. Keep the package type check in `document_file.cpp`.

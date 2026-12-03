@@ -231,6 +231,32 @@ TEST(Odt, ExportsStoredMimetypeAndEditableFormatting) {
     EXPECT_EQ(actual.runs[0].link, paragraph.runs[0].link);
 }
 
+TEST(Odt, RoundTripsEditableRectangularTables) {
+    const auto imported = wf::parseOdt(package(content(R"(
+      <p>Before</p><tb:table><tb:table-header-rows><tb:table-row>
+        <tb:table-cell><p>First</p></tb:table-cell><tb:table-cell><p>Second</p></tb:table-cell>
+      </tb:table-row></tb:table-header-rows><tb:table-row>
+        <tb:table-cell><p>Café</p><p>Another paragraph</p></tb:table-cell><tb:table-cell/>
+      </tb:table-row></tb:table><p>Between</p><tb:table><tb:table-row>
+        <tb:table-cell><p>Last cell</p></tb:table-cell>
+      </tb:table-row></tb:table>)")));
+    const auto reopened = wf::parseOdt(wf::serializeOdt(imported.document));
+    ASSERT_EQ(reopened.document.tables.size(), 2u);
+    EXPECT_EQ(reopened.document.tables[0].rows, 2u);
+    EXPECT_EQ(reopened.document.tables[0].columns, 2u);
+    EXPECT_EQ(reopened.document.tables[0].headerRows, 1u);
+    ASSERT_EQ(reopened.document.paragraphs.size(), imported.document.paragraphs.size());
+    for (std::size_t i = 0; i < imported.document.paragraphs.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(reopened.document.paragraphs[i].text(), imported.document.paragraphs[i].text());
+        EXPECT_EQ(reopened.document.paragraphs[i].cell, imported.document.paragraphs[i].cell);
+    }
+
+    auto custom = imported.document;
+    custom.tables.front().widths = {90, 140};
+    EXPECT_THROW(wf::serializeOdt(custom), std::runtime_error);
+}
+
 TEST(Odt, ReportsLossAndKeepsSafeEditableText) {
     const auto result = wf::parseOdt(package(content(R"(
       <p>One<line-break/>Two <a l:href="file:///private">local</a>

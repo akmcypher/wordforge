@@ -1272,11 +1272,11 @@ std::string manifestXml() {
 }
 
 void checkExport(const Document &document) {
-    if (!document.tables.empty() || !document.images.empty() || !document.footnotes.empty() ||
+    if (!document.images.empty() || !document.footnotes.empty() ||
         !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
         !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
         document.preserved || document.docxSource)
-        fail("ODT export would omit tables, objects, annotations, links to bookmarks, fields, "
+        fail("ODT export would omit objects, annotations, links to bookmarks, fields, "
              "revisions, lists or preserved source data");
     if (document.page != PageStyle{})
         fail("ODT export does not support custom page geometry, columns, headers or footers");
@@ -1284,9 +1284,18 @@ void checkExport(const Document &document) {
         fail("ODT export does not preserve custom or modified named styles");
     if (document.paragraphs.size() > maxParagraphs)
         fail("Too many paragraphs for OpenDocument export");
+    for (const auto &table : document.tables) {
+        Table supported;
+        supported.id = table.id;
+        supported.rows = table.rows;
+        supported.columns = table.columns;
+        supported.headerRows = table.headerRows;
+        if (table != supported)
+            fail("ODT export does not support merged cells or custom table geometry and styling");
+    }
     std::size_t textUnits = 0, runs = 0;
     for (const auto &p : document.paragraphs) {
-        if (p.cell || p.sectionBreak || p.list != ListKind::None || p.listId || p.listLevel ||
+        if (p.sectionBreak || p.list != ListKind::None || p.listId || p.listLevel ||
             !p.tabs.empty() || p.contextualSpacing || p.widowControl ||
             (p.style != "Normal" && p.style != "Heading1" && p.style != "Heading2"))
             fail("ODT export does not support this paragraph's style, list, section or layout");
@@ -1348,15 +1357,15 @@ std::string serializeOdt(const Document &document) {
     checkExport(document);
     pugi::xml_document xml;
     auto root = xml.append_child("office:document-content");
-    for (const auto prefix : {"office", "text", "style", "fo", "xlink"})
+    for (const auto prefix : {"office", "text", "style", "fo", "xlink", "table"})
         setNamespace(root, prefix);
     root.append_attribute("office:version") = "1.3";
     AutomaticStyles styles{root.append_child("office:automatic-styles"), {}};
     auto text = root.append_child("office:body").append_child("office:text");
     std::size_t tokens = 0;
-    for (const auto &p : document.paragraphs) {
+    auto writeParagraph = [&](pugi::xml_node parent, const Paragraph &p) {
         const bool heading = p.style == "Heading1" || p.style == "Heading2";
-        auto node = text.append_child(heading ? "text:h" : "text:p");
+        auto node = parent.append_child(heading ? "text:h" : "text:p");
         if (heading)
             node.append_attribute("text:outline-level") = p.style == "Heading1" ? 1 : 2;
         const auto &base = p.runs.front().style;
@@ -1382,6 +1391,41 @@ std::string serializeOdt(const Document &document) {
                 span.append_attribute("text:style-name").set_value(name.c_str());
             }
             writeText(span, run.text(), tokens);
+        }
+    };
+
+    std::map<std::uint64_t, const Table *> tables;
+    for (const auto &table : document.tables)
+        tables.emplace(table.id, &table);
+    auto paragraph = document.paragraphs.begin();
+    const auto end = document.paragraphs.end();
+    while (paragraph != end) {
+        if (!paragraph->cell) {
+            writeParagraph(text, *paragraph++);
+            continue;
+        }
+
+        // validateDocument guarantees a complete, contiguous grid in row-major order.
+        const auto &table = *tables.at(paragraph->cell->tableId);
+        auto tableNode = text.append_child("table:table");
+        const auto tableName = "Table" + std::to_string(table.id);
+        tableNode.append_attribute("table:name").set_value(tableName.c_str());
+        auto columns = tableNode.append_child("table:table-column");
+        if (table.columns > 1)
+            columns.append_attribute("table:number-columns-repeated") =
+                static_cast<unsigned>(table.columns);
+        auto headers = table.headerRows ? tableNode.append_child("table:table-header-rows")
+                                        : tableNode;
+        for (std::size_t row = 0; row < table.rows; ++row) {
+            auto rowParent = row < table.headerRows ? headers : tableNode;
+            auto rowNode = rowParent.append_child("table:table-row");
+            for (std::size_t column = 0; column < table.columns; ++column) {
+                auto cellNode = rowNode.append_child("table:table-cell");
+                const TableCell cell{table.id, row, column};
+                do {
+                    writeParagraph(cellNode, *paragraph++);
+                } while (paragraph != end && paragraph->cell == cell);
+            }
         }
     }
     return writePackage(renderXml(xml), manifestXml());
