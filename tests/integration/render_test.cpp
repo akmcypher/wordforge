@@ -7,6 +7,22 @@
 #include <gtest/gtest.h>
 #include <include/core/SkSurface.h>
 using namespace wf;
+TEST(Rendering, PdfCarriesWebLinksButSkipsLocalTargets) {
+    Editor editor;
+    editor.replace(u"Web link\nLocal");
+    editor.selection = {{0, 0}, {0, 8}};
+    editor.setLink("https://example.com/?a=1&b=2");
+    editor.selection = {{1, 0}, {1, 5}};
+    editor.setLink("file:///private-local-test.txt");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    const auto bytes = renderPdf(layout, editor.document);
+    EXPECT_NE(bytes.find("/Subtype /Link"), std::string::npos);
+    EXPECT_NE(bytes.find("https://example.com/?a=1&b=2"), std::string::npos);
+    EXPECT_EQ(bytes.find("private-local-test.txt"), std::string::npos);
+}
+
 TEST(Rendering, HeadersAndFootersArePaintedAndInvalidatePages) {
     Editor editor;
     editor.replace(u"body");

@@ -21,6 +21,8 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   use it to import the HTML root of a bounded multipart/related archive.
   Both formats can export documents within the supported text and formatting
   subset, with a re-import check before writing.
+  PDF export writes web and email link annotations from the laid-out body text,
+  shared by the editor and fidelity CLI.
   RTF and Markdown use this dispatch for editable import and guarded export.
   Unsupported structures and formatting remain documented in the release ledger.
   ODT now shares that dispatch for guarded editable import/export; OTT imports

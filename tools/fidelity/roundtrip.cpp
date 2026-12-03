@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
             return roundtrip(args[1], args[2], args[3]);
         if (command == "render-pdf" && args.size() == 3) {
             const auto opened = open(args[1]);
-            writeFile(args[2], wf::renderPdf(compose(opened.document)));
+            writeFile(args[2], wf::renderPdf(compose(opened.document), opened.document));
             return 0;
         }
         if (command == "render-png" && args.size() >= 3) {
