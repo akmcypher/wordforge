@@ -6,7 +6,7 @@
 
 namespace wf {
 enum class DocumentFormat {
-    Native, Docx, Docm, Dotx, Dotm, PlainText, Rtf, Markdown, Odt, Ott, Html, Mhtml
+    Native, Docx, Docm, Dotx, Dotm, PlainText, Rtf, Markdown, Odt, Ott, Html, Mhtml, Doc
 };
 
 struct DocumentFormatInfo {

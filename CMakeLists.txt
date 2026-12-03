@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(Wordforge VERSION 0.6.21 LANGUAGES CXX)
+project(Wordforge VERSION 0.6.22 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -51,12 +51,14 @@ target_include_directories(wordforge_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(wordforge_core PUBLIC PkgConfig::ICU)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
-                              core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp)
+                              core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
+                             core/formats/doc.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
 # Format fuzzing: a seeded mutation driver that ctest runs briefly on every platform, and
 # with WORDFORGE_LIBFUZZER a libFuzzer target (see tools/fuzz).
 add_executable(wordforge_fuzz tools/fuzz/fuzz_driver.cpp tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
 target_link_libraries(wordforge_fuzz PRIVATE wordforge_formats Qt6::Gui)
+target_compile_definitions(wordforge_fuzz PRIVATE WORDFORGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 if(WORDFORGE_LIBFUZZER)
   add_executable(wordforge_format_fuzzer tools/fuzz/format_fuzzer.cpp)
   target_compile_definitions(wordforge_format_fuzzer PRIVATE WORDFORGE_LIBFUZZER)
@@ -129,8 +131,10 @@ if(BUILD_TESTING)
   add_test(NAME document COMMAND core_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
                               tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
-                              tests/unit/malformed_input_test.cpp tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
+                              tests/unit/doc_test.cpp tests/unit/malformed_input_test.cpp
+                              tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats Qt6::Gui GTest::gtest_main)
+  target_compile_definitions(format_tests PRIVATE WORDFORGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME formats COMMAND format_tests)
   # A short, fixed-seed fuzz run over every adapter; longer runs use --seconds or libFuzzer.
   add_test(NAME fuzz COMMAND wordforge_fuzz --iterations 4000 --seed 20261203)
