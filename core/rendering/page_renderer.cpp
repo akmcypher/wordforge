@@ -36,6 +36,11 @@ std::span<const Line> pageLines(const std::vector<Line> &lines, std::size_t page
 template <class T> void keyValue(std::string &key, const T &value) {
     key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
+std::size_t textCluster(const GlyphRun &run, const Glyph &glyph) {
+    return glyph.cluster >= run.start && glyph.cluster - run.start < run.text.size()
+               ? glyph.cluster - run.start
+               : 0;
+}
 // An underline from `left` to `right` at `y`, in the run's underline style. `paint` carries
 // the text colour; the dash effect and stroke settings are reset afterwards.
 void drawUnderline(SkCanvas &canvas, SkPaint &paint, const CharacterStyle &style, float left,
@@ -119,12 +124,8 @@ sk_sp<SkTextBlob> textBlob(const GlyphRun &run, const std::vector<SkGlyphID> &gl
     std::copy(glyphs.begin(), glyphs.end(), buffer.glyphs);
     std::copy(positions.begin(), positions.end(), buffer.points());
     std::copy(utf8.begin(), utf8.end(), buffer.utf8text);
-    for (std::size_t i = 0; i < run.glyphs.size(); ++i) {
-        const auto cluster = run.glyphs[i].cluster;
-        buffer.clusters[i] = cluster >= run.start && cluster - run.start < run.text.size()
-                                 ? offset[cluster - run.start]
-                                 : 0;
-    }
+    for (std::size_t i = 0; i < run.glyphs.size(); ++i)
+        buffer.clusters[i] = offset[textCluster(run, run.glyphs[i])];
     return builder.make();
 }
 template <class Callback> void paintRuns(const Line &line, Callback callback) {
@@ -199,10 +200,16 @@ std::string pageKey(const Layout &layout, std::size_t page) {
                     throw std::runtime_error("Missing picture resource");
                 keyValue(key, found->second.get());
             }
+            // A retained text blob also carries Unicode text and character mappings for PDF.
+            keyValue(key, run.text.size());
+            key.append(reinterpret_cast<const char *>(run.text.data()),
+                       run.text.size() * sizeof(char16_t));
+            keyValue(key, run.glyphs.size());
             for (const auto &glyph : run.glyphs) {
                 keyValue(key, glyph.id);
                 keyValue(key, glyph.x);
                 keyValue(key, glyph.y);
+                keyValue(key, textCluster(run, glyph));
             }
         });
     }

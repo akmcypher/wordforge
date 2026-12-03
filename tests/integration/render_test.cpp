@@ -184,6 +184,30 @@ TEST(Rendering, PaintsShapedGlyphsAndInvalidatesEditedPages) {
     e.replace(u" edited");
     EXPECT_EQ(renderer.synchronize(engine.compose(e.document)), 1u);
 }
+TEST(Rendering, RetainedPagesInvalidateWhenPdfTextOrClustersChange) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    PageRenderer renderer;
+    Editor editor;
+    editor.replace(u"abc");
+    auto layout = engine.compose(editor.document);
+    // Fall back to the content key, as on a full recomposition with a fresh page stamp.
+    layout.pageStamps.clear();
+    ASSERT_EQ(layout.lines.size(), 1u);
+    ASSERT_EQ(layout.lines.front().shaped.runs.size(), 1u);
+    auto &run = layout.lines.front().shaped.runs.front();
+    ASSERT_EQ(run.glyphs.size(), 3u);
+
+    EXPECT_EQ(renderer.synchronize(layout), 1u);
+    EXPECT_EQ(renderer.synchronize(layout), 0u);
+    run.text[1] = u'x';
+    EXPECT_EQ(renderer.synchronize(layout), 1u);
+    EXPECT_EQ(renderer.synchronize(layout), 0u);
+    run.glyphs[1].cluster = run.glyphs.front().cluster;
+    EXPECT_EQ(renderer.synchronize(layout), 1u);
+    EXPECT_EQ(renderer.synchronize(layout), 0u);
+}
+
 TEST(Rendering, TableBordersProducePixelsAndInvalidateAfterStructuralEdit) {
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);
