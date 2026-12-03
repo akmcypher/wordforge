@@ -873,6 +873,8 @@ private:
             cannotExport("notes are unsupported");
         if (!document.fields.empty() || !document.bookmarks.empty() || !document.comments.empty())
             cannotExport("fields, bookmarks and comments are unsupported");
+        if (!document.controls.empty() || !document.editableRegions.empty() || document.protection != Protection{})
+            cannotExport("content controls and editing restrictions are unsupported");
         if (document.trackChanges || !document.revisions.empty())
             cannotExport("tracked changes are unsupported");
         if (document.preserved || document.docxSource)

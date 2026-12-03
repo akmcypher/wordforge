@@ -1511,6 +1511,7 @@ std::string manifestXml() {
 void checkExport(const Document &document) {
     if (!document.images.empty() || !document.footnotes.empty() ||
         !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
+        !document.controls.empty() || !document.editableRegions.empty() || document.protection != Protection{} ||
         !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
         document.preserved || document.docxSource)
         fail("ODT export would omit objects, annotations, links to bookmarks, fields, "

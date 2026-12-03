@@ -34,6 +34,13 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 in development
 
+- Form controls and editing restrictions: rich text, plain text, check box,
+  drop-down list, combo box and date content controls; Word's read-only,
+  comments, tracked-changes and forms protection; regions everyone may edit.
+  Protected Word documents now open with their restrictions instead of
+  read-only. Word 16.0.20625 read back a Word-made form after export and after
+  filling it in. Legacy form fields and data binding are not handled. See
+  `docs/evidence/2026-12-04-forms.md`.
 - The interrupted ODT/OTT adapter is integrated with desktop and CLI dispatch.
   Nine ODT tests and desktop open/edit/save/reopen passed on Windows ARM64.
   Two regressions cover partial underline inheritance and disabling double

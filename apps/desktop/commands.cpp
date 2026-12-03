@@ -9,6 +9,8 @@
 #include <QGridLayout>
 #include <QLabel>
 #include <QDate>
+#include <QDateEdit>
+#include <QPlainTextEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -338,6 +340,150 @@ void equationDialog(PageView *view, QWidget *parent, bool editing) {
         view->setEquation(equation);
     else
         view->insertEquation(equation);
+}
+// Fills in the content control at the caret: ticks a check box, chooses a list item or a date.
+void fillContentControlDialog(PageView *view, QWidget *parent) {
+    const auto *found = view->contentControlAtCaret();
+    if (!found)
+        return;
+    const auto control = *found;
+    switch (control.kind) {
+    case ContentControlKind::CheckBox:
+        view->setContentControlChecked(control.id, !control.checked);
+        return;
+    case ContentControlKind::DropDownList:
+    case ContentControlKind::ComboBox: {
+        if (control.items.empty())
+            return;
+        QStringList names;
+        for (const auto &item : control.items)
+            names.push_back(QString::fromStdU16String(item.text));
+        bool accepted = false;
+        const auto name = QInputDialog::getItem(parent, "Choose an item",
+                                                QString::fromStdString(control.title.empty() ? "Item" : control.title),
+                                                names, 0, false, &accepted);
+        if (accepted)
+            view->chooseContentControlItem(control.id, static_cast<std::size_t>(names.indexOf(name)));
+        return;
+    }
+    case ContentControlKind::Date: {
+        QDialog dialog(parent);
+        dialog.setWindowTitle("Choose a date");
+        auto *form = new QFormLayout(&dialog);
+        auto *date = new QDateEdit(control.date.empty() ? QDate::currentDate()
+                                                        : QDate::fromString(QString::fromStdString(control.date), Qt::ISODate));
+        date->setCalendarPopup(true);
+        date->setAccessibleName("Date");
+        form->addRow("Date", date);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        form->addRow(buttons);
+        if (dialog.exec() == QDialog::Accepted)
+            view->setContentControlDate(control.id, date->date());
+        return;
+    }
+    default:
+        return;
+    }
+}
+// A content control's title, tag, locks, list items ("text" or "text|value" per line) and
+// date format.
+void contentControlPropertiesDialog(PageView *view, QWidget *parent) {
+    const auto *found = view->contentControlAtCaret();
+    if (!found)
+        return;
+    auto control = *found;
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Content control properties");
+    dialog.setObjectName("contentControlDialog");
+    auto *form = new QFormLayout(&dialog);
+    auto *title = new QLineEdit(QString::fromStdString(control.title));
+    auto *tag = new QLineEdit(QString::fromStdString(control.tag));
+    title->setMaxLength(256);
+    tag->setMaxLength(256);
+    form->addRow("Title", title);
+    form->addRow("Tag", tag);
+    auto *lockControl = new QCheckBox("Content control cannot be deleted");
+    lockControl->setChecked(control.lockControl);
+    auto *lockContents = new QCheckBox("Contents cannot be edited");
+    lockContents->setChecked(control.lockContents);
+    form->addRow(lockControl);
+    form->addRow(lockContents);
+    QPlainTextEdit *items = nullptr;
+    QLineEdit *dateFormat = nullptr;
+    if (control.kind == ContentControlKind::DropDownList || control.kind == ContentControlKind::ComboBox) {
+        QStringList lines;
+        for (const auto &item : control.items)
+            lines.push_back(QString::fromStdU16String(item.text) +
+                            (item.value.empty() ? QString{} : "|" + QString::fromStdString(item.value)));
+        items = new QPlainTextEdit(lines.join("\n"));
+        items->setAccessibleName("Items, one per line (text|value)");
+        form->addRow("Items (text|value)", items);
+    }
+    if (control.kind == ContentControlKind::Date) {
+        dateFormat = new QLineEdit(QString::fromStdString(control.dateFormat));
+        dateFormat->setPlaceholderText("M/d/yyyy");
+        form->addRow("Date format", dateFormat);
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    control.title = title->text().toStdString();
+    control.tag = tag->text().toStdString();
+    control.lockControl = lockControl->isChecked();
+    control.lockContents = lockContents->isChecked();
+    if (items) {
+        control.items.clear();
+        for (const auto &line : items->toPlainText().split('\n', Qt::SkipEmptyParts)) {
+            const auto bar = line.indexOf('|');
+            const auto text = (bar < 0 ? line : line.left(bar)).trimmed();
+            const auto value = bar < 0 ? text : line.mid(bar + 1).trimmed();
+            if (!text.isEmpty())
+                control.items.push_back({text.toStdU16String(), value.toStdString()});
+        }
+    }
+    if (dateFormat)
+        control.dateFormat = dateFormat->text().trimmed().toStdString();
+    view->setContentControlProperties(control);
+}
+// Word's "Restrict editing": what others may do with the document. Wordforge keeps a
+// password set in Word but cannot set or check one.
+void restrictEditingDialog(PageView *view, QWidget *parent) {
+    const auto current = view->document().protection;
+    if (current.password) {
+        QMessageBox::information(parent, "Restrict editing",
+                                 "These restrictions have a password. Wordforge keeps them but "
+                                 "cannot remove them; stop the protection in Microsoft Word.");
+        return;
+    }
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Restrict editing");
+    dialog.setObjectName("restrictEditingDialog");
+    auto *form = new QFormLayout(&dialog);
+    auto *mode = new QComboBox;
+    mode->setAccessibleName("Allowed editing");
+    mode->addItems({"No restrictions", "No changes (read only)", "Comments", "Tracked changes",
+                    "Filling in forms"});
+    mode->setCurrentIndex(static_cast<int>(current.mode));
+    form->addRow("Allow only", mode);
+    auto *formatting = new QCheckBox("Limit formatting (text edits only)");
+    formatting->setChecked(current.formatting);
+    form->addRow(formatting);
+    auto *note = new QLabel("In a read-only document, everyone may still edit the regions made "
+                            "with Review → Let everyone edit the selection. No password is set.");
+    note->setWordWrap(true);
+    form->addRow(note);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    view->setProtection({static_cast<ProtectionMode>(mode->currentIndex()), formatting->isChecked()});
 }
 // Insert or edit a link. With no selection it also asks for the text to show.
 void linkDialog(PageView *view, QWidget *parent) {
@@ -997,6 +1143,26 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
         ->setIconText("Remove link");
     QObject::connect(view, &PageView::editLinkRequested, window_,
                      [this, view] { linkDialog(view, window_); });
+    for (auto [id, text, kind] : {std::tuple{"controlRichText", "Rich text content control", ContentControlKind::RichText},
+                                  std::tuple{"controlPlainText", "Plain text content control", ContentControlKind::PlainText},
+                                  std::tuple{"controlCheckBox", "Check box content control", ContentControlKind::CheckBox},
+                                  std::tuple{"controlDropDown", "Drop-down list content control", ContentControlKind::DropDownList},
+                                  std::tuple{"controlComboBox", "Combo box content control", ContentControlKind::ComboBox},
+                                  std::tuple{"controlDate", "Date picker content control", ContentControlKind::Date}})
+        create(id, text, "Insert", [view, kind] { view->insertContentControl(kind); });
+    create("controlFill", "Fill in content control…", "Insert", [this, view] { fillContentControlDialog(view, window_); });
+    create("controlProperties", "Content control properties…", "Insert",
+           [this, view] { contentControlPropertiesDialog(view, window_); });
+    create("controlRemove", "Remove content control", "Insert", [view] {
+        if (const auto *control = view->contentControlAtCaret())
+            view->removeContentControl(control->id);
+    });
+    create("restrictEditing", "Restrict editing…", "Review", [this, view] { restrictEditingDialog(view, window_); });
+    create("editableRegion", "Let everyone edit the selection", "Review", [view] { view->addEditableRegion(); });
+    create("removeEditableRegion", "Remove editable region", "Review", [view] {
+        if (const auto id = view->editableRegionAtCaret())
+            view->removeEditableRegion(*id);
+    });
     create("comment", "Comment…", "Insert",
            [this, view] { commentDialog(view, window_, std::nullopt); });
     get("comment")->setIconText("Comment");
@@ -1171,6 +1337,18 @@ void Commands::sync() {
     get("pictureCompress")->setEnabled(pictureSelected);
     get("editFootnote")->setEnabled(view_->selectedFootnote().has_value());
     get("editEquation")->setEnabled(view_->selectedEquation().has_value());
+    {
+        const auto *control = view_->contentControlAtCaret();
+        get("controlFill")->setEnabled(control && (control->kind == ContentControlKind::CheckBox ||
+                                                   control->kind == ContentControlKind::Date ||
+                                                   !control->items.empty()));
+        get("controlProperties")->setEnabled(control != nullptr);
+        get("controlRemove")->setEnabled(control && !control->lockControl);
+        const auto &protection = view_->document().protection;
+        get("restrictEditing")->setEnabled(!protection.password);
+        get("editableRegion")->setEnabled(!protection.password && view_->selection().anchor != view_->selection().focus);
+        get("removeEditableRegion")->setEnabled(!protection.password && view_->editableRegionAtCaret().has_value());
+    }
     get("updateTableOfContents")->setEnabled(view_->hasTableOfContents());
     {
         bool laterBreak = false;

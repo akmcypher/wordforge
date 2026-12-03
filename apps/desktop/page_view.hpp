@@ -1,6 +1,7 @@
 #pragma once
 #include "core/rendering/page_renderer.hpp"
 #include <QAbstractScrollArea>
+#include <QDate>
 #include <QImage>
 #include <QTimer>
 #include <unordered_map>
@@ -24,7 +25,8 @@ class PageView : public QAbstractScrollArea {
         return layout_;
     }
     void setDocument(Document);
-    bool isReadOnly() const { return readOnly_; }
+    // What the document's protection allows, for the status bar; empty when unprotected.
+    QString protectionSummary() const;
     void insertText(const QString &);
     void format(const std::function<void(CharacterStyle &)> &);
     void align(Alignment);
@@ -83,6 +85,21 @@ class PageView : public QAbstractScrollArea {
     bool insertEquation(const Equation &);
     bool setEquation(const Equation &);
     bool selectedNoteIsEndnote() const;
+    // Content controls and editing restrictions. Filling in a control (its check box, item or
+    // date) follows the document's protection; each refused change returns false.
+    const ContentControl *contentControlAtCaret() const {
+        return editor_.contentControlAt();
+    }
+    bool insertContentControl(ContentControlKind);
+    bool setContentControlProperties(const ContentControl &);
+    bool removeContentControl(std::uint64_t id);
+    bool setContentControlChecked(std::uint64_t id, bool checked);
+    bool chooseContentControlItem(std::uint64_t id, std::size_t index);
+    bool setContentControlDate(std::uint64_t id, QDate);
+    bool setProtection(Protection);
+    bool addEditableRegion();
+    bool removeEditableRegion(std::uint64_t id);
+    std::optional<std::uint64_t> editableRegionAtCaret() const;
     // The caret's section's page settings (size, margins, columns, header and footer).
     PageStyle sectionPage() const {
         return editor_.sectionPage();
@@ -164,6 +181,7 @@ class PageView : public QAbstractScrollArea {
     void selectionChanged();
     void zoomChanged(double);
     void errorOccurred(const QString &);
+    void editRefused(const QString &); // an edit the document's protection does not allow
     void editLinkRequested(); // the context menu's "Edit link…"
     void viewportRasterized();
 
@@ -191,7 +209,6 @@ class PageView : public QAbstractScrollArea {
     Layout layout_;
     QTimer blink_;
     bool caretVisible_ = true;
-    bool readOnly_ = false;
     double zoom_ = 1;
     QString preedit_;
     Position displayCaret_;
@@ -207,7 +224,15 @@ class PageView : public QAbstractScrollArea {
     bool sceneDirty_ = true, selectionDirty_ = true;
     QRect caretRectangle() const;
     void invalidateScene();
-    bool change(const std::function<void(Editor &)> &);
+    // What an edit touches, for the document's protection: text in a range, comments, the
+    // undo history, accepting or rejecting changes, or anything else (formatting, tables,
+    // styles, document settings).
+    enum class Edit { Structure, Text, Comment, History, Review, Fill, Protection };
+    bool change(const std::function<void(Editor &)> &, Edit = Edit::Structure,
+                std::optional<Selection> range = std::nullopt);
+    bool allowed(Edit, std::optional<Selection> range) const;
+    // The text Backspace (or Delete) removes from a collapsed caret.
+    Selection eraseRange(bool backward) const;
     void refresh(bool content = true);
     void present(bool content);
     void updateScrollbars();

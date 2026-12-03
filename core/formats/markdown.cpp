@@ -737,6 +737,7 @@ std::string Exporter::write() {
         throw std::invalid_argument("Markdown output exceeds the paragraph limit");
     if (doc_.page != PageStyle{} || !doc_.bookmarks.empty() || !doc_.images.empty() ||
         !doc_.footnotes.empty() || !doc_.fields.empty() || !doc_.comments.empty() ||
+        !doc_.controls.empty() || !doc_.editableRegions.empty() || doc_.protection != Protection{} ||
         !doc_.revisions.empty() || doc_.trackChanges || doc_.docxSource || doc_.preserved)
         unsupportedExport("page settings, annotations, images, revisions, or preserved DOCX content");
     auto styles = builtinStyles();

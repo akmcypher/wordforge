@@ -546,6 +546,54 @@ struct Field {
     bool operator==(const Field &) const = default;
 };
 void validateFieldInstruction(const std::string &);
+// A content control, as Word's (w:sdt): a range of document text that a form fills in. Its
+// text is ordinary document text; the control adds a kind, a title, a tag and locks. A check
+// box's text is its box character; a drop-down list's is the chosen item's text. Controls
+// nest but never cross. `block` controls cover whole paragraphs.
+enum class ContentControlKind : std::uint8_t { RichText, PlainText, CheckBox, DropDownList, ComboBox, Date, Other };
+struct ContentControlItem {
+    std::u16string text;
+    std::string value; // UTF-8
+    bool operator==(const ContentControlItem &) const = default;
+};
+struct ContentControl {
+    std::uint64_t id = 0;
+    ContentControlKind kind = ContentControlKind::RichText;
+    bool block = false;
+    std::string title, tag;     // UTF-8, at most 256 bytes each, no control characters
+    bool lockContents = false;  // the text cannot be edited
+    bool lockControl = false;   // the control cannot be deleted
+    bool placeholder = false;   // the text is placeholder text, replaced when typing
+    bool checked = false;       // CheckBox
+    std::vector<ContentControlItem> items; // DropDownList and ComboBox, at most 1000
+    std::string dateFormat;     // Date: Word's format string ("M/d/yyyy")
+    std::string date;           // Date: the chosen date as ISO 8601 (yyyy-mm-dd), or empty
+    // Word's own properties (w:sdtPr) from an imported file, written back with the fields
+    // above applied, so that properties Wordforge does not edit are kept. At most 64 KiB.
+    std::string wordProperties;
+    Anchor start, end;
+    bool operator==(const ContentControl &) const = default;
+};
+void validateContentControl(const ContentControl &);
+// A check box's characters, as Word shows them (MS Gothic).
+inline constexpr char16_t checkedBox = u'☒', uncheckedBox = u'☐';
+// A range that may be edited while the document is protected (Word's w:permStart/w:permEnd).
+// `editor` is "everyone" (with `group`), another group, or a person's name.
+struct EditableRegion {
+    std::uint64_t id = 0;
+    std::string editor = "everyone";
+    bool group = true;
+    Anchor start, end;
+    bool operator==(const EditableRegion &) const = default;
+};
+// Word's editing restrictions (w:documentProtection with enforcement on).
+enum class ProtectionMode : std::uint8_t { None, ReadOnly, Comments, TrackedChanges, Forms };
+struct Protection {
+    ProtectionMode mode = ProtectionMode::None;
+    bool formatting = false; // formatting limited to a selection of styles
+    bool password = false;   // Word asks for a password to stop it (Wordforge keeps, not checks, it)
+    bool operator==(const Protection &) const = default;
+};
 // Whether `instruction` is a table of contents field (TOC ...).
 bool tableOfContentsField(const std::string &instruction);
 void validateCommentAuthor(const std::string &);
@@ -601,6 +649,9 @@ struct Document {
     std::vector<Table> tables;
     std::vector<Footnote> footnotes; // each referenced exactly once in the text
     std::vector<Field> fields;
+    std::vector<ContentControl> controls;
+    std::vector<EditableRegion> editableRegions;
+    Protection protection;           // enforced editing restrictions
     std::vector<Comment> comments;
     std::vector<Revision> revisions; // each used by at least one run
     ListDefinitions lists;           // numbering that list paragraphs may refer to
@@ -685,6 +736,7 @@ struct ChangeSet {
     bool notesChanged = false; // footnote texts, additions or removals
     bool commentsChanged = false;
     bool fieldsChanged = false;
+    bool controlsChanged = false; // content controls, editable regions or protection
     bool revisionsChanged = false; // the revision list or the track-changes switch
 };
 
@@ -762,6 +814,40 @@ class Editor {
     std::optional<Equation> selectedEquation() const;
     // Replaces the selected equation (or the one next to the caret). Undoable.
     void setEquation(const Equation &);
+    // Content controls. Inserting wraps the selection (or, when empty, a placeholder) in a new
+    // control of `kind`; a check box gets its box. Returns the control's id. Undoable.
+    std::uint64_t insertContentControl(ContentControlKind, bool block = false);
+    // The innermost control holding the caret (or the selection), if any.
+    const ContentControl *contentControlAt() const;
+    std::optional<Selection> contentControlRange(std::uint64_t id) const;
+    // Changes a control's title, tag, locks, items and date format (not its text or kind).
+    void setContentControlProperties(const ContentControl &);
+    // Ticks or clears a check box, choosing its box character. Undoable.
+    void setContentControlChecked(std::uint64_t id, bool checked);
+    // Shows item `index` of a drop-down list or combo box as its text. Undoable.
+    void chooseContentControlItem(std::uint64_t id, std::size_t index);
+    // Sets a date control's date (ISO yyyy-mm-dd) and its shown text. Undoable.
+    void setContentControlDate(std::uint64_t id, const std::string &date, const std::u16string &text);
+    // Removes the control, keeping its text. Undoable.
+    void removeContentControl(std::uint64_t id);
+    // Whether the text in [start, end] may change: the document's protection allows it (only
+    // inside editable regions when read-only, only inside controls when filling in forms; not
+    // at all for comments or tracked-changes protection) and no control's locks forbid it.
+    bool editable(Position start, Position end) const;
+    bool selectionEditable() const;
+    // Whether formatting, styles, tables and other structure may change at the selection.
+    bool structureEditable() const;
+    // Whether a control's value (its check box, chosen item or date) may be set: its text is
+    // not locked, no control around it forbids the change, and the protection allows filling
+    // it in.
+    bool fillable(std::uint64_t id) const;
+    // Changes the editing restrictions. A restriction with a password cannot be changed.
+    // Undoable.
+    void setProtection(Protection);
+    // Lets everyone edit the selection while the document is read only; returns the region's
+    // id. Removing a region keeps its text. Undoable.
+    std::uint64_t addEditableRegion();
+    void removeEditableRegion(std::uint64_t id);
     // Inserts a footnote reference at the caret (replacing the selection) with `text`.
     std::uint64_t insertFootnote(const std::u16string &text, bool endnote = false);
     // A table of contents at the caret, in new paragraphs: one per Title, Heading 1 and

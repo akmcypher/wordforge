@@ -97,11 +97,42 @@ class DesktopTest : public QObject {
         QCOMPARE(view->document().text(), u"Protected text");
         QCOMPARE(view->document().paragraphs[0].alignment, wf::Alignment::Left);
         QVERIFY(window.windowTitle().contains("Read only"));
-        QCOMPARE(wf::serializeDocx(view->document()), protectedSource);
+        // Saving keeps the protection; changes made elsewhere can be saved with it.
+        QCOMPARE(wf::parseDocx(wf::serializeDocx(view->document())).document.protection.mode,
+                 wf::ProtectionMode::ReadOnly);
         wf::Editor modified;
         modified.reset(view->document());
         modified.replace(u"Programmatic edit");
-        QVERIFY_THROWS_EXCEPTION(std::runtime_error, wf::serializeDocx(modified.document));
+        QCOMPARE(wf::parseDocx(wf::serializeDocx(modified.document)).document.text(), u"Programmatic editProtected text");
+
+        // A region everyone may edit: typing there works, outside it does not.
+        wf::Document withRegion = view->document();
+        withRegion.editableRegions.push_back({withRegion.allocateId(), "everyone", true,
+                                              withRegion.anchorAt({0, 10}, wf::Affinity::Before),
+                                              withRegion.anchorAt({0, 14}, wf::Affinity::After)});
+        view->setDocument(withRegion);
+        view->selectRange({{0, 10}, {0, 14}});
+        view->insertText("page");
+        QCOMPARE(view->document().text(), u"Protected page");
+        view->selectRange({{0, 0}, {0, 0}});
+        view->insertText("X");
+        QCOMPARE(view->document().text(), u"Protected page");
+
+        // Filling in forms: a check box toggles, the text around it stays.
+        wf::Editor form;
+        form.replace(u"Agree ");
+        const auto box = form.insertContentControl(wf::ContentControlKind::CheckBox);
+        form.document.protection.mode = wf::ProtectionMode::Forms;
+        view->setDocument(form.document);
+        QVERIFY(window.windowTitle().contains("filling in forms"));
+        QVERIFY(view->setContentControlChecked(box, true));
+        QCOMPARE(view->document().text(), u"Agree ☒");
+        view->selectRange({{0, 0}, {0, 0}});
+        view->insertText("X");
+        QCOMPARE(view->document().text(), u"Agree ☒");
+        QVERIFY(view->setProtection({}));
+        view->insertText("X");
+        QCOMPARE(view->document().text(), u"XAgree ☒");
 
         parts["word/settings.xml"] = settingsStart +
             "<w:documentProtection w:edit='readOnly' w:enforcement='off'/></w:settings>";

@@ -252,6 +252,43 @@ void validateDocument(const Document &document, const Document *validated) {
             throw std::invalid_argument("Fields overlap without nesting");
         open.push_back(end);
     }
+    if (document.controls.size() > 100000 || document.editableRegions.size() > 100000)
+        throw std::invalid_argument("Too many content controls or editable regions");
+    std::vector<std::pair<Position, Position>> controlRanges;
+    for (const auto &control : document.controls) {
+        if (!control.id || control.id >= document.nextId || !ids.insert(control.id).second)
+            throw std::invalid_argument("Invalid content control identifier");
+        validateContentControl(control);
+        const auto start = document.resolve(control.start), end = document.resolve(control.end);
+        if (!start || !end || *end < *start)
+            throw std::invalid_argument("Content control range is dangling or reversed");
+        controlRanges.emplace_back(*start, *end);
+    }
+    // Controls nest or are apart; they never cross.
+    std::sort(controlRanges.begin(), controlRanges.end(), [](const auto &a, const auto &b) {
+        return a.first < b.first || (a.first == b.first && b.second < a.second);
+    });
+    open.clear();
+    for (const auto &[start, end] : controlRanges) {
+        while (!open.empty() && open.back() <= start && !(open.back() == start && start == end))
+            open.pop_back();
+        if (!open.empty() && open.back() < end)
+            throw std::invalid_argument("Content controls overlap without nesting");
+        open.push_back(end);
+    }
+    for (const auto &region : document.editableRegions) {
+        if (!region.id || region.id >= document.nextId || !ids.insert(region.id).second)
+            throw std::invalid_argument("Invalid editable region identifier");
+        if (region.editor.empty() || region.editor.size() > 256 ||
+            std::any_of(region.editor.begin(), region.editor.end(),
+                        [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
+            throw std::invalid_argument("Invalid editable region editor");
+        const auto start = document.resolve(region.start), end = document.resolve(region.end);
+        if (!start || !end || *end < *start)
+            throw std::invalid_argument("Editable region is dangling or reversed");
+    }
+    if (static_cast<unsigned>(document.protection.mode) > static_cast<unsigned>(ProtectionMode::Forms))
+        throw std::invalid_argument("Invalid protection mode");
     for (const auto &paragraph : document.paragraphs)
         if (const auto &end = paragraph.sectionBreak) {
             PageStyle bands, none;
@@ -603,6 +640,9 @@ ChangeSet Editor::transact(const std::function<void(Editor &)> &command) {
     changes.notesChanged = document.footnotes != candidate.document.footnotes;
     changes.commentsChanged = document.comments != candidate.document.comments;
     changes.fieldsChanged = document.fields != candidate.document.fields;
+    changes.controlsChanged = document.controls != candidate.document.controls ||
+                              document.editableRegions != candidate.document.editableRegions ||
+                              document.protection != candidate.document.protection;
     changes.revisionsChanged = document.revisions != candidate.document.revisions ||
                                document.trackChanges != candidate.document.trackChanges;
     for (const auto &revision : candidate.document.revisions)
@@ -667,7 +707,8 @@ ChangeSet Editor::transact(const std::function<void(Editor &)> &command) {
     const bool contentChanged =
         changes.pageChanged || changes.orderChanged || changes.bookmarksChanged ||
         changes.resourcesChanged || changes.tablesChanged || changes.notesChanged ||
-        changes.commentsChanged || changes.fieldsChanged || changes.revisionsChanged ||
+        changes.commentsChanged || changes.fieldsChanged || changes.controlsChanged ||
+        changes.revisionsChanged ||
         !changes.inserted.empty() || !changes.removed.empty() || !changes.changed.empty();
     if (contentChanged) {
         candidate.document.revision = ++candidate.serial_;
@@ -699,10 +740,42 @@ void Editor::restore(State state, bool preserveAllocator) {
             document.paragraphs.edit(i).revision = serial_;
 }
 void Editor::replace(const std::u16string &input) {
+    // Typing in a control showing its placeholder replaces the placeholder. Typed at the edge
+    // of a check box, a drop-down list or a locked control, text goes beside it.
+    std::uint64_t placeholder = 0;
+    std::vector<std::pair<std::uint64_t, bool>> beside; // control, at its start
+    if (!document.controls.empty()) {
+        const auto [start, end] = ordered(selection);
+        if (const auto *control = contentControlAt(); control && control->placeholder) {
+            placeholder = control->id;
+            selection = *contentControlRange(control->id);
+        } else if (start == end)
+            for (const auto &c : document.controls) {
+                const auto first = document.resolve(c.start), last = document.resolve(c.end);
+                if (!first || !last || *first == *last)
+                    continue;
+                const bool fixed = c.lockContents || c.kind == ContentControlKind::CheckBox ||
+                                   c.kind == ContentControlKind::DropDownList;
+                if (fixed && (*first == start || *last == start))
+                    beside.emplace_back(c.id, *first == start);
+            }
+    }
+    const auto at = ordered(selection).first;
     if (document.trackChanges && !untracked_)
         tracked([&](Editor &e) { e.trackedReplace(input, e.selection); });
     else
         replaceRange(input, selection);
+    for (auto &control : document.controls) {
+        if (control.id == placeholder)
+            control.placeholder = false;
+        for (const auto &[id, atStart] : beside)
+            if (control.id == id) {
+                if (atStart)
+                    control.start = document.anchorAt(selection.focus, Affinity::Before);
+                else
+                    control.end = document.anchorAt(at, Affinity::After);
+            }
+    }
 }
 void Editor::replaceRange(const std::u16string &input, Selection range, const Run *object) {
     validate(range);

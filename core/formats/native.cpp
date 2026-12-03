@@ -506,10 +506,13 @@ std::string serializeNative(const Document &document) {
     const bool equations = std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
         [](const Paragraph &p) { return std::any_of(p.runs.begin(), p.runs.end(),
             [](const Run &r) { return r.equation() != nullptr; }); });
-    const bool semantic = equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    // WFG25: content controls, editable regions and editing restrictions.
+    const bool controlled = !document.controls.empty() || !document.editableRegions.empty() ||
+                            document.protection != Protection{};
+    const bool semantic = controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -554,6 +557,14 @@ std::string serializeNative(const Document &document) {
         root.append_attribute("differentOddEven") = "true";
     if (document.trackChanges)
         root.append_attribute("trackChanges") = "true";
+    if (document.protection.mode != ProtectionMode::None) {
+        static const char *modes[] = {"none", "readOnly", "comments", "trackedChanges", "forms"};
+        root.append_attribute("protection") = modes[static_cast<unsigned>(document.protection.mode)];
+    }
+    if (document.protection.formatting)
+        root.append_attribute("protectionFormatting") = "true";
+    if (document.protection.password)
+        root.append_attribute("protectionPassword") = "true";
     for (const auto &revision : document.revisions) {
         auto node = root.append_child("revision");
         node.append_attribute("id") = static_cast<unsigned long long>(revision.id);
@@ -611,6 +622,51 @@ std::string serializeNative(const Document &document) {
         node.append_attribute("endParagraph") =
             static_cast<unsigned long long>(field.end.paragraphId);
         node.append_attribute("endOffset") = static_cast<unsigned long long>(field.end.offset);
+    }
+    for (const auto &control : document.controls) {
+        static const char *kinds[] = {"richText", "plainText", "checkBox", "dropDownList", "comboBox", "date", "other"};
+        auto node = root.append_child("contentControl");
+        node.append_attribute("id") = static_cast<unsigned long long>(control.id);
+        node.append_attribute("kind") = kinds[static_cast<unsigned>(control.kind)];
+        auto flag = [&](const char *name, bool on) {
+            if (on)
+                node.append_attribute(name) = "true";
+        };
+        flag("block", control.block);
+        if (!control.title.empty())
+            node.append_attribute("title") = control.title.c_str();
+        if (!control.tag.empty())
+            node.append_attribute("tag") = control.tag.c_str();
+        flag("lockContents", control.lockContents);
+        flag("lockControl", control.lockControl);
+        flag("placeholder", control.placeholder);
+        flag("checked", control.checked);
+        if (!control.dateFormat.empty())
+            node.append_attribute("dateFormat") = control.dateFormat.c_str();
+        if (!control.date.empty())
+            node.append_attribute("date") = control.date.c_str();
+        if (!control.wordProperties.empty())
+            node.append_attribute("wordProperties") = control.wordProperties.c_str();
+        node.append_attribute("startParagraph") = static_cast<unsigned long long>(control.start.paragraphId);
+        node.append_attribute("startOffset") = static_cast<unsigned long long>(control.start.offset);
+        node.append_attribute("endParagraph") = static_cast<unsigned long long>(control.end.paragraphId);
+        node.append_attribute("endOffset") = static_cast<unsigned long long>(control.end.offset);
+        for (const auto &item : control.items) {
+            auto entry = node.append_child("item");
+            entry.append_attribute("text") = utf8(item.text).c_str();
+            entry.append_attribute("value") = item.value.c_str();
+        }
+    }
+    for (const auto &region : document.editableRegions) {
+        auto node = root.append_child("editableRegion");
+        node.append_attribute("id") = static_cast<unsigned long long>(region.id);
+        node.append_attribute("editor") = region.editor.c_str();
+        if (!region.group)
+            node.append_attribute("person") = "true";
+        node.append_attribute("startParagraph") = static_cast<unsigned long long>(region.start.paragraphId);
+        node.append_attribute("startOffset") = static_cast<unsigned long long>(region.start.offset);
+        node.append_attribute("endParagraph") = static_cast<unsigned long long>(region.end.paragraphId);
+        node.append_attribute("endOffset") = static_cast<unsigned long long>(region.end.offset);
     }
     for (const auto &note : document.footnotes) {
         auto node = root.append_child("footnote");
@@ -901,13 +957,14 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24"))
+         version != "24" && version != "25"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
-    const bool v24 = version == "24";
+    const bool v25 = version == "25";
+    const bool v24 = version == "24" || v25;
     const bool v23 = version == "23" || v24;
     const bool v22 = version == "22" || v23;
     const bool v21 = version == "21" || v22;
@@ -930,6 +987,11 @@ Document parseNative(const std::string &input) {
         throw std::runtime_error("WFG4/5 require ZIP transport; legacy versions require XML");
     if (version == "1")
         attributes(root, {"version", "width", "height", "margin"});
+    else if (v25)
+        attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
+                          "trackChanges", "columns", "columnGap", "differentOddEven",
+                          "marginBottom", "marginLeft", "marginRight", "protection",
+                          "protectionFormatting", "protectionPassword"});
     else if (v21)
         attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
                           "trackChanges", "columns", "columnGap", "differentOddEven",
@@ -969,6 +1031,18 @@ Document parseNative(const std::string &input) {
         document.page.differentOddEven = boolean(root, "differentOddEven");
     if (v10)
         document.trackChanges = boolean(root, "trackChanges");
+    if (v25) {
+        const std::string_view mode = root.attribute("protection").value();
+        static const char *modes[] = {"none", "readOnly", "comments", "trackedChanges", "forms"};
+        if (!mode.empty()) {
+            const auto found = std::find(std::begin(modes), std::end(modes), mode);
+            if (found == std::end(modes) || found == std::begin(modes))
+                throw std::runtime_error("Invalid native protection mode");
+            document.protection.mode = static_cast<ProtectionMode>(found - std::begin(modes));
+        }
+        document.protection.formatting = boolean(root, "protectionFormatting");
+        document.protection.password = boolean(root, "protectionPassword");
+    }
     if (v13) {
         const auto columns = number(root, "columns", 1, 1, 6);
         if (std::floor(columns) != columns)
@@ -1024,6 +1098,59 @@ Document parseNative(const std::string &input) {
                 throw std::runtime_error(error.what());
             }
             document.fields.push_back(std::move(field));
+            continue;
+        }
+        if (v25 && std::string_view(p.name()) == "contentControl") {
+            attributes(p, {"id", "kind", "block", "title", "tag", "lockContents", "lockControl", "placeholder",
+                           "checked", "dateFormat", "date", "wordProperties", "startParagraph", "startOffset",
+                           "endParagraph", "endOffset"});
+            static const char *kinds[] = {"richText", "plainText", "checkBox", "dropDownList", "comboBox", "date", "other"};
+            const std::string_view kind = p.attribute("kind").value();
+            const auto found = std::find(std::begin(kinds), std::end(kinds), kind);
+            if (found == std::end(kinds))
+                throw std::runtime_error("Invalid content control kind");
+            ContentControl control;
+            control.id = identifier(p, "id");
+            control.kind = static_cast<ContentControlKind>(found - std::begin(kinds));
+            control.block = boolean(p, "block");
+            control.title = p.attribute("title").value();
+            control.tag = p.attribute("tag").value();
+            control.lockContents = boolean(p, "lockContents");
+            control.lockControl = boolean(p, "lockControl");
+            control.placeholder = boolean(p, "placeholder");
+            control.checked = boolean(p, "checked");
+            control.dateFormat = p.attribute("dateFormat").value();
+            control.date = p.attribute("date").value();
+            control.wordProperties = p.attribute("wordProperties").value();
+            control.start = {identifier(p, "startParagraph"), index(p, "startOffset", true), Affinity::Before};
+            control.end = {identifier(p, "endParagraph"), index(p, "endOffset", true), Affinity::After};
+            for (auto item : p.children()) {
+                if (indentation(item))
+                    continue;
+                if (std::string_view(item.name()) != "item" || item.first_child())
+                    throw std::runtime_error("Unexpected content control content");
+                attributes(item, {"text", "value"});
+                control.items.push_back({utf16(item.attribute("text").value()), item.attribute("value").value()});
+            }
+            try {
+                validateContentControl(control);
+            } catch (const std::invalid_argument &error) {
+                throw std::runtime_error(error.what());
+            }
+            document.controls.push_back(std::move(control));
+            continue;
+        }
+        if (v25 && std::string_view(p.name()) == "editableRegion") {
+            attributes(p, {"id", "editor", "person", "startParagraph", "startOffset", "endParagraph", "endOffset"});
+            if (p.first_child())
+                throw std::runtime_error("Unexpected editable region content");
+            EditableRegion region;
+            region.id = identifier(p, "id");
+            region.editor = p.attribute("editor").value();
+            region.group = !boolean(p, "person");
+            region.start = {identifier(p, "startParagraph"), index(p, "startOffset", true), Affinity::Before};
+            region.end = {identifier(p, "endParagraph"), index(p, "endOffset", true), Affinity::After};
+            document.editableRegions.push_back(std::move(region));
             continue;
         }
         if (v9 && std::string_view(p.name()) == "footnote") {
