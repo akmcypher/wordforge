@@ -39,11 +39,11 @@ const Run *runWith(const Paragraph &paragraph, std::u16string_view text) {
     return nullptr;
 }
 
-TEST(Doc, OpensThroughTheFormatTableAsAnImportOnlyCopy) {
+TEST(Doc, OpensThroughTheFormatTableAsACopy) {
     const auto *format = documentFormatForExtension(".DOC");
     ASSERT_NE(format, nullptr);
     EXPECT_EQ(format->format, DocumentFormat::Doc);
-    EXPECT_FALSE(format->canSave);
+    EXPECT_TRUE(format->canSave);
     EXPECT_TRUE(format->opensAsCopy);
     ASSERT_NE(documentFormatForExtension("dot"), nullptr);
     const auto imported = readDocumentFile(DocumentFormat::Doc, fixture("doc-text-formatting.doc"));
@@ -177,5 +177,265 @@ TEST(Doc, SurvivesEveryTruncationAndByteFlipWithoutCrashing) {
         bytes[at] = static_cast<char>(bytes[at] ^ 0x5A);
         try { parseDoc(bytes); } catch (const std::exception &) {}
     }
+}
+
+// ---- Export ---------------------------------------------------------------------------
+
+Paragraph paragraph(Document &document, const std::u16string &text, const std::string &style = "Normal") {
+    auto p = styledParagraph(document, document.allocateId(), style);
+    p.runs.front().appendText(text);
+    return p;
+}
+
+// Marks what each paragraph and run sets directly, as the editor does.
+void markDirect(Document &document) {
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        auto &p = document.paragraphs.edit(i);
+        const auto base = styledParagraph(document, 0, p.style);
+        p.direct = differingFields(static_cast<const ParagraphFormat &>(base), static_cast<const ParagraphFormat &>(p));
+        for (auto &run : p.runs)
+            run.direct = differingFields(base.runs.front().style, run.style);
+    }
+}
+
+Document exportSample() {
+    Document document;
+    document.paragraphs.clear();
+    document.paragraphs.push_back(paragraph(document, u"Exported heading", "Heading1"));
+    auto body = paragraph(document, u"Plain ");
+    CharacterStyle bold = body.runs.front().style;
+    bold.bold = true;
+    bold.color = 0xFFC00000;
+    Run strong(u"bold red", bold);
+    body.runs.push_back(strong);
+    CharacterStyle other = body.runs.front().style;
+    other.family = "Courier New";
+    other.size = 9;
+    other.italic = true;
+    other.underline = true;
+    other.underlineStyle = UnderlineStyle::Double;
+    other.baseline = TextBaseline::Superscript;
+    other.highlight = 0xFFFFFF00;
+    body.runs.push_back(Run(u" mono", other));
+    Run link(u" a link", body.runs.front().style);
+    link.link = "https://example.com/a?b=1";
+    body.runs.push_back(link);
+    document.paragraphs.push_back(body);
+    auto centred = paragraph(document, u"Centred second line\twith a tab");
+    centred.alignment = Alignment::Center;
+    centred.indentLeft = 36;
+    centred.indentFirstLine = -18;
+    centred.indentRight = 12;
+    centred.spaceBefore = 6;
+    centred.spaceAfter = 3;
+    centred.lineSpacing = 1.5;
+    centred.keepWithNext = true;
+    centred.tabs = {{144, TabAlignment::Right, TabLeader::Dots}, {72, TabAlignment::Center, TabLeader::None}};
+    std::ranges::sort(centred.tabs, {}, &TabStop::position);
+    document.paragraphs.push_back(centred);
+    for (const auto *text : {u"Bullet one", u"Bullet two"}) {
+        auto item = paragraph(document, text);
+        item.list = ListKind::Bullet;
+        item.indentLeft = 18;
+        item.indentFirstLine = -18;
+        document.paragraphs.push_back(item);
+    }
+    ListDefinition numbers;
+    numbers.id = document.allocateId();
+    for (std::size_t l = 0; l < listLevels; ++l)
+        numbers.levels[l] = {NumberFormat::UpperRoman, u"%1.", 3};
+    numbers.levels[1] = {NumberFormat::LowerLetter, u"%1.%2)", 1};
+    document.lists.push_back(numbers);
+    for (const auto *text : {u"Number one", u"Number two"}) {
+        auto item = paragraph(document, text);
+        item.list = ListKind::Decimal;
+        item.listId = numbers.id;
+        document.paragraphs.push_back(item);
+    }
+    auto sub = paragraph(document, u"Sub item");
+    sub.list = ListKind::Decimal;
+    sub.listId = numbers.id;
+    sub.listLevel = 1;
+    sub.indentLeft = 36;
+    sub.indentFirstLine = -18;
+    document.paragraphs.push_back(sub);
+    auto sectionEnd = paragraph(document, u"Last of a landscape section");
+    PageStyle landscape = PageStyle::uniform(792, 612, 36);
+    landscape.columns = 2;
+    landscape.columnGap = 24;
+    sectionEnd.sectionBreak = SectionBreak{landscape, false};
+    document.paragraphs.push_back(sectionEnd);
+    auto afterBreak = paragraph(document, u"After a page break");
+    afterBreak.pageBreakBefore = true;
+    document.paragraphs.push_back(afterBreak);
+    Table table;
+    table.id = document.allocateId();
+    table.rows = 2;
+    table.columns = 3;
+    table.widths = {100, 200, 100};
+    table.merges.push_back({0, 1, 1, 2});
+    for (std::size_t r = 0; r < 2; ++r)
+        for (std::size_t c = 0; c < 3; ++c) {
+            auto cell = paragraph(document, r == 0 && c == 2 ? u"" : u"R" + utf16(std::to_string(r)) +
+                                                                       u"C" + utf16(std::to_string(c)));
+            cell.cell = TableCell{table.id, r, c};
+            document.paragraphs.push_back(cell);
+        }
+    document.tables.push_back(table);
+    document.paragraphs.push_back(paragraph(document, u"Closing paragraph"));
+    document.page = PageStyle::uniform(612, 792, 72);
+    markDirect(document);
+    return document;
+}
+
+TEST(DocExport, RoundTripsTextFormattingListsTablesSectionsAndLinks) {
+    const auto original = exportSample();
+    const auto bytes = serializeDoc(original);
+    ASSERT_EQ(bytes.substr(0, 4), std::string("\xD0\xCF\x11\xE0", 4));
+    const auto imported = parseDoc(bytes);
+    const auto &document = imported.document;
+
+    const auto *heading = find(document, u"Exported heading");
+    ASSERT_NE(heading, nullptr);
+    EXPECT_EQ(heading->style, "Heading1");
+
+    const auto *body = find(document, u"Plain bold red mono a link");
+    ASSERT_NE(body, nullptr) << ::testing::PrintToString(bodyTexts(document));
+    const auto *strong = runWith(*body, u"bold red");
+    ASSERT_NE(strong, nullptr);
+    EXPECT_TRUE(strong->style.bold);
+    EXPECT_EQ(strong->style.color, 0xFFC00000u);
+    const auto *mono = runWith(*body, u" mono");
+    ASSERT_NE(mono, nullptr);
+    EXPECT_EQ(mono->style.family, "Courier New");
+    EXPECT_DOUBLE_EQ(mono->style.size, 9);
+    EXPECT_TRUE(mono->style.italic);
+    EXPECT_EQ(mono->style.underlineStyle, UnderlineStyle::Double);
+    EXPECT_EQ(mono->style.baseline, TextBaseline::Superscript);
+    EXPECT_EQ(mono->style.highlight, 0xFFFFFF00u);
+    const auto *link = runWith(*body, u" a link");
+    ASSERT_NE(link, nullptr);
+    EXPECT_EQ(link->link, "https://example.com/a?b=1");
+
+    const auto *centred = find(document, u"Centred second line\twith a tab");
+    ASSERT_NE(centred, nullptr);
+    const auto &expected = original.paragraphs[2];
+    EXPECT_EQ(centred->alignment, Alignment::Center);
+    EXPECT_DOUBLE_EQ(centred->indentLeft, expected.indentLeft);
+    EXPECT_DOUBLE_EQ(centred->indentFirstLine, expected.indentFirstLine);
+    EXPECT_DOUBLE_EQ(centred->indentRight, expected.indentRight);
+    EXPECT_DOUBLE_EQ(centred->spaceBefore, 6);
+    EXPECT_DOUBLE_EQ(centred->spaceAfter, 3);
+    EXPECT_DOUBLE_EQ(centred->lineSpacing, 1.5);
+    EXPECT_TRUE(centred->keepWithNext);
+    EXPECT_EQ(centred->tabs, expected.tabs);
+
+    const auto *bullet = find(document, u"Bullet two");
+    ASSERT_NE(bullet, nullptr);
+    EXPECT_EQ(bullet->list, ListKind::Bullet);
+    EXPECT_DOUBLE_EQ(bullet->indentLeft, 18);
+    EXPECT_DOUBLE_EQ(bullet->indentFirstLine, -18);
+    const auto *number = find(document, u"Number two");
+    ASSERT_NE(number, nullptr);
+    EXPECT_EQ(number->list, ListKind::Decimal);
+    const auto *definition = document.list(number->listId);
+    ASSERT_NE(definition, nullptr);
+    EXPECT_EQ(definition->levels[0].format, NumberFormat::UpperRoman);
+    EXPECT_EQ(definition->levels[0].text, u"%1.");
+    EXPECT_EQ(definition->levels[0].start, 3u);
+    EXPECT_EQ(definition->levels[1].text, u"%1.%2)");
+    const auto *sub = find(document, u"Sub item");
+    ASSERT_NE(sub, nullptr);
+    EXPECT_EQ(sub->listLevel, 1);
+    EXPECT_EQ(sub->listId, number->listId);
+    // Sharing a numbering instance: the same list as "Number one".
+    EXPECT_EQ(find(document, u"Number one")->listId, number->listId);
+    EXPECT_NE(bullet->listId, number->listId);
+
+    const auto *sectionEnd = find(document, u"Last of a landscape section");
+    ASSERT_NE(sectionEnd, nullptr);
+    ASSERT_TRUE(sectionEnd->sectionBreak);
+    EXPECT_DOUBLE_EQ(sectionEnd->sectionBreak->page.width, 792);
+    EXPECT_DOUBLE_EQ(sectionEnd->sectionBreak->page.height, 612);
+    EXPECT_DOUBLE_EQ(sectionEnd->sectionBreak->page.marginLeft, 36);
+    EXPECT_EQ(sectionEnd->sectionBreak->page.columns, 2u);
+    EXPECT_DOUBLE_EQ(sectionEnd->sectionBreak->page.columnGap, 24);
+    EXPECT_TRUE(find(document, u"After a page break")->pageBreakBefore);
+    EXPECT_DOUBLE_EQ(document.page.width, 612);
+    EXPECT_DOUBLE_EQ(document.page.marginTop, 72);
+
+    ASSERT_EQ(document.tables.size(), 1u);
+    EXPECT_EQ(document.tables.front().rows, 2u);
+    EXPECT_EQ(document.tables.front().columns, 3u);
+    std::vector<std::u16string> cells;
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
+        if (document.paragraphs[i].cell)
+            cells.push_back(document.paragraphs[i].text());
+    EXPECT_EQ(cells, (std::vector<std::u16string>{u"R0C0", u"R0C1", u"", u"R1C0", u"R1C1", u"R1C2"}));
+    EXPECT_EQ(document.paragraphs[document.paragraphs.size() - 1].text(), u"Closing paragraph");
+}
+
+TEST(DocExport, RoundTripsTheWordFixtures) {
+    for (const auto *name : {"doc-text-formatting.doc", "doc-table.doc", "doc-lists.doc"}) {
+        SCOPED_TRACE(name);
+        const auto first = parseDoc(fixture(name)).document;
+        const auto second = parseDoc(serializeDoc(first)).document;
+        ASSERT_EQ(bodyTexts(second), bodyTexts(first));
+        ASSERT_EQ(second.tables.size(), first.tables.size());
+        for (std::size_t i = 0; i < first.paragraphs.size(); ++i) {
+            const auto &a = first.paragraphs[i];
+            const auto &b = second.paragraphs[i];
+            EXPECT_EQ(b.style, a.style);
+            EXPECT_EQ(static_cast<const ParagraphFormat &>(b).alignment, a.alignment);
+            EXPECT_DOUBLE_EQ(b.indentLeft, a.indentLeft);
+            EXPECT_DOUBLE_EQ(b.indentFirstLine, a.indentFirstLine);
+            EXPECT_DOUBLE_EQ(b.spaceBefore, a.spaceBefore);
+            EXPECT_DOUBLE_EQ(b.spaceAfter, a.spaceAfter);
+            EXPECT_EQ(b.list, a.list);
+            EXPECT_EQ(b.pageBreakBefore, a.pageBreakBefore);
+            ASSERT_EQ(b.runs.size(), a.runs.size());
+            for (std::size_t r = 0; r < a.runs.size(); ++r)
+                EXPECT_EQ(b.runs[r].style, a.runs[r].style) << "paragraph " << i << " run " << r;
+        }
+        EXPECT_EQ(second.page, first.page);
+    }
+}
+
+TEST(DocExport, SavesThroughTheFormatTable) {
+    const auto *format = documentFormatForExtension("doc");
+    ASSERT_NE(format, nullptr);
+    EXPECT_TRUE(format->canSave);
+    const auto bytes = writeDocumentFile(DocumentFormat::Doc, exportSample());
+    EXPECT_NO_THROW(readDocumentFile(DocumentFormat::Doc, bytes));
+}
+
+TEST(DocExport, RefusesContentItCannotWriteYet) {
+    auto withComment = exportSample();
+    withComment.comments.push_back({});
+    EXPECT_THROW(serializeDoc(withComment), std::invalid_argument);
+    auto withBand = exportSample();
+    withBand.page.header.center = u"Header";
+    EXPECT_THROW(serializeDoc(withBand), std::invalid_argument);
+    auto withShading = exportSample();
+    withShading.tables.front().shading.push_back({0, 0, 0xFFFF0000});
+    EXPECT_THROW(serializeDoc(withShading), std::invalid_argument);
+}
+
+TEST(DocExport, WritesLongDocumentsAcrossManyFormattingPages) {
+    Document document;
+    document.paragraphs.clear();
+    for (int i = 0; i < 3000; ++i) {
+        auto p = paragraph(document, u"Paragraph " + utf16(std::to_string(i)));
+        p.alignment = i % 3 ? Alignment::Left : Alignment::Right;
+        p.runs.front().style.bold = i % 2;
+        document.paragraphs.push_back(p);
+    }
+    markDirect(document);
+    const auto imported = parseDoc(serializeDoc(document));
+    ASSERT_EQ(imported.document.paragraphs.size(), 3000u);
+    EXPECT_EQ(imported.document.paragraphs[2999].text(), u"Paragraph 2999");
+    EXPECT_TRUE(imported.document.paragraphs[2999].runs.front().style.bold);
+    EXPECT_EQ(imported.document.paragraphs[2998].alignment, Alignment::Left);
+    EXPECT_EQ(imported.document.paragraphs[2997].alignment, Alignment::Right);
 }
 } // namespace

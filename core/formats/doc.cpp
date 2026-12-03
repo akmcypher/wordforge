@@ -176,6 +176,14 @@ class CompoundFile {
 
 // ---- Properties -------------------------------------------------------------------------
 
+// Word's 16 indexed colours (ico 1-16) as RGB.
+std::uint32_t icoRgb(unsigned ico) {
+    static constexpr std::uint32_t colors[] = {0x000000, 0x0000FF, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000,
+                                               0xFFFF00, 0xFFFFFF, 0x000080, 0x008080, 0x008000, 0x800080,
+                                               0x800000, 0x808000, 0x808080, 0xC0C0C0};
+    return ico >= 1 && ico <= 16 ? colors[ico - 1] : 0;
+}
+
 struct Chp {
     std::uint16_t font = 0;
     std::uint16_t halfPoints = 20;
@@ -186,6 +194,7 @@ struct Chp {
     std::optional<std::uint32_t> color; // RGB; empty: automatic
     std::int16_t spacing = 0;   // twips
     std::uint16_t charStyle = 10; // istd of the character style (10: Default Paragraph Font)
+    std::uint8_t highlight = 0;   // ico
 };
 
 struct Pap {
@@ -200,6 +209,9 @@ struct Pap {
     std::uint16_t lfo = 0;
     std::uint8_t level = 0;
     std::vector<double> cellEdges; // twips, from sprmTDefTable on a row end
+    // Tab stops: position (twips), then alignment and leader (TBD).
+    std::vector<std::pair<std::int16_t, std::uint8_t>> tabs;
+    bool hasLeft = false, hasFirst = false; // set by the grpprl applied last
 };
 
 std::size_t operandSize(std::uint16_t sprm, const Bytes &bytes, std::size_t at) {
@@ -262,6 +274,7 @@ void applyChp(Chp &c, const Bytes &b, std::size_t begin, std::size_t end, const 
         case 0x4A4F: c.font = b.u16(at); break;
         case 0x4A30: c.charStyle = b.u16(at); break;
         case 0x8840: c.spacing = b.i16(at); break;
+        case 0x2A0C: c.highlight = b.u8(at); break;
         case 0x2A42: { // ico
             static constexpr std::uint32_t ico[] = {0,        0x000000, 0x0000FF, 0x00FFFF, 0x00FF00, 0xFF00FF,
                                                     0xFF0000, 0xFFFF00, 0xFFFFFF, 0x000080, 0x008080, 0x008000,
@@ -291,11 +304,11 @@ void applyPap(Pap &p, const Bytes &b, std::size_t begin, std::size_t end) {
         case 0x2403:
         case 0x2461: p.jc = b.u8(at); break;
         case 0x840F:
-        case 0x845E: p.left = b.i16(at); break;
+        case 0x845E: p.left = b.i16(at), p.hasLeft = true; break;
         case 0x840E:
         case 0x845D: p.right = b.i16(at); break;
         case 0x8411:
-        case 0x8460: p.first = b.i16(at); break;
+        case 0x8460: p.first = b.i16(at), p.hasFirst = true; break;
         case 0xA413: p.before = b.u16(at); break;
         case 0xA414: p.after = b.u16(at); break;
         case 0x6412:
@@ -316,6 +329,21 @@ void applyPap(Pap &p, const Bytes &b, std::size_t begin, std::size_t end) {
         case 0x6649: p.depth = b.i32(at); break;
         case 0x460B: p.lfo = b.u16(at); break;
         case 0x260A: p.level = b.u8(at); break;
+        case 0xC60D: { // sprmPChgTabsPapx: deletions, then additions
+            const auto size = b.u8(at);
+            std::size_t pos = at + 1;
+            const auto removed = b.u8(pos++);
+            for (std::size_t i = 0; i < removed && pos + 2 <= at + 1 + size; ++i, pos += 2)
+                std::erase_if(p.tabs, [&](const auto &tab) { return tab.first == b.i16(pos); });
+            const auto added = b.u8(pos++);
+            for (std::size_t i = 0; i < added && pos + 2 * added + i < at + 1 + size; ++i) {
+                const auto position = b.i16(pos + 2 * i);
+                std::erase_if(p.tabs, [&](const auto &tab) { return tab.first == position; });
+                p.tabs.emplace_back(position, b.u8(pos + 2 * added + i));
+            }
+            std::ranges::sort(p.tabs);
+            break;
+        }
         case 0xD608: { // sprmTDefTable: itcMac, then itcMac + 1 cell edges
             const auto cells = b.u8(at + 2);
             p.cellEdges.clear();
@@ -844,6 +872,7 @@ struct Reader {
             s.color = 0xFF000000u | *c.color;
         else
             s.color = base.color;
+        s.highlight = c.highlight > 0 && c.highlight <= 16 ? 0xFF000000u | icoRgb(c.highlight) : 0;
         s.theme = {};
         return s;
     }
@@ -948,7 +977,9 @@ struct Reader {
 
         for (std::uint32_t cp = 0; cp < text.size(); ++cp) {
             const auto ch = text[cp];
-            if (ch != 0x0D && ch != 0x07)
+            // A section break (0x0C) ends its paragraph where a section ends.
+            const bool sectionMark = ch == 0x0C && section + 1 < sections.size() && cp + 1 == sections[section].end;
+            if (ch != 0x0D && ch != 0x07 && !sectionMark)
                 continue;
             if (document.paragraphs.size() + pending.size() >= maxParagraphs)
                 fail("too many paragraphs");
@@ -960,6 +991,7 @@ struct Reader {
                 if (g.size() >= 2) {
                     istd = g.u16(0);
                     pap = papOfStyle(istd);
+                    pap.hasLeft = pap.hasFirst = false;
                     applyPap(pap, g, 2, g.size());
                     resolveHugePapx(pap, g);
                 } else {
@@ -1072,9 +1104,9 @@ struct Reader {
                 Pap fromList = papOfStyle(istd);
                 const Bytes g{list.levels[level].papx};
                 applyPap(fromList, g, 0, g.size());
-                if (pap.left == papOfStyle(istd).left)
+                if (!pap.hasLeft)
                     effective.left = fromList.left;
-                if (pap.first == papOfStyle(istd).first)
+                if (!pap.hasFirst)
                     effective.first = fromList.first;
                 break;
             }
@@ -1102,7 +1134,21 @@ struct Reader {
         format.contextualSpacing = pap.contextual;
         format.pageBreakBefore = pap.pageBreakBefore || pageBreakNext;
         pageBreakNext = false;
-        format.tabs = base.tabs;
+        format.tabs.clear();
+        for (const auto &[position, tbd] : pap.tabs) {
+            if (position <= 0 || position > 2880 * 20 || format.tabs.size() >= 64)
+                continue;
+            if ((tbd & 7) > 2)
+                warn("Decimal and bar tab stops are shown as left tab stops.");
+            const auto jc = tbd & 7;
+            format.tabs.push_back({position / 20.0,
+                                   jc == 1   ? TabAlignment::Center
+                                   : jc == 2 ? TabAlignment::Right
+                                             : TabAlignment::Left,
+                                   (tbd >> 3 & 7) ? TabLeader::Dots : TabLeader::None});
+            if ((tbd >> 3 & 7) > 1)
+                warn("Tab leaders other than dots are shown as dots.");
+        }
         if (listLevel) {
             format.list = listLevel->second.numbered ? ListKind::Decimal : ListKind::Bullet;
             format.listId = listLevel->first;

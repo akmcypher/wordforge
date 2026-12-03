@@ -28,7 +28,7 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Html, "htm", "HTML document", true, true},
     {DocumentFormat::Mhtml, "mhtml", "MHTML archive", true, true},
     {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
-    {DocumentFormat::Doc, "doc", "Word 97-2003 document", false, true},
+    {DocumentFormat::Doc, "doc", "Word 97-2003 document", true, true},
     {DocumentFormat::Doc, "dot", "Word 97-2003 template", false, true},
 };
 
@@ -132,8 +132,9 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
     case DocumentFormat::Mhtml:
         return serializeMhtml(document);
     case DocumentFormat::Dotx:
-    case DocumentFormat::Ott:
     case DocumentFormat::Doc:
+        return serializeDoc(document);
+    case DocumentFormat::Ott:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");
