@@ -8,6 +8,12 @@ struct Glyph {
     std::size_t cluster;
     double x, y, advance;
 };
+// A straight line an equation draws (fraction bars, root signs), relative to the run's
+// origin on the baseline, y downwards.
+struct MathRule {
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0, width = 0.5;
+    bool operator==(const MathRule &) const = default;
+};
 struct GlyphRun {
     std::string fontPath;
     int faceIndex = 0;
@@ -20,6 +26,7 @@ struct GlyphRun {
     double baselineOffset = 0; // derived drawing offset, not a document font size change
     std::vector<Glyph> glyphs;
     std::optional<InlineImage> image;
+    std::vector<MathRule> rules; // drawn in the run's colour
     // The characters [start, end) as shaped (caps applied); a glyph's cluster less `start`
     // indexes it. The renderer passes it with the glyphs, so that PDF text (search, copy,
     // screen readers) reads "fi" rather than the ligature's own code point.

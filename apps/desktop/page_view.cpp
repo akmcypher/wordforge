@@ -452,6 +452,12 @@ void PageView::selectRange(Selection range) {
     moveCaret(range.focus, true);
     setFocus();
 }
+bool PageView::insertEquation(const Equation &equation) {
+    return change([&](Editor &candidate) { candidate.insertEquation(equation); });
+}
+bool PageView::setEquation(const Equation &equation) {
+    return change([&](Editor &candidate) { candidate.setEquation(equation); });
+}
 bool PageView::insertFootnote(const std::u16string &text, bool endnote) {
     return change([&](Editor &candidate) { candidate.insertFootnote(text, endnote); });
 }

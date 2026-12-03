@@ -247,6 +247,8 @@ void validateDocument(const Document &document, const Document *validated) {
                 throw std::invalid_argument("Empty tracked run");
             if (!run.link.empty())
                 validateLink(run.link);
+            if (const auto *equation = run.equation())
+                validateEquation(equation->linear);
             utf8(run.text());
             for (auto ch : run.text())
                 if (ch < 32 && ch != u'\t')

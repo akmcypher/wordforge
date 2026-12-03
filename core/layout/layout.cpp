@@ -773,9 +773,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     // The space ending the line hangs past the right edge (visibleWidth).
                     justify(line.shaped, text, fit, remaining);
                 }
-                line.x = lineLeft(start) + (paragraph.alignment == Alignment::Center ? remaining / 2
-                          : paragraph.alignment == Alignment::Right ? remaining
-                                                                    : 0);
+                // Word centres a display equation alone in its paragraph (left alignment is
+                // the default, which the equation's own justification overrides).
+                const bool displayEquation = paragraph.alignment == Alignment::Left &&
+                                             paragraph.runs.size() == 1 && paragraph.runs[0].equation() &&
+                                             paragraph.runs[0].equation()->display;
+                line.x = lineLeft(start) +
+                         (paragraph.alignment == Alignment::Center || displayEquation ? remaining / 2
+                          : paragraph.alignment == Alignment::Right                   ? remaining
+                                                                                      : 0);
                 if (start == 0 && !markerText.empty()) {
                     line.markerText = markerText;
                     line.marker = std::move(marker);

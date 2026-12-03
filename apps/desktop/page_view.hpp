@@ -77,6 +77,11 @@ class PageView : public QAbstractScrollArea {
         return editor_.selectedFootnote();
     }
     bool insertFootnote(const std::u16string &text, bool endnote = false);
+    std::optional<Equation> selectedEquation() const {
+        return editor_.selectedEquation();
+    }
+    bool insertEquation(const Equation &);
+    bool setEquation(const Equation &);
     bool selectedNoteIsEndnote() const;
     // The caret's section's page settings (size, margins, columns, header and footer).
     PageStyle sectionPage() const {

@@ -284,6 +284,61 @@ void footnoteDialog(PageView *view, QWidget *parent, std::optional<std::uint64_t
     else
         view->insertFootnote(value, endnote);
 }
+// An equation in Word's linear format; it is checked as it is typed. `editing`: change the
+// selected equation instead of inserting one.
+void equationDialog(PageView *view, QWidget *parent, bool editing) {
+    const auto existing = editing ? view->selectedEquation() : std::nullopt;
+    if (editing && !existing)
+        return;
+    QDialog dialog(parent);
+    dialog.setWindowTitle(editing ? "Edit equation" : "Insert equation");
+    dialog.setObjectName("equationDialog");
+    auto *form = new QFormLayout(&dialog);
+    auto *text = new QLineEdit;
+    text->setObjectName("equationText");
+    text->setAccessibleName("Equation in linear format");
+    text->setMaxLength(static_cast<int>(maxEquationLength));
+    text->setMinimumWidth(460);
+    text->setPlaceholderText(QString::fromUtf16(u"e.g. x=(-b±√(b^2-4ac))/2a"));
+    if (existing)
+        text->setText(QString::fromStdU16String(existing->linear));
+    form->addRow("Equation", text);
+    auto *display = new QCheckBox("On its own line (display equation)");
+    display->setObjectName("equationDisplay");
+    display->setChecked(existing && existing->display);
+    form->addRow(display);
+    auto *help = new QLabel(QString::fromUtf16(
+        u"a/b fraction, x^2 superscript, x_i subscript, \u221A(x) or \\sqrt(x) root, "
+        u"\\sum_(i=1)^n\u2592x_i sum, \u25A0(a&b@c&d) matrix, \\alpha Greek, \"text\" upright"));
+    help->setWordWrap(true);
+    form->addRow(help);
+    auto *status = new QLabel;
+    status->setObjectName("equationStatus");
+    form->addRow(status);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    const auto check = [=] {
+        QString problem;
+        try {
+            validateEquation(text->text().trimmed().toStdU16String());
+        } catch (const std::exception &error) {
+            problem = QString::fromUtf8(error.what());
+        }
+        status->setText(problem);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(problem.isEmpty());
+    };
+    QObject::connect(text, &QLineEdit::textChanged, &dialog, check);
+    check();
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const Equation equation{text->text().trimmed().toStdU16String(), display->isChecked()};
+    if (editing)
+        view->setEquation(equation);
+    else
+        view->insertEquation(equation);
+}
 // Insert or edit a link. With no selection it also asks for the text to show.
 void linkDialog(PageView *view, QWidget *parent) {
     const auto existing = view->linkAtCaret();
@@ -920,6 +975,11 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
            [this, view] { footnoteDialog(view, window_, std::nullopt, true); });
     get("endnote")->setIconText("Endnote");
     get("endnote")->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_D)); // as in Word
+    create("equation", "Equation…", "Insert", [this, view] { equationDialog(view, window_, false); })
+        ->setIconText("Equation");
+    get("equation")->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Equal)); // as in Word
+    create("editEquation", "Edit equation…", "Insert", [this, view] { equationDialog(view, window_, true); })
+        ->setIconText("Edit equation");
     create("editFootnote", "Edit footnote…", "Insert", [this, view] {
         if (const auto id = view->selectedFootnote())
             footnoteDialog(view, window_, id);
@@ -1110,6 +1170,7 @@ void Commands::sync() {
     get("pictureReplace")->setEnabled(pictureSelected);
     get("pictureCompress")->setEnabled(pictureSelected);
     get("editFootnote")->setEnabled(view_->selectedFootnote().has_value());
+    get("editEquation")->setEnabled(view_->selectedEquation().has_value());
     get("updateTableOfContents")->setEnabled(view_->hasTableOfContents());
     {
         bool laterBreak = false;

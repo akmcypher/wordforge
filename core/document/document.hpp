@@ -1,5 +1,6 @@
 #pragma once
 #include "core/document/lists.hpp"
+#include "core/document/math.hpp"
 #include "core/document/styles.hpp"
 #include <algorithm>
 #include <atomic>
@@ -97,6 +98,13 @@ struct NoteReference {
     bool endnote = false;  // listed at the end of the document, numbered i, ii, iii
     bool operator==(const NoteReference &) const = default;
 };
+// An equation in the text, kept as its linear form (see math.hpp). `display`: Word's display
+// equation, alone on its line and centred; otherwise inline with the text.
+struct Equation {
+    std::u16string linear;
+    bool display = false;
+    bool operator==(const Equation &) const = default;
+};
 class Run {
   public:
     Run(std::u16string text = {}, CharacterStyle style = {});
@@ -115,10 +123,13 @@ class Run {
     const std::u16string &text() const;
     const InlineImage *image() const;
     const NoteReference *note() const;
+    const Equation *equation() const;
     // An indivisible object (picture or footnote reference) occupying one U+FFFC.
     bool atom() const;
     static Run fromImage(InlineImage, CharacterStyle = {});
     static Run fromNote(NoteReference, CharacterStyle = {});
+    // Throws std::invalid_argument unless the linear form parses.
+    static Run fromEquation(Equation, CharacterStyle = {});
     Run slice(std::size_t start, std::size_t end) const;
     void appendText(const std::u16string &);
     bool operator==(const Run &) const = default;
@@ -126,7 +137,7 @@ class Run {
   private:
     friend class Editor;
     void setImage(InlineImage);
-    std::variant<TextContent, InlineImage, NoteReference> content_;
+    std::variant<TextContent, InlineImage, NoteReference, Equation> content_;
 };
 void validateImageResource(const ImageResource &);
 // Throws unless `target` is a usable link: at most 2048 bytes, no spaces or control
@@ -833,6 +844,12 @@ class Editor {
     std::uint64_t insertImage(std::shared_ptr<const ImageResource>, double width, double height,
                               const std::string &description = {});
     std::optional<InlineImage> selectedImage() const;
+    // Inserts an equation at the caret, replacing the selection.
+    void insertEquation(const Equation &);
+    // The selected equation, or the one next to the caret.
+    std::optional<Equation> selectedEquation() const;
+    // Replaces the selected equation (or the one next to the caret). Undoable.
+    void setEquation(const Equation &);
     // Inserts a footnote reference at the caret (replacing the selection) with `text`.
     std::uint64_t insertFootnote(const std::u16string &text, bool endnote = false);
     // A table of contents at the caret, in new paragraphs: one per Title, Heading 1 and

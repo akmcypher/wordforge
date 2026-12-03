@@ -18,6 +18,15 @@ const InlineImage *Run::image() const {
 const NoteReference *Run::note() const {
     return std::get_if<NoteReference>(&content_);
 }
+const Equation *Run::equation() const {
+    return std::get_if<Equation>(&content_);
+}
+Run Run::fromEquation(Equation equation, CharacterStyle style) {
+    validateEquation(equation.linear);
+    Run run({}, std::move(style));
+    run.content_ = std::move(equation);
+    return run;
+}
 bool Run::atom() const {
     return !std::holds_alternative<TextContent>(content_);
 }
@@ -60,7 +69,9 @@ void validateInlineImage(const InlineImage &image) {
             throw std::invalid_argument("Image description contains a control character");
 }
 namespace {
-std::optional<std::pair<std::size_t, std::size_t>> selected(const Editor &editor) {
+// The selected atom (or the one just before or after the caret) that `kind` accepts.
+template <typename Kind>
+std::optional<std::pair<std::size_t, std::size_t>> selectedAtom(const Editor &editor, Kind kind) {
     const auto start = std::min(editor.selection.anchor, editor.selection.focus);
     const auto end = std::max(editor.selection.anchor, editor.selection.focus);
     if (start.paragraph != end.paragraph || start.paragraph >= editor.document.paragraphs.size() ||
@@ -69,13 +80,19 @@ std::optional<std::pair<std::size_t, std::size_t>> selected(const Editor &editor
     std::size_t offset = 0;
     const auto &runs = editor.document.paragraphs[start.paragraph].runs;
     for (std::size_t index = 0; index < runs.size(); ++index) {
-        if (runs[index].image() &&
+        if (kind(runs[index]) &&
             ((start.offset == offset && (start == end || end.offset == offset + 1)) ||
              (start == end && start.offset == offset + 1)))
             return std::pair{start.paragraph, index};
         offset += runs[index].text().size();
     }
     return {};
+}
+std::optional<std::pair<std::size_t, std::size_t>> selected(const Editor &editor) {
+    return selectedAtom(editor, [](const Run &run) { return run.image() != nullptr; });
+}
+std::optional<std::pair<std::size_t, std::size_t>> selectedEquationRun(const Editor &editor) {
+    return selectedAtom(editor, [](const Run &run) { return run.equation() != nullptr; });
 }
 } // namespace
 Run Run::fromImage(InlineImage image, CharacterStyle style) {
@@ -317,6 +334,45 @@ std::uint64_t Editor::insertFootnote(const std::u16string &text, bool endnote) {
     else
         transact(command);
     return id;
+}
+void Editor::insertEquation(const Equation &equation) {
+    validateEquation(equation.linear);
+    auto command = [&](Editor &editor) {
+        auto run = Run::fromEquation(equation, editor.typingStyle);
+        editor.replace(u""); // the selection, as a tracked deletion when tracking
+        const auto start = editor.selection.focus;
+        editor.replaceRange(u"￼", editor.selection, &run);
+        const Position after{start.paragraph, start.offset + 1};
+        editor.selection = {after, after};
+    };
+    if (inTransaction_)
+        command(*this);
+    else
+        transact(command);
+}
+std::optional<Equation> Editor::selectedEquation() const {
+    const auto location = selectedEquationRun(*this);
+    if (!location)
+        return {};
+    return *document.paragraphs[location->first].runs[location->second].equation();
+}
+void Editor::setEquation(const Equation &equation) {
+    validateEquation(equation.linear);
+    auto command = [&](Editor &editor) {
+        const auto location = selectedEquationRun(editor);
+        if (!location)
+            throw std::invalid_argument("Select an equation first");
+        auto &paragraph = editor.document.paragraphs.edit(location->first);
+        auto &run = paragraph.runs[location->second];
+        if (*run.equation() == equation)
+            return;
+        run.content_ = equation;
+        paragraph.revision = editor.document.revision = ++editor.serial_;
+    };
+    if (inTransaction_)
+        command(*this);
+    else
+        transact(command);
 }
 std::optional<std::uint64_t> Editor::selectedFootnote() const {
     return noteAt(*this);
