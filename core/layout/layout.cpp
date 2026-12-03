@@ -191,17 +191,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
     // the previous composition's.
     {
         const auto &now = document.paragraphs;
-        std::size_t prefix = 0, suffix = 0;
-        while (prefix < paragraphs_.size() && prefix < count && now.shares(prefix, paragraphs_, prefix))
-            ++prefix;
-        while (suffix < paragraphs_.size() - prefix && suffix < count - prefix &&
-               now.shares(count - 1 - suffix, paragraphs_, paragraphs_.size() - 1 - suffix))
-            ++suffix;
+        const auto [prefix, suffix] = now.sharedSpan(paragraphs_);
         std::vector<Local> changed;
         changed.reserve(count - suffix - prefix);
         for (auto i = prefix; i < count - suffix; ++i) {
             const auto &p = now[i];
             Local local;
+            local.paragraph = &p;
             Key key;
             key.add(p.id).add(p.revision)
                 .add(static_cast<std::uint64_t>(p.list)).add(static_cast<std::uint64_t>(p.alignment))
@@ -283,16 +279,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             dropAfter[i] = i + 1 < count && locals_[i + 1].group == locals_[i].group;
         }
     auto spaceBefore = [&](std::size_t i) {
-        return dropBefore[i] ? 0.0 : document.paragraphs[i].spaceBefore;
+        return dropBefore[i] ? 0.0 : locals_[i].paragraph->spaceBefore;
     };
     auto spaceAfter = [&](std::size_t i) {
-        return dropAfter[i] ? 0.0 : document.paragraphs[i].spaceAfter;
+        return dropAfter[i] ? 0.0 : locals_[i].paragraph->spaceAfter;
     };
     // y already includes the preceding paragraph's space after. Word overlaps the
     // two margins, so only the excess of space before remains to be added.
     auto bodySpaceBefore = [&](std::size_t i) {
-        if (!i || document.paragraphs[i - 1].cell ||
-            document.paragraphs[i - 1].sectionBreak || document.paragraphs[i].pageBreakBefore)
+        if (!i || locals_[i - 1].paragraph->cell ||
+            locals_[i - 1].paragraph->sectionBreak || locals_[i].paragraph->pageBreakBefore)
             return spaceBefore(i);
         return std::max(0.0, spaceBefore(i) - spaceAfter(i - 1));
     };
@@ -324,7 +320,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         // Editing a header must therefore invalidate the entire table suffix.
         if (!headerRows.empty())
             for (std::size_t i = 0; i < count; ++i)
-                if (const auto &cell = document.paragraphs[i].cell) {
+                if (const auto &cell = locals_[i].paragraph->cell) {
                     const auto header = headerRows.find(cell->tableId);
                     if (header != headerRows.end() && cell->row < header->second) {
                         auto &key = tables.at(cell->tableId);
@@ -343,7 +339,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 key.add(found == tables.end() ? std::uint64_t{0} : found->second);
             }
             if (local.notes)
-                for (const auto &run : document.paragraphs[i].runs)
+                for (const auto &run : locals_[i].paragraph->runs)
                     if (const auto *note = run.note()) {
                         const auto found = notes.find(note->id);
                         key.add(found == notes.end() ? std::uint64_t{0} : found->second);
@@ -380,7 +376,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 --resume;
         };
         stepBack();
-        while (resume > 0 && document.paragraphs[resume - 1].keepWithNext) {
+        while (resume > 0 && locals_[resume - 1].paragraph->keepWithNext) {
             --resume;
             stepBack();
         }
@@ -849,15 +845,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
         }
         record(checkpoints[index]);
         ++result.composedParagraphs;
-        const auto &paragraph = document.paragraphs[index];
-        if (index && document.paragraphs[index - 1].sectionBreak) {
+        const auto &paragraph = *locals_[index].paragraph;
+        if (index && locals_[index - 1].paragraph->sectionBreak) {
             const auto &next = sectionAt(index);
             const bool sameSheet = next.width == page.width && next.height == page.height &&
                                    next.marginTop == page.marginTop &&
                                    next.marginBottom == page.marginBottom &&
                                    next.marginLeft == page.marginLeft &&
                                    next.marginRight == page.marginRight;
-            if (document.paragraphs[index - 1].sectionBreak->continuous && sameSheet) {
+            if (locals_[index - 1].paragraph->sectionBreak->continuous && sameSheet) {
                 // Continues on this page below the previous section's text.
                 y = std::max(y, sectionBottom);
                 useSection(next);
@@ -890,7 +886,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                     const auto &rectangle = result.cells[i];
                     if (rectangle.repeatedHeader)
                         continue;
-                    const auto &source = document.paragraphs[rectangle.firstParagraph].cell;
+                    const auto &source = locals_[rectangle.firstParagraph].paragraph->cell;
                     if (!source || source->tableId != table.id || source->row >= table.headerRows)
                         continue;
                     const auto *merge = table.mergeAt(source->row, source->column);
@@ -989,7 +985,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             std::map<std::size_t, std::size_t> firstNotes;
             auto end = index;
             for (; end < document.paragraphs.size(); ++end) {
-                const auto &p = document.paragraphs[end];
+                const auto &p = *locals_[end].paragraph;
                 if (!p.cell || p.cell->tableId != cell.tableId || p.cell->row >= groupEnd)
                     break;
                 const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
@@ -1143,7 +1139,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                             }
                             for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
                                 const auto &line = box.lines[i];
-                                for (auto &block : notesIn(document.paragraphs[line.paragraph],
+                                for (auto &block : notesIn(*locals_[line.paragraph].paragraph,
                                         firstNotes.at(line.paragraph), line.start, line.end)) {
                                     firstNoteTop = std::min(firstNoteTop,
                                         line.baseline - line.shaped.ascent - box.from);
@@ -1263,11 +1259,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             auto noteNumber = notesSoFar + 1;
             auto endnoteNumber = endnoteIds.size() + 1;
             for (auto k = index; k < document.paragraphs.size(); ++k) {
-                const auto &p = document.paragraphs[k];
+                const auto &p = *locals_[k].paragraph;
                 const bool follows = p.keepWithNext && !p.sectionBreak &&
                     k + 1 < document.paragraphs.size() &&
-                    !document.paragraphs[k + 1].cell &&
-                    !document.paragraphs[k + 1].pageBreakBefore;
+                    !locals_[k + 1].paragraph->cell &&
+                    !locals_[k + 1].paragraph->pageBreakBefore;
                 const auto &lines = measure(p, columnWidth, labels[k], noteNumber, endnoteNumber);
                 const bool whole = p.keepLines || follows;
                 const auto minimum = whole ? lines.size() :
@@ -1302,8 +1298,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
                 return fitsWritingArea(bodyHeight, noteHeight, before);
             };
             const bool startsChain = chainHasLink &&
-                (index == 0 || !document.paragraphs[index - 1].keepWithNext ||
-                 document.paragraphs[index - 1].sectionBreak);
+                (index == 0 || !locals_[index - 1].paragraph->keepWithNext ||
+                 locals_[index - 1].paragraph->sectionBreak);
             if ((startsChain && oversized) || (!fitsHere() && freshNeed <= availableHeight)) {
                 advance();
                 // A continuous section or notes already on this page can leave all
@@ -1439,9 +1435,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous) {
             // If all three lines cannot share this area with their kept heading, the
             // feasible heading + opening pair takes priority over widow control.
             if (n == 0 && reserve == 3 && !fits() && index &&
-                document.paragraphs[index - 1].keepWithNext &&
-                !document.paragraphs[index - 1].sectionBreak &&
-                !document.paragraphs[index - 1].cell && !paragraph.pageBreakBefore) {
+                locals_[index - 1].paragraph->keepWithNext &&
+                !locals_[index - 1].paragraph->sectionBreak &&
+                !locals_[index - 1].paragraph->cell && !paragraph.pageBreakBefore) {
                 const auto pair = reservation(n, 2);
                 if (fitsWritingArea(pair.first, pair.second))
                     std::tie(bodyHeight, noteHeight) = pair;

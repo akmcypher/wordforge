@@ -1,5 +1,20 @@
 # Performance evidence register
 
+## Incremental validation and chunked paragraphs (2026-12-03)
+
+`wordforge_transaction_benchmark --typing`, Windows ARM64 Release, one run per row; P50
+over 200–300 keystrokes typed mid-document. Anchors: that many comments, bookmarks and
+fields each.
+
+| Paragraphs | Anchors | Keystroke P50 ms before → after | Validation P50 ms before → after |
+|---:|---:|---|---|
+| 34,000 | 0 | 0.617 → 0.037 | 1.693 → 0.005 |
+| 340,000 | 0 | 6.083 → 0.067 | 22.579 → 0.014 |
+| 340,000 | 100 | 55.224 → 0.082 | 393.604 → 0.052 |
+
+Incremental layout at 36,000 paragraphs went from 3.6–4.2 ms to 4.2–5.2 ms. Evidence and
+the full distributions: `docs/evidence/2026-12-03-incremental-validation.md`.
+
 ## Incremental pagination (2026-11-23, Phase 2A)
 
 `wordforge_benchmark`, Windows ARM64 Release, one run; the edit is typing in the middle

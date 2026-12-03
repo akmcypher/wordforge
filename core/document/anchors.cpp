@@ -78,6 +78,31 @@ void validateCommentAuthor(const std::string &author) {
     if (author.size() > 256 || std::any_of(text.begin(), text.end(), [](auto ch) { return ch < 32; }))
         throw std::invalid_argument("Comment author must be at most 256 bytes without controls");
 }
+std::vector<Position> Document::anchorPositionsIn(std::size_t first, std::size_t last) const {
+    const auto all = anchors();
+    std::vector<Position> positions(all.size(), Position{std::string::npos, 0});
+    if (all.empty())
+        return positions;
+    std::unordered_map<std::uint64_t, std::size_t> indexes;
+    for (auto index = first; index <= last && index < paragraphs.size(); ++index)
+        indexes.emplace(paragraphs[index].id, index);
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> boundariesByParagraph;
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const auto *anchor = all[i];
+        const auto found = indexes.find(anchor->paragraphId);
+        if (found == indexes.end())
+            continue;
+        if (static_cast<unsigned>(anchor->affinity) > 1)
+            throw std::invalid_argument("Dangling or invalid bookmark anchor");
+        auto [cache, inserted] = boundariesByParagraph.try_emplace(anchor->paragraphId);
+        if (inserted)
+            cache->second = paragraphs[found->second].boundaries();
+        if (!std::binary_search(cache->second.begin(), cache->second.end(), anchor->offset))
+            throw std::invalid_argument("Bookmark anchor splits a grapheme");
+        positions[i] = {found->second, anchor->offset};
+    }
+    return positions;
+}
 std::vector<Position> Document::bookmarkPositions() const {
     const auto all = anchors();
     if (all.empty())
@@ -165,14 +190,17 @@ void Editor::remapBookmarks(const std::vector<Position> &previous, Position star
     const auto all = document.anchors();
     if (all.empty())
         return;
+    // Anchors outside the edited paragraphs keep their paragraph and offset; those that
+    // move land in the replacement, paragraphs start..insertedEnd.
     std::unordered_map<std::uint64_t, const Paragraph *> targets;
     std::unordered_map<std::uint64_t, std::vector<std::size_t>> boundariesByParagraph;
-    for (const auto &paragraph : document.paragraphs)
-        targets.emplace(paragraph.id, &paragraph);
+    for (auto index = start.paragraph; index <= insertedEnd.paragraph; ++index)
+        targets.emplace(document.paragraphs[index].id, &document.paragraphs[index]);
     for (std::size_t index = 0; index < all.size(); ++index) {
         auto &anchor = *all[index];
         const auto old = previous[index];
-        if (old < start || (old > end && old.paragraph != end.paragraph))
+        if (old.paragraph == std::string::npos || old < start ||
+            (old > end && old.paragraph != end.paragraph))
             continue;
         if (old >= start && old <= end) {
             const auto target = anchor.affinity == Affinity::Before ? start : insertedEnd;

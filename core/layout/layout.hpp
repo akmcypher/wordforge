@@ -126,6 +126,9 @@ class LayoutEngine {
         ListKind list{};
         std::uint8_t listLevel = 0;
         bool sectionBreak = false, cell = false, notes = false, contextual = false;
+        // The paragraph itself, kept alive by paragraphs_. Indexing the chunked paragraph
+        // list is slower than reading a vector, and pagination reads neighbours many times.
+        const Paragraph *paragraph = nullptr;
     };
     ParagraphList paragraphs_;
     std::vector<Local> locals_;

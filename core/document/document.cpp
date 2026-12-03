@@ -4,7 +4,9 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <unicode/ubrk.h>
 #include <unicode/ustring.h>
 #include <unordered_map>
@@ -84,10 +86,56 @@ void validateDocument(const Document &document, const Document *validated) {
         validatePreserved(*document.preserved);
     if (document.paragraphs.empty() || !document.nextId)
         throw std::invalid_argument("Document requires paragraphs and a valid allocator");
-    std::unordered_set<std::uint64_t> ids;
     validateStyles(document.styles);
+    // Paragraphs shared with an already validated document (with the same styles and no
+    // smaller allocator) passed the checks that depend on them alone. Only the paragraphs
+    // between the shared prefix and suffix (the middle) are checked again, and checks that
+    // join paragraphs with other parts look at the shared ones only when those parts lost
+    // something they could refer to.
+    const auto *old = validated && validated->styles == document.styles &&
+                              document.nextId >= validated->nextId
+                          ? validated
+                          : nullptr;
+    const auto &paragraphs = document.paragraphs;
+    const auto count = paragraphs.size();
+    std::size_t prefix = 0, suffix = 0;
+    if (old)
+        std::tie(prefix, suffix) = paragraphs.sharedSpan(old->paragraphs);
+    const auto middleEnd = count - suffix;
+    const auto oldMiddleEnd = old ? old->paragraphs.size() - suffix : 0;
+    // Identifiers the validated document gave to its middle paragraphs and other parts:
+    // none of them is the identifier of a shared paragraph.
+    std::unordered_set<std::uint64_t> oldKnown, oldMiddle, oldMiddleNotes;
+    bool middleCells = false;
+    if (old) {
+        for (auto i = prefix; i < oldMiddleEnd; ++i) {
+            const auto &paragraph = old->paragraphs[i];
+            oldMiddle.insert(paragraph.id);
+            middleCells = middleCells || paragraph.cell;
+            for (const auto &run : paragraph.runs)
+                if (const auto *note = run.note())
+                    oldMiddleNotes.insert(note->id);
+        }
+        oldKnown = oldMiddle;
+        for (const auto &table : old->tables)
+            oldKnown.insert(table.id);
+        for (const auto &[id, resource] : old->images)
+            oldKnown.insert(id);
+        for (const auto &note : old->footnotes)
+            oldKnown.insert(note.id);
+        for (const auto &revision : old->revisions)
+            oldKnown.insert(revision.id);
+        for (const auto &definition : old->lists)
+            oldKnown.insert(definition.id);
+        for (const auto &comment : old->comments)
+            oldKnown.insert(comment.id);
+        for (const auto &field : old->fields)
+            oldKnown.insert(field.id);
+        for (const auto &bookmark : old->bookmarks)
+            oldKnown.insert(bookmark.id);
+    }
+    std::unordered_set<std::uint64_t> ids, listIds, revisionIds, noteIds;
     std::unordered_map<std::string, ResolvedStyle> resolved;
-    validateTables(document);
     for (const auto &table : document.tables)
         if (!table.id || table.id >= document.nextId || !ids.insert(table.id).second)
             throw std::invalid_argument("Invalid table identifier");
@@ -105,6 +153,7 @@ void validateDocument(const Document &document, const Document *validated) {
     for (const auto &note : document.footnotes) {
         if (!note.id || note.id >= document.nextId || !ids.insert(note.id).second)
             throw std::invalid_argument("Invalid footnote identifier");
+        noteIds.insert(note.id);
         validateFootnoteText(note.text);
     }
     if (document.revisions.size() > 100000)
@@ -112,6 +161,7 @@ void validateDocument(const Document &document, const Document *validated) {
     for (const auto &revision : document.revisions) {
         if (!revision.id || revision.id >= document.nextId || !ids.insert(revision.id).second)
             throw std::invalid_argument("Invalid revision identifier");
+        revisionIds.insert(revision.id);
         validateCommentAuthor(revision.author);
         if (revision.date.size() > 64 || std::any_of(revision.date.begin(), revision.date.end(),
                         [](char c) { return c < 0x20 || c > 0x7e; }))
@@ -123,46 +173,53 @@ void validateDocument(const Document &document, const Document *validated) {
         validateListDefinition(definition);
         if (definition.id >= document.nextId || !ids.insert(definition.id).second)
             throw std::invalid_argument("Invalid list identifier");
+        listIds.insert(definition.id);
     }
+    // Shared paragraphs still refer to existing lists, pictures, revisions and footnotes
+    // when none of those the validated document had has gone. Their footnote references
+    // are then the old footnotes not referenced from the old middle.
     std::unordered_set<std::uint64_t> noteReferences;
-    // Paragraphs shared with an already validated document (with the same styles) passed
-    // the checks that depend on them alone; references to other parts are still checked.
-    const auto &paragraphs = document.paragraphs;
-    std::size_t prefix = 0, suffix = 0;
-    if (validated && validated->styles == document.styles) {
-        const auto &old = validated->paragraphs;
-        while (prefix < old.size() && prefix < paragraphs.size() &&
-               paragraphs.shares(prefix, old, prefix))
-            ++prefix;
-        while (suffix < old.size() - prefix && suffix < paragraphs.size() - prefix &&
-               paragraphs.shares(paragraphs.size() - 1 - suffix, old, old.size() - 1 - suffix))
-            ++suffix;
-    }
-    for (std::size_t index = 0; index < paragraphs.size(); ++index) {
-        const auto &paragraph = paragraphs[index];
-        if (!paragraph.id || paragraph.id >= document.nextId)
-            throw std::invalid_argument("Invalid or duplicate document node identifier");
-        if (index < prefix || index >= paragraphs.size() - suffix) {
-            // Shared paragraphs had distinct ids; they are checked against the rest below.
-            if (paragraph.listId && !document.list(paragraph.listId))
-                throw std::invalid_argument("Paragraph refers to a missing list");
-            for (const auto &run : paragraph.runs) {
-                if (const auto *image = run.image(); image && !document.images.contains(image->resourceId))
-                    throw std::invalid_argument("Missing image resource");
-                for (const auto mark : {run.inserted, run.deleted})
-                    if (mark && !document.findRevision(mark))
-                        throw std::invalid_argument("Tracked change without a revision");
-                if (const auto *note = run.note())
-                    if (!document.footnote(note->id) || !noteReferences.insert(note->id).second)
-                        throw std::invalid_argument(
-                            "Footnote reference without a unique footnote");
+    bool sharedReferencesHold = old != nullptr;
+    if (old) {
+        for (const auto &definition : old->lists)
+            sharedReferencesHold = sharedReferencesHold && listIds.contains(definition.id);
+        for (const auto &[id, resource] : old->images)
+            sharedReferencesHold = sharedReferencesHold && document.images.contains(id);
+        for (const auto &revision : old->revisions)
+            sharedReferencesHold = sharedReferencesHold && revisionIds.contains(revision.id);
+        for (const auto &note : old->footnotes)
+            if (!oldMiddleNotes.contains(note.id)) {
+                sharedReferencesHold = sharedReferencesHold && noteIds.contains(note.id);
+                noteReferences.insert(note.id);
             }
-            continue;
-        }
-        if (!ids.insert(paragraph.id).second)
-            throw std::invalid_argument("Invalid or duplicate document node identifier");
-        if (paragraph.listId && !document.list(paragraph.listId))
+        if (!sharedReferencesHold)
+            noteReferences.clear();
+    }
+    auto checkReferences = [&](const Paragraph &paragraph) {
+        if (paragraph.listId && !listIds.contains(paragraph.listId))
             throw std::invalid_argument("Paragraph refers to a missing list");
+        for (const auto &run : paragraph.runs) {
+            if (const auto *image = run.image(); image && !document.images.contains(image->resourceId))
+                throw std::invalid_argument("Missing image resource");
+            for (const auto mark : {run.inserted, run.deleted})
+                if (mark && !revisionIds.contains(mark))
+                    throw std::invalid_argument("Tracked change without a revision");
+            if (const auto *note = run.note())
+                if (!noteIds.contains(note->id) || !noteReferences.insert(note->id).second)
+                    throw std::invalid_argument("Footnote reference without a unique footnote");
+        }
+    };
+    // Positions of the middle's paragraphs by identifier (with a validated document).
+    std::unordered_map<std::uint64_t, std::size_t> middleIndex;
+    const auto first = old ? prefix : 0, last = old ? middleEnd : count;
+    for (auto index = first; index < last; ++index) {
+        const auto &paragraph = paragraphs[index];
+        if (!paragraph.id || paragraph.id >= document.nextId || !ids.insert(paragraph.id).second)
+            throw std::invalid_argument("Invalid or duplicate document node identifier");
+        if (old)
+            middleIndex.emplace(paragraph.id, index);
+        middleCells = middleCells || paragraph.cell;
+        checkReferences(paragraph);
         validateParagraphFormat(paragraph);
         if (paragraph.runs.empty())
             throw std::invalid_argument("Paragraph requires a text run");
@@ -184,72 +241,18 @@ void validateDocument(const Document &document, const Document *validated) {
                                                                run.characterStyle)) &
                  ~run.direct))
                 throw std::invalid_argument("Character formatting disagrees with its style");
-            if (const auto *image = run.image()) {
+            if (const auto *image = run.image())
                 validateInlineImage(*image);
-                if (!document.images.contains(image->resourceId))
-                    throw std::invalid_argument("Missing image resource");
-            }
-            for (const auto mark : {run.inserted, run.deleted})
-                if (mark && !document.findRevision(mark))
-                    throw std::invalid_argument("Tracked change without a revision");
             if (run.tracked() && run.text().empty())
                 throw std::invalid_argument("Empty tracked run");
             if (!run.link.empty())
                 validateLink(run.link);
-            if (const auto *note = run.note())
-                if (!document.footnote(note->id) || !noteReferences.insert(note->id).second)
-                    throw std::invalid_argument("Footnote reference without a unique footnote");
             utf8(run.text());
             for (auto ch : run.text())
                 if (ch < 32 && ch != u'\t')
                     throw std::invalid_argument("Invalid character in paragraph");
             validateCharacterStyle(run.style);
         }
-    }
-    if (noteReferences.size() != document.footnotes.size())
-        throw std::invalid_argument("A footnote has no reference in the text");
-    std::unordered_set<std::string> names;
-    if (!document.bookmarks.empty() || !document.comments.empty())
-        (void)document.bookmarkPositions();
-    if (document.comments.size() > 10000)
-        throw std::invalid_argument("Too many comments");
-    for (const auto &comment : document.comments) {
-        if (!comment.id || comment.id >= document.nextId || !ids.insert(comment.id).second)
-            throw std::invalid_argument("Invalid comment identifier");
-        validateCommentText(comment.text);
-        validateCommentAuthor(comment.author);
-        if (comment.date.size() > 64 || std::any_of(comment.date.begin(), comment.date.end(),
-                        [](char c) { return c < 0x20 || c > 0x7e; }))
-            throw std::invalid_argument("Invalid comment date");
-        const auto start = document.resolve(comment.start), end = document.resolve(comment.end);
-        if (!start || !end || *end < *start)
-            throw std::invalid_argument("Comment range is dangling or reversed");
-    }
-    if (document.fields.size() > 100000)
-        throw std::invalid_argument("Too many fields");
-    std::vector<std::pair<Position, Position>> fieldRanges;
-    for (const auto &field : document.fields) {
-        if (!field.id || field.id >= document.nextId || !ids.insert(field.id).second)
-            throw std::invalid_argument("Invalid field identifier");
-        validateFieldInstruction(field.instruction);
-        const auto start = document.resolve(field.start), end = document.resolve(field.end);
-        if (!start || !end || *end < *start)
-            throw std::invalid_argument("Field range is dangling or reversed");
-        fieldRanges.emplace_back(*start, *end);
-    }
-    // Fields nest or are apart; they never cross.
-    std::sort(fieldRanges.begin(), fieldRanges.end(), [](const auto &a, const auto &b) {
-        return a.first < b.first || (a.first == b.first && b.second < a.second);
-    });
-    std::vector<Position> open;
-    for (const auto &[start, end] : fieldRanges) {
-        while (!open.empty() && open.back() <= start && !(open.back() == start && start == end))
-            open.pop_back();
-        if (!open.empty() && open.back() < end)
-            throw std::invalid_argument("Fields overlap without nesting");
-        open.push_back(end);
-    }
-    for (const auto &paragraph : document.paragraphs)
         if (const auto &end = paragraph.sectionBreak) {
             PageStyle bands, none;
             bands.setBands(end->page);
@@ -257,24 +260,138 @@ void validateDocument(const Document &document, const Document *validated) {
                 throw std::invalid_argument("Invalid section break");
             validatePage(end->page);
         }
-    for (const auto &bookmark : document.bookmarks) {
+    }
+    if (old && !sharedReferencesHold)
+        for (std::size_t index = 0; index < count; ++index) {
+            if (index == prefix)
+                index = middleEnd;
+            if (index < count)
+                checkReferences(paragraphs[index]);
+        }
+    if (noteReferences.size() != document.footnotes.size())
+        throw std::invalid_argument("A footnote has no reference in the text");
+    // Table membership and order are unchanged when neither middle holds a cell, both hold
+    // a paragraph (so a table before them is still followed by a body paragraph) and the
+    // tables are the same.
+    if (!old || middleCells || prefix == middleEnd || prefix == oldMiddleEnd ||
+        document.tables != old->tables)
+        validateTables(document);
+    // Anchors. One in a shared paragraph that the validated document had unchanged keeps
+    // its place and its order with other such anchors; the rest are resolved, by the middle
+    // positions or, when needed, positions of every paragraph built once.
+    std::optional<std::unordered_map<std::uint64_t, std::size_t>> allIndex;
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> boundaries;
+    auto resolve = [&](const Anchor &anchor) -> std::optional<Position> {
+        if (static_cast<unsigned>(anchor.affinity) > 1)
+            return {};
+        auto found = middleIndex.find(anchor.paragraphId);
+        std::size_t index = 0;
+        if (found != middleIndex.end())
+            index = found->second;
+        else {
+            if (!allIndex) {
+                allIndex.emplace();
+                allIndex->reserve(count);
+                for (std::size_t i = 0; i < count; ++i)
+                    allIndex->emplace(paragraphs[i].id, i);
+            }
+            const auto any = allIndex->find(anchor.paragraphId);
+            if (any == allIndex->end())
+                return {};
+            index = any->second;
+        }
+        auto [cache, inserted] = boundaries.try_emplace(anchor.paragraphId);
+        if (inserted)
+            cache->second = paragraphs[index].boundaries();
+        if (!std::binary_search(cache->second.begin(), cache->second.end(), anchor.offset))
+            return {};
+        return Position{index, anchor.offset};
+    };
+    auto settled = [&](const Anchor &anchor) {
+        return old && !middleIndex.contains(anchor.paragraphId) &&
+               !oldMiddle.contains(anchor.paragraphId);
+    };
+    std::unordered_set<std::string> names;
+    if (document.comments.size() > 10000)
+        throw std::invalid_argument("Too many comments");
+    for (std::size_t i = 0; i < document.comments.size(); ++i) {
+        const auto &comment = document.comments[i];
+        if (!comment.id || comment.id >= document.nextId || !ids.insert(comment.id).second)
+            throw std::invalid_argument("Invalid comment identifier");
+        if (old && i < old->comments.size() && comment == old->comments[i] &&
+            settled(comment.start) && settled(comment.end))
+            continue;
+        validateCommentText(comment.text);
+        validateCommentAuthor(comment.author);
+        if (comment.date.size() > 64 || std::any_of(comment.date.begin(), comment.date.end(),
+                        [](char c) { return c < 0x20 || c > 0x7e; }))
+            throw std::invalid_argument("Invalid comment date");
+        const auto start = resolve(comment.start), end = resolve(comment.end);
+        if (!start || !end || *end < *start)
+            throw std::invalid_argument("Comment range is dangling or reversed");
+    }
+    if (document.fields.size() > 100000)
+        throw std::invalid_argument("Too many fields");
+    bool fieldsSettled = old && document.fields.size() == old->fields.size();
+    for (std::size_t i = 0; i < document.fields.size(); ++i) {
+        const auto &field = document.fields[i];
+        if (!field.id || field.id >= document.nextId || !ids.insert(field.id).second)
+            throw std::invalid_argument("Invalid field identifier");
+        fieldsSettled = fieldsSettled && field == old->fields[i] && settled(field.start) &&
+                        settled(field.end);
+    }
+    if (!fieldsSettled) {
+        std::vector<std::pair<Position, Position>> fieldRanges;
+        for (const auto &field : document.fields) {
+            validateFieldInstruction(field.instruction);
+            const auto start = resolve(field.start), end = resolve(field.end);
+            if (!start || !end || *end < *start)
+                throw std::invalid_argument("Field range is dangling or reversed");
+            fieldRanges.emplace_back(*start, *end);
+        }
+        // Fields nest or are apart; they never cross.
+        std::sort(fieldRanges.begin(), fieldRanges.end(), [](const auto &a, const auto &b) {
+            return a.first < b.first || (a.first == b.first && b.second < a.second);
+        });
+        std::vector<Position> open;
+        for (const auto &[start, end] : fieldRanges) {
+            while (!open.empty() && open.back() <= start && !(open.back() == start && start == end))
+                open.pop_back();
+            if (!open.empty() && open.back() < end)
+                throw std::invalid_argument("Fields overlap without nesting");
+            open.push_back(end);
+        }
+    }
+    for (std::size_t i = 0; i < document.bookmarks.size(); ++i) {
+        const auto &bookmark = document.bookmarks[i];
         validateBookmarkName(bookmark.name);
         if (!bookmark.id || bookmark.id >= document.nextId || !ids.insert(bookmark.id).second ||
             !names.insert(bookmark.name).second)
             throw std::invalid_argument("Invalid, duplicate or dangling bookmark");
+        if (old && i < old->bookmarks.size() && bookmark == old->bookmarks[i] &&
+            settled(bookmark.anchor) && (!bookmark.end || settled(*bookmark.end)))
+            continue;
+        const auto start = resolve(bookmark.anchor);
+        if (!start)
+            throw std::invalid_argument("Invalid, duplicate or dangling bookmark");
         if (bookmark.end) {
-            const auto start = document.resolve(bookmark.anchor),
-                       end = document.resolve(*bookmark.end);
-            if (!start || !end || *end < *start)
+            const auto end = resolve(*bookmark.end);
+            if (!end || *end < *start)
                 throw std::invalid_argument("Bookmark range is dangling or reversed");
         }
     }
-    for (std::size_t index = 0; index < paragraphs.size(); ++index) {
-        if (index == prefix)
-            index = paragraphs.size() - suffix;
-        if (index < paragraphs.size() && ids.contains(paragraphs[index].id))
-            throw std::invalid_argument("Invalid or duplicate document node identifier");
-    }
+    // Shared paragraphs had distinct identifiers. Nothing else can repeat one unless it
+    // takes an identifier below the validated allocator that the validated document did
+    // not give to its middle or another part.
+    if (old && std::any_of(ids.begin(), ids.end(), [&](std::uint64_t id) {
+            return id < old->nextId && !oldKnown.contains(id);
+        }))
+        for (std::size_t index = 0; index < count; ++index) {
+            if (index == prefix)
+                index = middleEnd;
+            if (index < count && ids.contains(paragraphs[index].id))
+                throw std::invalid_argument("Invalid or duplicate document node identifier");
+        }
 }
 void validateParagraphFormat(const ParagraphFormat &value) {
     double previous = -1;
@@ -626,12 +743,7 @@ ChangeSet Editor::transact(const std::function<void(Editor &)> &command) {
     // shared prefix and the shared suffix is compared.
     const auto &before = document.paragraphs;
     const auto &after = std::as_const(candidate.document.paragraphs);
-    std::size_t prefix = 0, suffix = 0;
-    while (prefix < before.size() && prefix < after.size() && after.shares(prefix, before, prefix))
-        ++prefix;
-    while (suffix < before.size() - prefix && suffix < after.size() - prefix &&
-           after.shares(after.size() - 1 - suffix, before, before.size() - 1 - suffix))
-        ++suffix;
+    const auto [prefix, suffix] = after.sharedSpan(before);
     std::unordered_map<std::uint64_t, const Paragraph *> previous;
     for (auto index = prefix; index < before.size() - suffix; ++index)
         previous.emplace(before[index].id, &before[index]);
@@ -725,7 +837,8 @@ void Editor::replaceRange(const std::u16string &input, Selection range, const Ru
                 "Selection crosses table cell boundaries; edit one cell or use table controls");
     if (start == end && text.empty())
         return;
-    const auto bookmarkPositions = document.bookmarkPositions();
+    // Anchors are kept by paragraph identity, so only those in the edited paragraphs move.
+    const auto bookmarkPositions = document.anchorPositionsIn(start.paragraph, end.paragraph);
     bool removedImage = false;
     if (start != end && (!document.images.empty() || !document.footnotes.empty()))
         for (auto index = start.paragraph; index <= end.paragraph; ++index) {

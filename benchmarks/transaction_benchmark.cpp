@@ -1,4 +1,5 @@
 #include "core/document/document.hpp"
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -27,9 +28,55 @@ double peakMiB() {
     return usage.ru_maxrss / 1024.0;
 #endif
 }
+// Typing distribution: `--typing <paragraphs> <keystrokes> <anchors>` types one character
+// per transaction into the middle of a document holding `anchors` comments, bookmarks and
+// fields each, and reports P50/P95/P99 of the edit and of its validation step.
+int typing(std::size_t paragraphs, std::size_t keystrokes, std::size_t anchors) {
+    wf::Document document;
+    document.paragraphs.clear();
+    for (std::size_t index = 0; index < paragraphs; ++index) {
+        wf::Paragraph paragraph(document.allocateId());
+        paragraph.runs = {{u"A short paragraph for model transaction measurement.", {}}};
+        document.paragraphs.push_back(std::move(paragraph));
+    }
+    for (std::size_t index = 0; index < anchors; ++index) {
+        const auto at = document.paragraphs[index * paragraphs / anchors].id;
+        const wf::Anchor start{at, 0, wf::Affinity::Before}, end{at, 7, wf::Affinity::After};
+        document.bookmarks.push_back({document.allocateId(), "mark_" + std::to_string(index), start});
+        document.comments.push_back({document.allocateId(), "Reviewer", "", u"Note", start, end});
+        document.fields.push_back({document.allocateId(), "PAGE", start, end});
+    }
+    wf::Editor editor;
+    editor.reset(std::move(document));
+    editor.selection = {{paragraphs / 2 + 1, 0}, {paragraphs / 2 + 1, 0}};
+    std::vector<double> edits, validations;
+    for (std::size_t i = 0; i < keystrokes; ++i) {
+        const auto before = editor.document;
+        auto begin = Clock::now();
+        editor.replace(u"x");
+        edits.push_back(elapsed(begin));
+        begin = Clock::now();
+        wf::validateDocument(editor.document, &before);
+        validations.push_back(elapsed(begin));
+    }
+    auto percentile = [](std::vector<double> values, double p) {
+        std::sort(values.begin(), values.end());
+        return values[std::min(values.size() - 1, static_cast<std::size_t>(p * values.size()))];
+    };
+    std::cout << "paragraphs,anchors,keystrokes,edit_p50_ms,edit_p95_ms,edit_p99_ms,"
+                 "validate_p50_ms,validate_p95_ms,validate_p99_ms,peak_mib\n"
+              << std::fixed << std::setprecision(3) << paragraphs << ',' << anchors << ','
+              << keystrokes << ',' << percentile(edits, 0.5) << ',' << percentile(edits, 0.95)
+              << ',' << percentile(edits, 0.99) << ',' << percentile(validations, 0.5) << ','
+              << percentile(validations, 0.95) << ',' << percentile(validations, 0.99) << ','
+              << peakMiB() << '\n';
+    return 0;
+}
 } // namespace
 int main(int argc, char **argv) {
     try {
+        if (argc > 4 && std::string(argv[1]) == "--typing")
+            return typing(std::stoul(argv[2]), std::stoul(argv[3]), std::stoul(argv[4]));
         if (argc > 1 && std::string(argv[1]) == "--tables") {
             wf::Document large;
             large.paragraphs.clear();
