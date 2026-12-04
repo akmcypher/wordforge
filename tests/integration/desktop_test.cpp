@@ -51,7 +51,9 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QtTest>
+#include <chrono>
 #include <filesystem>
+#include <thread>
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
@@ -92,6 +94,45 @@ class DesktopTest : public QObject {
             QCOMPARE(view.layout().lines[i].baseline, full.lines[i].baseline);
         }
         QCOMPARE(view.layout().furniture().size(), full.furniture().size());
+    }
+    void longDocumentsArePaginatedOnABackgroundThreadWhileEditing() {
+        std::u16string text;
+        for (int n = 0; n < 6000; ++n)
+            text += u"Paragraph " + QString::number(n).toStdU16String() +
+                    u" of a long document paginated on a background thread while it is edited.\n";
+        wf::Editor editor;
+        editor.replace(text);
+        wf::PageView view;
+        view.resize(800, 600);
+        view.setDocument(editor.document);
+        QVERIFY(!view.layout().complete);
+        QCoreApplication::processEvents(); // starts background pagination
+        const auto before = view.layout().completePages;
+        // Pagination continues while this thread handles no events at all.
+        const auto start = std::chrono::steady_clock::now();
+        while (view.backgroundSlices() < 2 &&
+               std::chrono::steady_clock::now() - start < std::chrono::seconds(30))
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        QVERIFY(view.backgroundSlices() >= 2);
+        QTRY_VERIFY_WITH_TIMEOUT(view.layout().completePages > before, 10000);
+        // Edits stop the background thread, continue from its latest slice and restart it.
+        for (int i = 0; i < 5; ++i) {
+            view.insertText("x");
+            QTest::qWait(20);
+        }
+        QVERIFY(view.document().paragraphs[0].text().starts_with(u"xxxxx"));
+        QTRY_VERIFY_WITH_TIMEOUT(view.layout().complete, 60000);
+        wf::Shaper shaper(wf::systemFontFiles());
+        wf::LayoutEngine engine(shaper);
+        const auto full = engine.compose(view.document());
+        QCOMPARE(view.layout().pageCount, full.pageCount);
+        QCOMPARE(view.layout().lines.size(), full.lines.size());
+        for (std::size_t i = 0; i < full.lines.size(); i += 89) {
+            QCOMPARE(view.layout().lines[i].paragraph, full.lines[i].paragraph);
+            QCOMPARE(view.layout().lines[i].page, full.lines[i].page);
+            QCOMPARE(view.layout().lines[i].baseline, full.lines[i].baseline);
+        }
+        QCOMPARE(view.layout().pageStamps.size(), full.pageCount);
     }
     void wordEditingRestrictionsOpenInReadOnlyView() {
         wf::Editor editor;

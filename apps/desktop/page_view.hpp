@@ -4,6 +4,11 @@
 #include <QDate>
 #include <QImage>
 #include <QTimer>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <unordered_map>
 #include <array>
 class QPrinter;
@@ -12,6 +17,11 @@ class PageView : public QAbstractScrollArea {
     Q_OBJECT
   public:
     explicit PageView(QWidget *parent = nullptr);
+    ~PageView() override;
+    // Pagination slices composed on the background thread so far (for tests).
+    std::size_t backgroundSlices() const {
+        return backgroundSlices_.load();
+    }
     const Document &document() const {
         return editor_.document;
     }
@@ -203,14 +213,38 @@ class PageView : public QAbstractScrollArea {
 
   private:
     Editor editor_;
+    // While background pagination runs, its thread alone uses the shaper and the engine.
+    // Everything else reaches them through shaper() and engine(), which stop it first.
     Shaper shaper_;
     LayoutEngine engine_;
+    Shaper &shaper() {
+        stopBackground();
+        return shaper_;
+    }
+    LayoutEngine &engine() {
+        stopBackground();
+        return engine_;
+    }
     PageRenderer renderer_;
     Layout layout_;
     QTimer blink_;
-    // Composes the rest of a long document in short slices between events, after the
-    // pages in view (see ComposeLimit). Each slice continues the current layout.
+    // Starts composing the rest of a long document, after the pages in view (see
+    // ComposeLimit), on a background thread. It continues a copy of the shown layout (which
+    // shares its unchanged chunks) for a copy of the document, and hands each slice back.
     QTimer pagination_;
+    struct Background {
+        std::thread thread;
+        std::atomic<bool> cancel{false};
+        std::mutex mutex; // guards the members below
+        std::optional<Layout> slice; // the latest slice not yet taken
+        std::optional<Layout> last;  // the engine's latest result, once the thread ends
+        std::exception_ptr error;
+        bool finished = false;
+    };
+    std::unique_ptr<Background> background_;
+    // Identifies the current background run; slices of an earlier run are ignored.
+    std::uint64_t backgroundRun_ = 0, backgroundRevision_ = 0;
+    std::atomic<std::size_t> backgroundSlices_{0};
     bool caretVisible_ = true;
     double zoom_ = 1;
     QString preedit_;
@@ -242,6 +276,13 @@ class PageView : public QAbstractScrollArea {
     // the current layout places them) and the selection's paragraphs of `editor`.
     ComposeLimit viewLimit(const Editor &editor, std::size_t pages = 0) const;
     void continuePagination();
+    // Takes the slices the background thread handed back for run `run`.
+    void takeBackgroundSlice(std::uint64_t run);
+    // Stops background pagination and continues from its latest result (for the same
+    // document as the shown layout), so the engine's latest result is the shown layout.
+    void stopBackground();
+    // Shows a layout continued from the shown one by pagination.
+    void showContinued(Layout &&);
     // What is in view: the first page shown, the widest page's width and each shown page's
     // stamp. Equal before and after a pagination slice means the view need not repaint;
     // empty when that cannot be known (a page without a stamp).

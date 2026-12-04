@@ -37,6 +37,7 @@
 #include <include/core/SkStream.h>
 #include <include/core/SkSurface.h>
 #include <stdexcept>
+#include <thread>
 namespace wf {
 namespace {
 sk_sp<SkSurface> wrapImage(QImage &image) {
@@ -140,7 +141,7 @@ void PageView::revealCaret() {
 void PageView::refresh(bool content) {
     displayCaret_ = editor_.selection.focus;
     if (preedit_.isEmpty())
-        layout_ = engine_.compose(editor_.document);
+        layout_ = engine().compose(editor_.document);
     else {
         Editor preview;
         preview.reset(editor_.document);
@@ -148,7 +149,7 @@ void PageView::refresh(bool content) {
         preview.typingStyle = editor_.typingStyle;
         preview.typingStyle.underline = true;
         preview.replace(preedit_.toStdU16String());
-        LayoutEngine previewEngine(shaper_);
+        LayoutEngine previewEngine(shaper());
         layout_ = previewEngine.compose(preview.document);
         displayCaret_ = preview.selection.focus;
     }
@@ -164,30 +165,127 @@ ComposeLimit PageView::viewLimit(const Editor &editor, std::size_t pages) const 
     // Two pages beyond those in view, so scrolling a little finds them composed.
     return {pages + 2, {}, std::max(selection.anchor.paragraph, selection.focus.paragraph)};
 }
+PageView::~PageView() {
+    if (background_) {
+        background_->cancel = true;
+        background_->thread.join();
+    }
+}
 void PageView::continuePagination() {
-    if (layout_.complete || !preedit_.isEmpty())
+    if (layout_.complete || !preedit_.isEmpty() || background_)
         return;
-    const auto before = pagesInView();
-    try {
-        // About one frame's work per slice; input and painting run in between.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
-        auto next = engine_.compose(editor_.document, std::move(layout_),
-                                    {0, [deadline] { return std::chrono::steady_clock::now() >= deadline; }});
-        renderer_.synchronize(next, false);
-        layout_ = std::move(next);
-    } catch (const std::exception &error) {
+    auto background = std::make_unique<Background>();
+    auto *state = background.get();
+    const auto run = ++backgroundRun_;
+    backgroundRevision_ = editor_.document.revision;
+    // Copies of the document and the layout, made here: both share their unchanged parts
+    // with the originals, which this thread may change (copying what it changes).
+    state->thread = std::thread([this, state, run, document = editor_.document,
+                                 layout = layout_]() mutable {
+        const auto handBack = [this, run] {
+            QMetaObject::invokeMethod(this, [this, run] { takeBackgroundSlice(run); },
+                                      Qt::QueuedConnection);
+        };
+        try {
+            while (!layout.complete && !state->cancel) {
+                // About ten slices a second; each costs the interface thread a copy of the
+                // layout (a pointer per chunk) and a renderer update.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                layout = engine_.compose(document, std::move(layout),
+                                         {0, [state, deadline] {
+                                              return state->cancel ||
+                                                     std::chrono::steady_clock::now() >= deadline;
+                                          }});
+                ++backgroundSlices_;
+                if (layout.complete || state->cancel)
+                    break;
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->slice = layout;
+                }
+                handBack();
+            }
+            std::lock_guard lock(state->mutex);
+            state->last = std::move(layout);
+        } catch (...) {
+            std::lock_guard lock(state->mutex);
+            state->error = std::current_exception();
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->finished = true;
+        }
+        handBack();
+    });
+    background_ = std::move(background);
+}
+void PageView::takeBackgroundSlice(std::uint64_t run) {
+    if (run != backgroundRun_ || !background_)
+        return; // from a run since stopped
+    std::optional<Layout> slice;
+    std::exception_ptr error;
+    bool finished = false;
+    {
+        std::lock_guard lock(background_->mutex);
+        finished = background_->finished;
+        if (finished) {
+            slice = std::move(background_->last);
+            error = background_->error;
+        } else {
+            slice = std::move(background_->slice);
+        }
+        background_->slice.reset();
+    }
+    if (finished) {
+        background_->thread.join();
+        background_.reset();
+    }
+    if (error) {
+        QString message = "Pagination failed";
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception &e) {
+            message = QString::fromUtf8(e.what());
+        } catch (...) {
+        }
         engine_.clear();
         refresh(false);
-        emit errorOccurred(QString::fromUtf8(error.what()));
+        emit errorOccurred(message);
         return;
     }
+    // Revision-checked: a slice is shown only for the document it was composed for.
+    if (slice && editor_.document.revision == backgroundRevision_ && preedit_.isEmpty())
+        showContinued(std::move(*slice));
+    if (!background_ && !layout_.complete)
+        pagination_.start();
+}
+void PageView::stopBackground() {
+    if (!background_)
+        return;
+    background_->cancel = true;
+    background_->thread.join();
+    ++backgroundRun_; // slices of this run still queued are ignored
+    auto last = std::move(background_->last);
+    const auto error = background_->error;
+    background_.reset();
+    if (error || !last) {
+        engine_.clear(); // its latest result is lost; the next composition is a full one
+        return;
+    }
+    if (editor_.document.revision == backgroundRevision_ && preedit_.isEmpty())
+        showContinued(std::move(*last));
+    if (!layout_.complete)
+        pagination_.start();
+}
+void PageView::showContinued(Layout &&next) {
+    const auto before = pagesInView();
+    renderer_.synchronize(next, false);
+    layout_ = std::move(next);
     // A slice adds pages after the complete ones; the view repaints only when it shows one.
     updateScrollbars();
     if (const auto after = pagesInView(); before.empty() || after != before)
         invalidateScene();
     emit layoutChanged();
-    if (!layout_.complete)
-        pagination_.start();
 }
 std::vector<std::uint64_t> PageView::pagesInView() const {
     if (!layout_.pageCount)
@@ -209,7 +307,7 @@ void PageView::composeThroughSelection() {
     if (layout_.complete || !preedit_.isEmpty() ||
         (!layout_.lines.empty() && layout_.lines.back().paragraph >= through))
         return;
-    auto next = engine_.compose(editor_.document, std::move(layout_), viewLimit(editor_, 1));
+    auto next = engine().compose(editor_.document, std::move(layout_), viewLimit(editor_, 1));
     renderer_.synchronize(next);
     layout_ = std::move(next);
     invalidateScene();
@@ -219,7 +317,7 @@ void PageView::present(bool content) {
     try {
         composeThroughSelection();
     } catch (const std::exception &error) {
-        engine_.clear();
+        engine().clear();
         refresh(false);
         emit errorOccurred(QString::fromUtf8(error.what()));
         return;
@@ -327,7 +425,7 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
         // Recomposes only around the change and, in a document still being paginated, only
         // as far as the view needs; the failure path below recomposes fully.
         const auto limit = viewLimit(candidate);
-        auto nextLayout = engine_.compose(candidate.document, std::move(layout_), limit);
+        auto nextLayout = engine().compose(candidate.document, std::move(layout_), limit);
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);
@@ -338,7 +436,7 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
         present(revision != editor_.document.revision);
         return true;
     } catch (const std::exception &error) {
-        engine_.clear();
+        engine().clear();
         refresh(false);
         emit errorOccurred(QString::fromUtf8(error.what()));
         return false;
@@ -351,7 +449,7 @@ void PageView::setDocument(Document d) {
         // The first screen of pages; the rest is composed between events.
         const auto screen = static_cast<std::size_t>(
             viewport()->height() / std::max(1.0, candidate.document.page.height * scale()));
-        auto nextLayout = engine_.compose(candidate.document, viewLimit(candidate, screen + 1));
+        auto nextLayout = engine().compose(candidate.document, viewLimit(candidate, screen + 1));
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);
@@ -363,12 +461,14 @@ void PageView::setDocument(Document d) {
         verticalScrollBar()->setValue(0);
         horizontalScrollBar()->setValue(0);
     } catch (...) {
-        engine_.clear();
+        engine().clear();
         refresh(false);
         throw;
     }
 }
 QStringList PageView::fontFamilies() const {
+    // The face list is fixed when the shaper is made, so this may run during background
+    // pagination.
     QStringList names;
     for (const auto &family : shaper_.families())
         names.push_back(QString::fromStdString(family));
@@ -626,16 +726,16 @@ Editor::PageOf pagesOf(Shaper &shaper, const Document &document) {
 bool PageView::insertTableOfContents() {
     return change([&](Editor &candidate) {
         candidate.transact([&](Editor &e) {
-            e.insertTableOfContents(pagesOf(shaper_, e.document));
+            e.insertTableOfContents(pagesOf(shaper(), e.document));
             // Again, now that the table itself moves the headings.
-            e.updateTablesOfContents(pagesOf(shaper_, e.document));
+            e.updateTablesOfContents(pagesOf(shaper(), e.document));
         });
     });
 }
 bool PageView::updateTablesOfContents() {
     return change([&](Editor &candidate) {
         candidate.transact(
-            [&](Editor &e) { e.updateTablesOfContents(pagesOf(shaper_, e.document)); });
+            [&](Editor &e) { e.updateTablesOfContents(pagesOf(shaper(), e.document)); });
     });
 }
 bool PageView::insertSectionBreak(bool continuous) {
@@ -1449,7 +1549,7 @@ void PageView::configurePrinter(QPrinter &printer) const {
                                       QMarginsF(0, 0, 0, 0), QPageLayout::Point));
 }
 void PageView::print(QPrinter &printer) {
-    const auto committed = engine_.compose(editor_.document);
+    const auto committed = engine().compose(editor_.document);
     PageRenderer renderer;
     renderer.synchronize(committed);
     const auto count = static_cast<int>(committed.pageCount);
@@ -1501,7 +1601,7 @@ void PageView::print(QPrinter &printer) {
 }
 void PageView::exportPdf(const QString &path) {
     // Export the committed scene; preedit text never enters persisted files.
-    const auto bytes = renderPdf(engine_.compose(editor_.document), editor_.document);
+    const auto bytes = renderPdf(engine().compose(editor_.document), editor_.document);
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
