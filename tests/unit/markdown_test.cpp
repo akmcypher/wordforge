@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "core/formats/markdown.hpp"
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 using namespace wf;
@@ -88,5 +90,82 @@ TEST(MarkdownFormat, RefusesLossyExportAndInvalidInput) {
     EXPECT_THROW(parseMarkdown("\xc0\xaf"), std::invalid_argument);
     EXPECT_THROW(parseMarkdown(std::string(65537, 'a')), std::invalid_argument);
     EXPECT_THROW(parseMarkdown(std::string(4 * 1024 * 1024 + 1, 'a')), std::invalid_argument);
+}
+
+TEST(MarkdownFormat, ImportsAndExportsNestedListsAndCode) {
+    const std::string source =
+        "Intro with `a ``tick`` b` inside.\n"
+        "\n"
+        "- Fruit\n"
+        "  - Apples\n"
+        "    1. Green\n"
+        "    2. Red\n"
+        "  - Pears\n"
+        "- Vegetables\n"
+        "\n"
+        "```cpp\n"
+        "int main() {\n"
+        "\n"
+        "    return 0;\n"
+        "}\n"
+        "```\n"
+        "\n"
+        "    indented code\n"
+        "\n"
+        "After\n";
+    const auto result = parseMarkdown(source);
+    ASSERT_EQ(result.warnings, std::vector<std::string>{"Markdown code block languages were omitted."});
+    const auto &doc = result.document;
+    ASSERT_EQ(doc.paragraphs.size(), 13u);
+    const auto &intro = doc.paragraphs[0].runs;
+    ASSERT_EQ(intro.size(), 3u);
+    EXPECT_EQ(intro[1].text(), u"a ``tick`` b");
+    EXPECT_EQ(intro[1].style.family, "Courier New");
+    const ListKind kinds[]{ListKind::Bullet, ListKind::Bullet, ListKind::Decimal, ListKind::Decimal,
+                           ListKind::Bullet, ListKind::Bullet};
+    const int levels[]{0, 1, 2, 2, 1, 0};
+    ListNumbering numbering(doc.lists);
+    std::vector<std::u16string> labels;
+    for (std::size_t i = 0; i < 6; ++i) {
+        const auto &p = doc.paragraphs[i + 1];
+        EXPECT_EQ(p.list, kinds[i]) << i;
+        EXPECT_EQ(p.listLevel, levels[i]) << i;
+        EXPECT_DOUBLE_EQ(p.indentLeft, 18.0 * levels[i]) << i;
+        EXPECT_EQ(p.listId, doc.paragraphs[1].listId);
+        labels.push_back(numbering.next(p.list, p.listId, p.listLevel, 0));
+    }
+    EXPECT_EQ(labels[2], u"i.");
+    EXPECT_EQ(labels[3], u"ii.");
+    const std::u16string code[]{u"int main() {", u"", u"    return 0;", u"}", u"indented code"};
+    for (std::size_t i = 0; i < 5; ++i) {
+        const auto &p = doc.paragraphs[i + 7];
+        EXPECT_EQ(p.text(), code[i]) << i;
+        EXPECT_EQ(p.runs.front().style.family, "Courier New") << i;
+        EXPECT_DOUBLE_EQ(p.spaceAfter, 0) << i;
+    }
+    EXPECT_EQ(doc.paragraphs[12].text(), u"After");
+    const auto exported = serializeMarkdown(doc);
+    EXPECT_EQ(exported,
+              "Intro with ```a ``tick`` b``` inside\\.\n"
+              "\n"
+              "- Fruit\n"
+              "  - Apples\n"
+              "    1. Green\n"
+              "    2. Red\n"
+              "  - Pears\n"
+              "- Vegetables\n"
+              "\n"
+              "```\n"
+              "int main() {\n"
+              "\n"
+              "    return 0;\n"
+              "}\n"
+              "indented code\n"
+              "```\n"
+              "\n"
+              "After\n");
+    const auto again = parseMarkdown(exported);
+    EXPECT_TRUE(again.warnings.empty());
+    EXPECT_EQ(serializeMarkdown(again.document), exported);
 }
 } // namespace
