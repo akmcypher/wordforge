@@ -1,0 +1,94 @@
+﻿{
+    "schema":  "word-readback/1",
+    "word":  "16.0.20625",
+    "paragraphs":  [
+                       {
+                           "text":  "Before / after",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Apples",
+                           "label":  "•",
+                           "level":  1,
+                           "type":  4,
+                           "left":  36,
+                           "first":  -36
+                       },
+                       {
+                           "text":  "Green apples",
+                           "label":  "◦",
+                           "level":  2,
+                           "type":  4,
+                           "left":  54,
+                           "first":  -36
+                       },
+                       {
+                           "text":  "Pears",
+                           "label":  "•",
+                           "level":  1,
+                           "type":  4,
+                           "left":  36,
+                           "first":  -36
+                       },
+                       {
+                           "text":  "Between",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Third step",
+                           "label":  "3.",
+                           "level":  1,
+                           "type":  4,
+                           "left":  36,
+                           "first":  -36
+                       },
+                       {
+                           "text":  "Its detail",
+                           "label":  "3.1.",
+                           "level":  2,
+                           "type":  4,
+                           "left":  54,
+                           "first":  -36
+                       },
+                       {
+                           "text":  "Noted\u0002\u0002",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Closing paragraph",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       }
+                   ],
+    "pictures":  [
+                     {
+                         "type":  3,
+                         "width":  60,
+                         "height":  30
+                     }
+                 ],
+    "footnotes":  [
+                      "A footnote in two lines\r"
+                  ],
+    "endnotes":  [
+                     "An endnote\r"
+                 ],
+    "tables":  [
+
+               ]
+}

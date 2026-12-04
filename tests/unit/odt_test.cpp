@@ -2,6 +2,9 @@
 #include "core/formats/document_file.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 #include <zip.h>
@@ -452,10 +455,9 @@ TEST(Odt, UsesChildFontReferenceAndReportsUnresolvedStyles) {
     EXPECT_TRUE(warns(imported, "could not be resolved"));
 }
 TEST(Odt, RefusesLossyExport) {
-    wf::Document list;
-    list.paragraphs.edit(0).list = wf::ListKind::Bullet;
-    list.paragraphs.edit(0).direct = wf::ListField;
-    EXPECT_THROW(wf::serializeOdt(list), std::runtime_error);
+    wf::Document equation;
+    equation.paragraphs.edit(0).runs = {wf::Run::fromEquation({u"x^2", false})};
+    EXPECT_THROW(wf::serializeOdt(equation), std::runtime_error);
 
     wf::Document page;
     page.page.columns = 2;
@@ -505,3 +507,107 @@ TEST(Odt, PartialUnderlineTypeOverridesDoubleAndCanDisableIt) {
     EXPECT_EQ(runs[2].style.underlineStyle, wf::UnderlineStyle::Single);
 }
 } // namespace
+
+namespace {
+// A document with Wordforge's own bullets (two levels), a numbered list definition whose second
+// level shows "1.2.", a picture from the Word-made RTF fixture and a footnote and an endnote.
+wf::Document listsPicturesAndNotes() {
+    std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" /
+                         "rtf-picture-word.rtf", std::ios::binary);
+    const std::string rtf{std::istreambuf_iterator<char>(in), {}};
+    auto document = wf::readDocumentFile(wf::DocumentFormat::Rtf, rtf).document;
+    wf::ListDefinition numbers;
+    numbers.id = document.allocateId();
+    for (std::size_t n = 0; n < wf::listLevels; ++n)
+        numbers.levels[n] = wf::builtinListLevel(wf::ListKind::Decimal, n);
+    numbers.levels[1] = {wf::NumberFormat::Decimal, u"%1.%2.", 1};
+    numbers.levels[0].start = 3;
+    document.lists.push_back(numbers);
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
+        document.paragraphs.edit(i).widowControl = false; // not written to ODT
+    const auto closing = document.paragraphs[1];
+    auto paragraph = [&](std::u16string text, wf::ListKind kind, std::uint64_t list, std::uint8_t level) {
+        auto p = closing;
+        p.id = document.allocateId();
+        p.runs = {{std::move(text), closing.runs.front().style}};
+        p.list = kind;
+        p.listId = list;
+        p.listLevel = level;
+        p.direct = wf::AllParagraphFields;
+        p.indentLeft = kind == wf::ListKind::None ? 0 : 18.0 * (level + 1);
+        p.indentFirstLine = kind == wf::ListKind::None ? 0 : -18;
+        return p;
+    };
+    document.paragraphs.pop_back();
+    document.paragraphs.push_back(paragraph(u"Apples", wf::ListKind::Bullet, 0, 0));
+    document.paragraphs.push_back(paragraph(u"Green apples", wf::ListKind::Bullet, 0, 1));
+    document.paragraphs.push_back(paragraph(u"Pears", wf::ListKind::Bullet, 0, 0));
+    document.paragraphs.push_back(paragraph(u"Between", wf::ListKind::None, 0, 0));
+    document.paragraphs.push_back(paragraph(u"Third step", wf::ListKind::Decimal, numbers.id, 0));
+    document.paragraphs.push_back(paragraph(u"Its detail", wf::ListKind::Decimal, numbers.id, 1));
+    auto noted = paragraph(u"Noted", wf::ListKind::None, 0, 0);
+    const auto footnote = document.allocateId(), endnote = document.allocateId();
+    document.footnotes.push_back({footnote, u"A footnote in two lines"});
+    document.footnotes.push_back({endnote, u"An endnote"});
+    noted.runs.push_back(wf::Run::fromNote({footnote, false}, noted.runs.front().style));
+    noted.runs.push_back(wf::Run::fromNote({endnote, true}, noted.runs.front().style));
+    document.paragraphs.push_back(std::move(noted));
+    document.paragraphs.push_back(closing);
+    wf::adoptStyles(document);
+    return document;
+}
+
+void expectListsPicturesAndNotes(const wf::Document &document) {
+    ASSERT_EQ(document.paragraphs.size(), 9u);
+    const auto &picture = document.paragraphs[0];
+    const auto image = std::ranges::find_if(picture.runs, [](const wf::Run &run) { return run.image() != nullptr; });
+    ASSERT_NE(image, picture.runs.end());
+    EXPECT_DOUBLE_EQ(image->image()->width, 60);
+    EXPECT_DOUBLE_EQ(image->image()->height, 30);
+    EXPECT_EQ(document.images.at(image->image()->resourceId)->pixelWidth, 40u);
+    const wf::ListKind kinds[]{wf::ListKind::None,    wf::ListKind::Bullet, wf::ListKind::Bullet,
+                               wf::ListKind::Bullet,  wf::ListKind::None,   wf::ListKind::Decimal,
+                               wf::ListKind::Decimal, wf::ListKind::None,   wf::ListKind::None};
+    const int levels[]{0, 0, 1, 0, 0, 0, 1, 0, 0};
+    wf::ListNumbering numbering(document.lists);
+    std::vector<std::u16string> labels;
+    for (std::size_t i = 0; i < 9; ++i) {
+        const auto &p = document.paragraphs[i];
+        EXPECT_EQ(p.list, kinds[i]) << i;
+        EXPECT_EQ(p.listLevel, levels[i]) << i;
+        labels.push_back(numbering.next(p.list, p.listId, p.listLevel, 0));
+        if (p.list != wf::ListKind::None) {
+            EXPECT_DOUBLE_EQ(p.indentLeft, 18.0 * (levels[i] + 1)) << i;
+            EXPECT_DOUBLE_EQ(p.indentFirstLine, -18) << i;
+        }
+    }
+    EXPECT_EQ(labels[1], u"\u2022");
+    EXPECT_EQ(labels[5], u"3.");
+    EXPECT_EQ(labels[6], u"3.1.");
+    ASSERT_EQ(document.footnotes.size(), 2u);
+    const auto &noted = document.paragraphs[7].runs;
+    ASSERT_EQ(noted.size(), 3u);
+    ASSERT_TRUE(noted[1].note() && noted[2].note());
+    EXPECT_FALSE(noted[1].note()->endnote);
+    EXPECT_TRUE(noted[2].note()->endnote);
+    const auto text = [&](const wf::Run &run) {
+        return std::ranges::find(document.footnotes, run.note()->id, &wf::Footnote::id)->text;
+    };
+    EXPECT_EQ(text(noted[1]), u"A footnote in two lines");
+    EXPECT_EQ(text(noted[2]), u"An endnote");
+}
+} // namespace
+
+TEST(Odt, ListsPicturesAndNotesRoundTrip) {
+    const auto document = listsPicturesAndNotes();
+    expectListsPicturesAndNotes(document);
+    const auto odt = wf::serializeOdt(document);
+    if (const char *out = std::getenv("WORDFORGE_ODT_EXPORT")) {
+        std::ofstream file(out, std::ios::binary);
+        file << odt;
+    }
+    const auto imported = wf::parseOdt(odt);
+    for (const auto &warning : imported.warnings)
+        ADD_FAILURE() << warning;
+    expectListsPicturesAndNotes(imported.document);
+}
