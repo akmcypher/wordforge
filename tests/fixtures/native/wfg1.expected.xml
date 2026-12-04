@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<wordforge version="2" nextId="3" width="612" height="792" margin="36">
+  <p id="1" align="1" after="6" preset="2" before="12" line="1.5" break="true">
+    <r family="DejaVu Serif" size="18" bold="true" italic="false" underline="false" color="4286609979" highlight="4294967040">old नमस्ते</r>
+  </p>
+  <p id="2" align="0" after="8" list="2" indent="18">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009">two</r>
+  </p>
+</wordforge>

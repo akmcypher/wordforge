@@ -140,7 +140,7 @@ if(BUILD_TESTING)
   add_test(NAME document COMMAND core_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
                               tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
-                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/forms_format_test.cpp tests/unit/wps_test.cpp tests/unit/malformed_input_test.cpp
+                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/forms_format_test.cpp tests/unit/wps_test.cpp tests/unit/malformed_input_test.cpp tests/unit/native_migration_test.cpp
                               tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats Qt6::Gui GTest::gtest_main)
   target_compile_definitions(format_tests PRIVATE WORDFORGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")

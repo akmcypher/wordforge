@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<wordforge version="5" nextId="8" width="595.27999999999997" height="841.88999999999999" margin="56.700000000000003">
+  <table id="3" rows="2" columns="2" />
+  <p id="1" align="0" after="8">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009">Before the table</r>
+  </p>
+  <p id="4" table="3" row="0" column="0" align="0" after="0">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009" />
+  </p>
+  <p id="5" table="3" row="0" column="1" align="0" after="0">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009" />
+  </p>
+  <p id="6" table="3" row="1" column="0" align="0" after="0">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009" />
+  </p>
+  <p id="7" table="3" row="1" column="1" align="0" after="0">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009" />
+  </p>
+  <p id="2" align="0" after="8">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009" />
+  </p>
+</wordforge>

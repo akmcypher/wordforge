@@ -1,0 +1,238 @@
+// Native documents of every version WFG1-25 keep opening the same way. Each version has a
+// frozen file in tests/fixtures/native (written once by the version's own rules and never
+// regenerated), and the current serialization of what it opens as is kept beside it. A
+// change to how an old version is read changes that serialization and fails here.
+//
+// To add version N: set WF_WRITE_NATIVE_FIXTURES to a directory, run
+// NativeMigration.WritesFixtures, and copy wfgN.wfg from it. To accept an intended change in
+// what old files open as (a new writer version, say), set WF_WRITE_NATIVE_EXPECTED=1 and
+// review the changed wfgN.expected.xml files.
+#include "core/formats/native.hpp"
+#include "core/formats/zip_package.hpp"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <string>
+using namespace wf;
+namespace {
+const std::filesystem::path fixtures = std::filesystem::path(WORDFORGE_FIXTURES) / "native";
+constexpr int newest = 25;
+std::string readFile(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+void writeFile(const std::filesystem::path &path, const std::string &bytes) {
+    std::ofstream file(path, std::ios::binary);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+// The XML of a native file in either transport.
+std::string xml(const std::string &bytes) {
+    return bytes.starts_with("PK") ? opc::read(bytes).at("document.xml") : bytes;
+}
+int version(const std::string &bytes) {
+    const auto text = xml(bytes);
+    const auto root = text.find("<wordforge");
+    const auto at = root == std::string::npos ? root : text.find("version=\"", root);
+    return at == std::string::npos ? 0 : std::stoi(text.substr(at + 9));
+}
+std::filesystem::path fixture(int n) {
+    // WFG1 predates this suite; its fixture is the one the v1 migration test uses.
+    return n == 1 ? fixtures.parent_path() / "legacy-v1.wfg"
+                  : fixtures / ("wfg" + std::to_string(n) + ".wfg");
+}
+Editor text(const std::u16string &content) {
+    Editor e;
+    e.replace(content);
+    return e;
+}
+// A document that needs exactly WFG version N (2-25): the feature that version added, and
+// nothing newer.
+std::map<int, std::function<Document()>> builders() {
+    std::map<int, std::function<Document()>> b;
+    b[2] = [] { return text(u"Plain text\nin two paragraphs").document; };
+    b[3] = [] {
+        auto e = text(u"A bookmarked place\nand more");
+        e.selection = {{1, 3}, {1, 3}};
+        e.addBookmark("place");
+        return e.document;
+    };
+    b[4] = [] {
+        Document d;
+        d.images.emplace(2, std::make_shared<const ImageResource>(ImageResource{
+                                4, 2, readFile(fixtures.parent_path() / "red-blue.png")}));
+        d.paragraphs.edit(0).runs = {{u"before ", {}}, Run::fromImage({2, 72, 36, "red and blue"}, {}),
+                                     {u" after", {}}};
+        d.nextId = 3;
+        return d;
+    };
+    b[5] = [] {
+        auto e = text(u"Before the table");
+        e.insertTable(2, 2);
+        return e.document;
+    };
+    b[6] = [] {
+        auto e = text(u"Styled text");
+        e.document.styles.find("Heading1")->character.size = 21;
+        return e.document;
+    };
+    b[7] = [] {
+        auto e = text(u"Character styled");
+        NamedCharacterStyle emphasis;
+        emphasis.id = "Strong";
+        emphasis.name = "Strong";
+        emphasis.character.bold = true;
+        e.document.styles.characterStyles.push_back(emphasis);
+        return e.document;
+    };
+    b[8] = [] {
+        auto e = text(u"With a header");
+        e.document.page.header = {u"Left", u"", u"Draft"};
+        e.document.page.footer = {u"", u"Page {PAGE} of {NUMPAGES}", u""};
+        return e.document;
+    };
+    b[9] = [] {
+        auto e = text(u"Noted text");
+        e.insertFootnote(u"A footnote");
+        return e.document;
+    };
+    b[10] = [] {
+        auto e = text(u"keep old text");
+        e.reviewer = "Reviewer";
+        e.reviewDate = "2026-12-04T10:00:00Z";
+        e.setTrackChanges(true);
+        e.selection = {{0, 5}, {0, 8}};
+        e.replace(u"new");
+        return e.document;
+    };
+    b[11] = [] {
+        auto e = text(u"Justified and indented text");
+        e.formatParagraph([](auto &p) {
+            p.indentFirstLine = 18;
+            p.alignment = Alignment::Justify;
+        });
+        return e.document;
+    };
+    b[12] = [] {
+        auto e = text(u"A link");
+        e.document.paragraphs.edit(0).runs.front().link = "https://example.com/";
+        return e.document;
+    };
+    b[13] = [] {
+        auto e = text(u"one two");
+        e.selection = {{0, 3}, {0, 3}};
+        e.insertSectionBreak(true);
+        return e.document;
+    };
+    b[14] = [] {
+        auto e = text(u"Name\tValue");
+        e.formatParagraph([](auto &p) { p.tabs = std::vector<TabStop>{{144, TabAlignment::Right}}; });
+        return e.document;
+    };
+    b[15] = [] {
+        auto e = text(u"Kept with the next\nNext");
+        e.selection = {{0, 0}, {0, 0}};
+        e.formatParagraph([](auto &p) { p.keepWithNext = true; });
+        return e.document;
+    };
+    b[16] = [] {
+        auto e = text(u"Widow controlled");
+        e.formatParagraph([](auto &p) { p.widowControl = true; });
+        return e.document;
+    };
+    b[17] = [] {
+        auto e = text(u"E=mc2");
+        e.selection = {{0, 4}, {0, 5}};
+        e.format([](auto &s) { s.baseline = TextBaseline::Superscript; });
+        return e.document;
+    };
+    b[18] = [] {
+        auto e = text(u"Contextual spacing");
+        e.formatParagraph([](auto &p) { p.contextualSpacing = true; });
+        return e.document;
+    };
+    b[19] = [] {
+        auto e = text(u"Odd and even");
+        e.document.page.differentOddEven = true;
+        e.document.page.evenHeader = {u"Even", u"", u""};
+        return e.document;
+    };
+    b[20] = [] {
+        auto e = text(u"Title page");
+        e.document.page.differentFirstPage = true;
+        e.document.page.firstHeader = {u"", u"Title", u""};
+        return e.document;
+    };
+    b[21] = [] {
+        auto e = text(u"Unequal margins");
+        e.document.page.marginLeft = 90;
+        return e.document;
+    };
+    b[22] = [] {
+        auto e = text(u"Table geometry");
+        e.insertTable(2, 2);
+        e.document.tables[0].minimumRowHeight = 30;
+        return e.document;
+    };
+    b[23] = [] {
+        auto e = text(u"Repeated header row");
+        e.insertTable(3, 2);
+        e.setTableHeaderRows(1);
+        return e.document;
+    };
+    b[24] = [] {
+        Document d;
+        d.paragraphs.edit(0).runs = {Run(u"area "), Run::fromEquation({u"πr^2", false}),
+                                     Run(u" units")};
+        return d;
+    };
+    b[25] = [] {
+        auto e = text(u"Read only");
+        e.document.protection = {ProtectionMode::ReadOnly, false, true};
+        return e.document;
+    };
+    return b;
+}
+} // namespace
+TEST(NativeMigration, WritesFixtures) {
+    const char *directory = std::getenv("WF_WRITE_NATIVE_FIXTURES");
+    if (!directory)
+        GTEST_SKIP() << "set WF_WRITE_NATIVE_FIXTURES to write new fixtures";
+    for (const auto &[n, build] : builders()) {
+        SCOPED_TRACE(testing::Message() << "WFG" << n);
+        const auto bytes = serializeNative(build());
+        ASSERT_EQ(version(bytes), n);
+        writeFile(std::filesystem::path(directory) / ("wfg" + std::to_string(n) + ".wfg"), bytes);
+    }
+}
+TEST(NativeMigration, EveryVersionOpensAsItAlwaysHas) {
+    const bool accept = std::getenv("WF_WRITE_NATIVE_EXPECTED") != nullptr;
+    for (int n = 1; n <= newest; ++n) {
+        SCOPED_TRACE(testing::Message() << "WFG" << n);
+        const auto bytes = readFile(fixture(n));
+        ASSERT_FALSE(bytes.empty()) << fixture(n);
+        ASSERT_EQ(version(bytes), n);
+        const auto document = parseNative(bytes);
+        EXPECT_NO_THROW(validateDocument(document));
+        // What it opens as, in the current format.
+        const auto saved = serializeNative(document);
+        const auto current = xml(saved);
+        const auto expectedPath = fixtures / ("wfg" + std::to_string(n) + ".expected.xml");
+        if (accept)
+            writeFile(expectedPath, current);
+        EXPECT_EQ(current, readFile(expectedPath));
+        // Saving keeps the oldest version that holds it (WFG1 becomes WFG2), and reopening
+        // the saved file changes nothing.
+        EXPECT_EQ(version(saved), std::max(n, 2));
+        EXPECT_EQ(xml(serializeNative(parseNative(saved))), current);
+    }
+}
+TEST(NativeMigration, NewerVersionsAreRefused) {
+    auto bytes = readFile(fixture(2));
+    bytes.replace(bytes.find("version=\"2\""), 11, "version=\"" + std::to_string(newest + 1) + "\"");
+    EXPECT_THROW(parseNative(bytes), std::runtime_error);
+}

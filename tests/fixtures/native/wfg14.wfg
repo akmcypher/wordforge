@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<wordforge version="14" nextId="2" width="595.27999999999997" height="841.88999999999999" margin="56.700000000000003">
+  <style id="Normal" name="Normal" />
+  <style id="Title" name="Title" basedOn="Normal" next="Normal" before="0" after="6" line="1" size="28" />
+  <style id="Heading1" name="Heading 1" basedOn="Normal" next="Normal" before="12" after="6" line="1" size="20" bold="true" color="4279786173" />
+  <style id="Heading2" name="Heading 2" basedOn="Heading1" next="Normal" size="16" />
+  <p id="1" align="0" after="8" direct="64" tabs="144/2/0 ">
+    <r family="Arial" size="12" bold="false" italic="false" underline="false" color="4280297009">Name	Value</r>
+  </p>
+</wordforge>
