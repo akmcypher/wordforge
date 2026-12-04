@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## Compact layout and renderer memory (2026-12-04)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, three alternating runs per build on
+a quiet machine. Peak working set: 420.1–421.1 → 318.7–318.8 MiB at 32,000 paragraphs
+(1,067 pages), 1,492.5–1,581.8 → 1,012.6–1,013.0 MiB at 160,000 (5,334 pages) and
+2,238.5–2,528.9 → 1,931.1–1,961.4 MiB at 300,000 (10,000 pages). Timings are unchanged:
+whole-document pagination 3.5, 18 and 37 s, keystroke P50 2.2, 4.2 and 5.6 ms. Evidence:
+`docs/evidence/2026-12-04-compact-layout-memory.md`.
+
 ## Long documents, 1,000 to 10,000 pages (2026-12-04)
 
 `wordforge_desktop_benchmark --long <paragraphs> 100`, five alternating runs per build;

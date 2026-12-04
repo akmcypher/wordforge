@@ -422,7 +422,7 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
                     run.ascent = box.ascent;
                     run.descent = box.descent;
                     for (auto &glyph : run.glyphs)
-                        glyph.cluster = span.begin;
+                        glyph.cluster = static_cast<std::uint32_t>(span.begin);
                 }
                 box.runs.back().width = box.width;
                 result.width += box.width;
@@ -450,7 +450,7 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
                     run.rtl = rtl;
                     run.x = result.width;
                     for (auto &glyph : run.glyphs) {
-                        glyph.cluster = span.begin;
+                        glyph.cluster = static_cast<std::uint32_t>(span.begin);
                         glyph.y -= raise;
                     }
                     run.ascent = mark.ascent + raise;
@@ -614,7 +614,7 @@ ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::siz
                         for (auto glyph : dot.runs[0].glyphs) {
                             glyph.x += at;
                             glyph.y += run.baselineOffset;
-                            glyph.cluster = run.start;
+                            glyph.cluster = static_cast<std::uint32_t>(run.start);
                             run.glyphs.push_back(glyph);
                         }
                 }
