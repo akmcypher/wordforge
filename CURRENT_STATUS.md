@@ -65,6 +65,17 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   JPEG pictures now open and save too, and Word read them back; notes, fields
   and floating pictures remain unsupported. See
   `docs/evidence/2026-12-04-rtf.md`.
+- ODT: lists (with levels and Word-style indents), inline PNG pictures, and
+  footnotes and endnotes as one-line plain text now open and save. Word
+  16.0.20625 read back the labels, picture size and notes. See
+  `docs/evidence/2026-12-04-odt.md`.
+- Markdown: nested lists (mixed bullets and numbers, nine levels), inline code
+  and fenced or indented code blocks now open and save. See
+  `docs/evidence/2026-12-04-markdown.md`.
+- HTML and MHTML: tables open and save as editable tables with merged cells,
+  heading rows and column widths; nested tables are kept as text, and borders
+  and shading are not saved. Word 16.0.20625 read an exported table back. See
+  `docs/evidence/2026-12-04-html-tables.md`.
 - WPS: Microsoft Works documents (Works 2 for DOS to Works 9) open as editable
   copies through libwps, keeping text, formatting, lists and page setup;
   omitted parts are named in the import warning. Kingsoft `.wps` files are

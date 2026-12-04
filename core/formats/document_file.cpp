@@ -73,8 +73,9 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     }
     case DocumentFormat::Html:
         return {parseHtml(bytes),
-                {"HTML imports an editable copy of supported text and formatting. Tables, images, "
-                 "local or internal links, and unsupported styles may be omitted or simplified."},
+                {"HTML imports an editable copy of supported text, formatting and tables. Images, "
+                 "nested tables, table borders, local or internal links, and unsupported styles "
+                 "may be omitted or simplified."},
                 {}};
     case DocumentFormat::Mhtml:
         return {parseMhtml(bytes),
