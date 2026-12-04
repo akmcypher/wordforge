@@ -3,9 +3,10 @@
 #include <memory>
 
 namespace wf {
+// 32 bytes: one per glyph of the whole layout, so its size matters for long documents.
 struct Glyph {
     std::uint16_t id;
-    std::size_t cluster;
+    std::uint32_t cluster; // a character offset in the paragraph
     double x, y, advance;
 };
 // A straight line an equation draws (fraction bars, root signs), relative to the run's

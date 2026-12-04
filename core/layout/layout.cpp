@@ -65,14 +65,17 @@ void justify(ShapedLine &line, const std::u16string &text, std::size_t end, doub
     }
     line.width += extra;
 }
+void addStop(Line &line, std::size_t offset, double x) {
+    line.caretStops.push_back({static_cast<std::uint32_t>(offset), static_cast<float>(x)});
+}
 void stops(Line &line, const std::vector<std::size_t> &paragraphBoundaries) {
     struct Cluster {
         double left = std::numeric_limits<double>::max(), right = 0;
     };
     for (const auto &run : line.shaped.runs) {
         if (run.glyphs.empty() || run.tab) {
-            line.caretStops.emplace_back(run.start, run.x + (run.rtl ? run.width : 0));
-            line.caretStops.emplace_back(run.end, run.x + (run.rtl ? 0 : run.width));
+            addStop(line, run.start, run.x + (run.rtl ? run.width : 0));
+            addStop(line, run.end, run.x + (run.rtl ? 0 : run.width));
             continue;
         }
         std::map<std::size_t, Cluster> clusters;
@@ -94,14 +97,13 @@ void stops(Line &line, const std::vector<std::size_t> &paragraphBoundaries) {
                 auto fraction = static_cast<double>(n) / (boundaries.size() - 1);
                 if (run.rtl)
                     fraction = 1 - fraction;
-                line.caretStops.emplace_back(boundaries[n],
-                                             it->second.left +
-                                                 fraction * (it->second.right - it->second.left));
+                addStop(line, boundaries[n],
+                        it->second.left + fraction * (it->second.right - it->second.left));
             }
         }
     }
     if (line.caretStops.empty())
-        line.caretStops.emplace_back(line.start, 0);
+        addStop(line, line.start, 0);
 }
 } // namespace
 namespace {

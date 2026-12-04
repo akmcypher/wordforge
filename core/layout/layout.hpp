@@ -4,6 +4,12 @@
 #include <unordered_map>
 namespace wf {
 constexpr std::size_t noBox = static_cast<std::size_t>(-1);
+// A caret position in a line: a character offset in the paragraph and its x from the
+// line's x. Two per character, so it is kept small (8 bytes) for long documents.
+struct CaretStop {
+    std::uint32_t offset = 0;
+    float x = 0;
+};
 struct Line {
     std::size_t paragraph = 0, start = 0, end = 0, page = 0;
     std::size_t box = noBox; // index into Layout::cells for table text
@@ -12,7 +18,7 @@ struct Line {
     ShapedLine marker;
     std::u16string markerText;
     double markerX = 0;
-    std::vector<std::pair<std::size_t, double>> caretStops;
+    std::vector<CaretStop> caretStops;
 };
 struct CellRectangle {
     double x, y, width, height;

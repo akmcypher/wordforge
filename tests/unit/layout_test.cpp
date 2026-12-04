@@ -1838,3 +1838,10 @@ TEST(Spacing, MergedCellKeepsOverlappedGapsAndIgnoresCoveredEmptyCells) {
                 last.baseline - last.shaped.ascent - layout.cells[0].y +
                 last.height + 8 + 4, 0.01);
 }
+// One of each per glyph and two caret stops per character of the whole layout: their
+// size sets most of a long document's memory.
+TEST(Layout, GlyphsAndCaretStopsStayCompact) {
+    static_assert(sizeof(Glyph) <= 32);
+    static_assert(sizeof(CaretStop) <= 8);
+    SUCCEED();
+}

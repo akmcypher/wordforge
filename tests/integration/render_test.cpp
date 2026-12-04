@@ -571,3 +571,23 @@ TEST(Rendering, PicturesStayWithinTheirBudgetAndEvictedPagesRenderTheSame) {
         EXPECT_EQ(pixels(bounded, page), pixels(unbounded, page)) << "page " << page;
     EXPECT_LE(bounded.pictureBytes(), 2 * budget);
 }
+// A text page's picture refers to text blobs that SkPicture::approximateBytesUsed leaves
+// out; the reported size includes them, or the picture budget would not hold for text.
+TEST(Rendering, TextPictureSizesIncludeTheirGlyphs) {
+    std::u16string text;
+    for (int n = 0; n < 200; ++n)
+        text += (n ? u"\n" : u"") + std::u16string(u"Paragraph text that fills a line or so of the page.");
+    Editor editor;
+    editor.replace(text);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    std::size_t glyphs = 0;
+    for (const auto &line : layout.lines)
+        for (const auto &run : line.shaped.runs)
+            glyphs += run.glyphs.size();
+    PageRenderer renderer;
+    renderer.synchronize(layout);
+    // At least each glyph's id, position and cluster.
+    EXPECT_GE(renderer.pictureBytes(), glyphs * 14);
+}

@@ -74,8 +74,8 @@ PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
             if (bookmark->page != noBox && bookmark->position != start)
                 continue;
             const auto stop = std::ranges::find(line.caretStops, bookmark->position.offset,
-                                                &std::pair<std::size_t, double>::first);
-            const auto x = line.x + (stop == line.caretStops.end() ? 0 : stop->second);
+                                                &CaretStop::offset);
+            const auto x = line.x + (stop == line.caretStops.end() ? 0 : stop->x);
             auto y = line.baseline - line.shaped.ascent;
             if (line.box != noBox && layout.cells[line.box].clipContent) {
                 const auto &cell = layout.cells[line.box];

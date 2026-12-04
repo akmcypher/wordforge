@@ -24,6 +24,12 @@
 #endif
 namespace wf {
 namespace {
+// Identifies a page's drawn content; equal digests are taken to mean equal pages.
+struct PageDigest {
+    std::uint64_t low = 0, high = 0;
+    bool set = false; // false: no content known (or already taken by another page)
+    bool operator==(const PageDigest &) const = default;
+};
 std::span<const Line> pageLines(const std::vector<Line> &lines, std::size_t page) {
     auto first =
         std::lower_bound(lines.begin(), lines.end(), page,
@@ -35,6 +41,52 @@ std::span<const Line> pageLines(const std::vector<Line> &lines, std::size_t page
 }
 template <class T> void keyValue(std::string &key, const T &value) {
     key.append(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+// A 128-bit hash of a page's content key: MurmurHash3 x64-128 (public domain, Austin
+// Appleby) with fixed, distinct seeds for its two halves. Keeping
+// this digest instead of the key itself, which holds every glyph of the page, saves a copy
+// of the whole layout (about 800 MiB at 10,000 pages of text).
+PageDigest digest(const std::string &key) {
+    const auto rotl = [](std::uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
+    const auto mix = [](std::uint64_t k) {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        return k ^ (k >> 33);
+    };
+    const auto *data = reinterpret_cast<const unsigned char *>(key.data());
+    const auto length = key.size();
+    const auto blocks = length / 16;
+    constexpr std::uint64_t c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
+    std::uint64_t h1 = 0x9e3779b97f4a7c15ULL, h2 = 0x6a09e667f3bcc909ULL; // fixed seeds
+    const auto load = [&](std::size_t at, std::size_t count) {
+        std::uint64_t value = 0;
+        for (std::size_t i = count; i-- > 0;)
+            value = (value << 8) | data[at + i];
+        return value;
+    };
+    for (std::size_t i = 0; i < blocks; ++i) {
+        auto k1 = load(i * 16, 8), k2 = load(i * 16 + 8, 8);
+        k1 *= c1, k1 = rotl(k1, 31), k1 *= c2, h1 ^= k1;
+        h1 = rotl(h1, 27), h1 += h2, h1 = h1 * 5 + 0x52dce729;
+        k2 *= c2, k2 = rotl(k2, 33), k2 *= c1, h2 ^= k2;
+        h2 = rotl(h2, 31), h2 += h1, h2 = h2 * 5 + 0x38495ab5;
+    }
+    const auto tail = blocks * 16, rest = length - tail;
+    if (rest > 8) {
+        auto k2 = load(tail + 8, rest - 8);
+        k2 *= c2, k2 = rotl(k2, 33), k2 *= c1, h2 ^= k2;
+    }
+    if (rest) {
+        auto k1 = load(tail, std::min<std::size_t>(rest, 8));
+        k1 *= c1, k1 = rotl(k1, 31), k1 *= c2, h1 ^= k1;
+    }
+    h1 ^= length, h2 ^= length;
+    h1 += h2, h2 += h1;
+    h1 = mix(h1), h2 = mix(h2);
+    h1 += h2, h2 += h1;
+    return {h1, h2, true};
 }
 std::size_t textCluster(const GlyphRun &run, const Glyph &glyph) {
     return glyph.cluster >= run.start && glyph.cluster - run.start < run.text.size()
@@ -223,7 +275,7 @@ std::string pageKey(const Layout &layout, std::size_t page) {
 } // namespace
 struct PageRenderer::Impl {
     struct Page {
-        std::string key;
+        PageDigest key;
         sk_sp<SkPicture> picture; // null until recorded, or after eviction
         std::uint64_t stamp = 0;
         std::size_t bytes = 0;    // the picture's approximate size
@@ -232,10 +284,17 @@ struct PageRenderer::Impl {
     std::vector<Page> pages;
     std::size_t budget = defaultPictureBudget, bytes = 0;
     std::uint64_t uses = 0;
-    sk_sp<SkPicture> record(const Layout &, std::size_t page);
-    void keep(Page &page, sk_sp<SkPicture> picture) {
-        page.picture = std::move(picture);
-        page.bytes = page.picture->approximateBytesUsed();
+    // A recorded page and its approximate size. SkPicture::approximateBytesUsed leaves out
+    // the text blobs it refers to, most of a text page's memory, so those are estimated
+    // from their glyphs and text and added.
+    struct Recording {
+        sk_sp<SkPicture> picture;
+        std::size_t bytes = 0;
+    };
+    Recording record(const Layout &, std::size_t page);
+    void keep(Page &page, Recording recording) {
+        page.picture = std::move(recording.picture);
+        page.bytes = recording.bytes;
         page.used = ++uses;
         bytes += page.bytes;
     }
@@ -312,7 +371,9 @@ PageRenderer::PageRenderer(std::size_t pictureBudget) : impl_(std::make_unique<I
     impl_->budget = pictureBudget;
 }
 PageRenderer::~PageRenderer() = default;
-sk_sp<SkPicture> PageRenderer::Impl::record(const Layout &layout, std::size_t page) {
+PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
+                                                         std::size_t page) {
+    std::size_t textBytes = 0;
     SkPictureRecorder recorder;
     auto *canvas = recorder.beginRecording(static_cast<float>(layout.pageStyle(page).width),
                                            static_cast<float>(layout.pageStyle(page).height));
@@ -456,6 +517,9 @@ sk_sp<SkPicture> PageRenderer::Impl::record(const Layout &layout, std::size_t pa
             }
             const SkPoint origin =
                 SkPoint::Make(static_cast<float>(x), static_cast<float>(line.baseline));
+            // Glyph ids, positions and clusters, the UTF-8 text and the blob's own records.
+            textBytes += glyphs.size() * (sizeof(SkGlyphID) + sizeof(SkPoint) + sizeof(std::uint32_t)) +
+                         run.text.size() * 3 + 128;
             if (auto blob = textBlob(run, glyphs, positions, font))
                 canvas->drawTextBlob(blob, origin.x(), origin.y(), paint);
             else
@@ -473,7 +537,9 @@ sk_sp<SkPicture> PageRenderer::Impl::record(const Layout &layout, std::size_t pa
         });
     }
     paintFloating(false);
-    return recorder.finishRecordingAsPicture();
+    auto picture = recorder.finishRecordingAsPicture();
+    const auto bytes = picture->approximateBytesUsed() + textBytes;
+    return {std::move(picture), bytes};
 }
 std::size_t PageRenderer::synchronize(const Layout &layout) {
     std::erase_if(impl_->images, [&](const auto &entry) {
@@ -488,29 +554,31 @@ std::size_t PageRenderer::synchronize(const Layout &layout) {
     // when drawn.
     std::unordered_map<std::uint64_t, std::size_t> stamped;
     for (std::size_t i = 0; i < previous.size(); ++i)
-        if (previous[i].stamp && !previous[i].key.empty())
+        if (previous[i].stamp && previous[i].key.set)
             stamped.emplace(previous[i].stamp, i);
     impl_->pages.assign(layout.pageCount, {});
     impl_->bytes = 0;
     for (std::size_t page = 0; page < layout.pageCount; ++page) {
         const auto stamp = page < layout.pageStamps.size() ? layout.pageStamps[page] : 0;
         auto &cached = impl_->pages[page];
-        // An entry already taken by a content match below has an empty key.
+        // An entry already taken by a content match below has no key.
         if (const auto found = stamped.find(stamp);
-            stamp && found != stamped.end() && !previous[found->second].key.empty()) {
+            stamp && found != stamped.end() && previous[found->second].key.set) {
             cached = std::move(previous[found->second]);
+            previous[found->second].key.set = false;
             stamped.erase(found);
             impl_->bytes += cached.bytes;
             continue;
         }
-        auto key = pageKey(layout, page);
-        if (page < previous.size() && !previous[page].key.empty() && previous[page].key == key) {
+        const auto key = digest(pageKey(layout, page));
+        if (page < previous.size() && previous[page].key.set && previous[page].key == key) {
             cached = std::move(previous[page]);
+            previous[page].key.set = false;
             cached.stamp = stamp;
             impl_->bytes += cached.bytes;
             continue;
         }
-        cached = {std::move(key), nullptr, stamp};
+        cached = {key, nullptr, stamp};
         // Pages beyond the picture budget are recorded when first drawn.
         if (impl_->bytes < impl_->budget) {
             impl_->keep(cached, impl_->record(layout, page));
