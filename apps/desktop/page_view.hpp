@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QTimer>
 #include <atomic>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -79,7 +80,7 @@ class PageView : public QAbstractScrollArea {
     // One-based page navigation; scrolls without changing the caret or selection.
     bool goToPage(std::size_t);
     // Raster preview of a zero-based page, fitted within the pixel bounds.
-    QImage pageThumbnail(std::size_t page, QSize bounds) const;
+    QImage pageThumbnail(std::size_t page, QSize bounds);
     bool insertPicture(const QString &);
     bool replacePicture(const QString &);
     bool compressPicture(int dpi);
@@ -283,6 +284,18 @@ class PageView : public QAbstractScrollArea {
     void stopBackground();
     // Shows a layout continued from the shown one by pagination.
     void showContinued(Layout &&);
+    // Which lines compositions keep with their glyphs: those on the pages in view (as the
+    // current layout places them, or the first `pages` pages) and two either side, and
+    // those of the selection's paragraphs. The rest are released (see ComposeLimit::keep).
+    std::function<bool(std::size_t, std::size_t)> keepInView(const Editor &,
+                                                             std::size_t pages = 0) const;
+    // Measures released lines on pages [first, last] again, before they are drawn or the
+    // caret or a click uses them. Pages restored this way are released again, oldest first,
+    // beyond restoredLimit (unless in view).
+    void restorePages(std::size_t first, std::size_t last);
+    void restoreSelection();
+    std::deque<std::size_t> restored_;
+    static constexpr std::size_t restoredLimit = 48;
     // What is in view: the first page shown, the widest page's width and each shown page's
     // stamp. Equal before and after a pagination slice means the view need not repaint;
     // empty when that cannot be known (a page without a stamp).

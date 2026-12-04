@@ -51,6 +51,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QtTest>
+#include <include/core/SkSurface.h>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -133,6 +134,68 @@ class DesktopTest : public QObject {
             QCOMPARE(view.layout().lines[i].baseline, full.lines[i].baseline);
         }
         QCOMPARE(view.layout().pageStamps.size(), full.pageCount);
+    }
+    void longDocumentsKeepGlyphsOnlyNearTheView() {
+        std::u16string text;
+        for (int n = 0; n < 6000; ++n)
+            text += u"Paragraph " + QString::number(n).toStdU16String() +
+                    u" of a long document whose lines away from the view keep no glyphs.\n";
+        wf::Editor editor;
+        editor.replace(text);
+        wf::PageView view;
+        view.resize(800, 600);
+        view.setDocument(editor.document);
+        QTRY_VERIFY_WITH_TIMEOUT(view.layout().complete, 60000);
+        const auto &layout = view.layout();
+        const auto pages = layout.pageCount;
+        QVERIFY(pages > 100);
+        auto fullPages = [&] {
+            std::size_t count = 0;
+            for (std::size_t page = 0; page < view.layout().pageCount; ++page)
+                count += !view.layout().released(page, page);
+            return count;
+        };
+        QVERIFY(fullPages() < 20);
+        // A page drawn from restored lines is the page a full composition draws.
+        wf::Shaper shaper(wf::systemFontFiles());
+        wf::LayoutEngine engine(shaper);
+        const auto full = engine.compose(view.document());
+        QCOMPARE(full.pageCount, pages);
+        wf::PageRenderer renderer;
+        renderer.synchronize(full);
+        const QSize bounds(300, 400);
+        for (const auto page : {pages / 2, pages - 1}) {
+            QVERIFY(view.layout().released(page, page));
+            const auto shown = view.pageThumbnail(page, bounds);
+            QVERIFY(!view.layout().released(page, page));
+            const auto &sheet = full.pageStyle(page);
+            const auto factor = std::min(bounds.width() / sheet.width, bounds.height() / sheet.height);
+            QImage expected(shown.size(), QImage::Format_ARGB32_Premultiplied);
+            auto surface = SkSurfaces::WrapPixels(
+                SkImageInfo::Make(expected.width(), expected.height(), kBGRA_8888_SkColorType,
+                                  kPremul_SkAlphaType),
+                expected.bits(), expected.bytesPerLine());
+            QVERIFY(surface);
+            surface->getCanvas()->clear(SK_ColorWHITE);
+            surface->getCanvas()->scale(factor, factor);
+            renderer.drawPage(*surface->getCanvas(), full, page);
+            QCOMPARE(shown, expected);
+        }
+        // The caret's page is restored wherever it goes.
+        QTest::keyClick(&view, Qt::Key_End, Qt::ControlModifier);
+        const auto caretPage = view.layout().caret(view.selection().focus).page;
+        QCOMPARE(caretPage, pages - 1);
+        QVERIFY(!view.layout().released(caretPage, caretPage));
+        // Looking at every page leaves only the most recent ones with glyphs.
+        for (std::size_t page = 0; page < pages; ++page)
+            view.pageThumbnail(page, QSize(52, 68));
+        QVERIFY(fullPages() <= 48 + 20);
+        // Typing after all that still gives the full composition.
+        view.insertText("typed at the end ");
+        QTRY_VERIFY_WITH_TIMEOUT(view.layout().complete, 60000);
+        const auto after = engine.compose(view.document());
+        QCOMPARE(view.layout().pageCount, after.pageCount);
+        QCOMPARE(view.layout().lines.size(), after.lines.size());
     }
     void wordEditingRestrictionsOpenInReadOnlyView() {
         wf::Editor editor;

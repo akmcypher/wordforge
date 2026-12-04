@@ -36,6 +36,7 @@
 #include <include/core/SkPaint.h>
 #include <include/core/SkStream.h>
 #include <include/core/SkSurface.h>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 namespace wf {
@@ -141,7 +142,9 @@ void PageView::revealCaret() {
 void PageView::refresh(bool content) {
     displayCaret_ = editor_.selection.focus;
     if (preedit_.isEmpty())
-        layout_ = engine().compose(editor_.document);
+        layout_ = engine().compose(
+            editor_.document,
+            ComposeLimit{std::numeric_limits<std::size_t>::max(), {}, 0, keepInView(editor_)});
     else {
         Editor preview;
         preview.reset(editor_.document);
@@ -163,7 +166,69 @@ ComposeLimit PageView::viewLimit(const Editor &editor, std::size_t pages) const 
         pages = (layout_.pageCount ? pageAtY(viewport()->height()) : 0) + 1;
     const auto &selection = editor.selection;
     // Two pages beyond those in view, so scrolling a little finds them composed.
-    return {pages + 2, {}, std::max(selection.anchor.paragraph, selection.focus.paragraph)};
+    return {pages + 2, {}, std::max(selection.anchor.paragraph, selection.focus.paragraph),
+            keepInView(editor, pages)};
+}
+std::function<bool(std::size_t, std::size_t)> PageView::keepInView(const Editor &editor,
+                                                                   std::size_t pages) const {
+    std::size_t first = 0, last = pages;
+    if (!pages && layout_.pageCount) {
+        first = pageAtY(0);
+        last = first;
+        while (last + 1 < layout_.pageCount && pageTop(last + 1) < viewport()->height())
+            ++last;
+    }
+    first = first > 2 ? first - 2 : 0;
+    last += 2;
+    const auto &selection = editor.selection;
+    const auto from = std::min(selection.anchor.paragraph, selection.focus.paragraph);
+    const auto to = std::max(selection.anchor.paragraph, selection.focus.paragraph);
+    return [first, last, from, to](std::size_t page, std::size_t paragraph) {
+        return (page >= first && page <= last) || (paragraph >= from && paragraph <= to);
+    };
+}
+void PageView::restorePages(std::size_t first, std::size_t last) {
+    // A preview layout (input method text) is composed in full, for another document.
+    if (!preedit_.isEmpty() || first > last || !layout_.released(first, last))
+        return;
+    auto &engine = this->engine(); // stops background pagination, which may move the layout
+    if (!layout_.released(first, last))
+        return;
+    if (!engine.restore(editor_.document, layout_, first, last)) {
+        // Not expected (the shown layout is always for the document): compose it again in
+        // full, with every line's glyphs.
+        engine.clear();
+        layout_ = engine.compose(editor_.document);
+        renderer_.synchronize(layout_);
+        restored_.clear();
+        invalidateScene();
+        emit layoutChanged();
+        return;
+    }
+    for (auto page = first; page <= last; ++page) {
+        std::erase(restored_, page);
+        restored_.push_back(page);
+    }
+    // Pages restored long ago and out of view are released again, keeping memory bounded
+    // however much of the document is looked at.
+    const auto keep = keepInView(editor_);
+    for (auto excess = restored_.size() > restoredLimit ? restored_.size() - restoredLimit : 0;
+         excess && !restored_.empty(); --excess) {
+        const auto page = restored_.front();
+        restored_.pop_front();
+        if (page < layout_.pageCount && !keep(page, std::numeric_limits<std::size_t>::max()))
+            LayoutEngine::release(layout_, page, page);
+    }
+    if (!layout_.complete)
+        pagination_.start();
+}
+void PageView::restoreSelection() {
+    if (!preedit_.isEmpty())
+        return;
+    for (const auto position : {editor_.selection.anchor, editor_.selection.focus}) {
+        const auto page = layout_.caret(position).page;
+        restorePages(page, page);
+    }
 }
 PageView::~PageView() {
     if (background_) {
@@ -178,10 +243,11 @@ void PageView::continuePagination() {
     auto *state = background.get();
     const auto run = ++backgroundRun_;
     backgroundRevision_ = editor_.document.revision;
+    auto keep = keepInView(editor_);
     // Copies of the document and the layout, made here: both share their unchanged parts
     // with the originals, which this thread may change (copying what it changes).
     state->thread = std::thread([this, state, run, document = editor_.document,
-                                 layout = layout_]() mutable {
+                                 layout = layout_, keep = std::move(keep)]() mutable {
         const auto handBack = [this, run] {
             QMetaObject::invokeMethod(this, [this, run] { takeBackgroundSlice(run); },
                                       Qt::QueuedConnection);
@@ -192,10 +258,12 @@ void PageView::continuePagination() {
                 // layout (a pointer per chunk) and a renderer update.
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
                 layout = engine_.compose(document, std::move(layout),
-                                         {0, [state, deadline] {
+                                         {0,
+                                          [state, deadline] {
                                               return state->cancel ||
                                                      std::chrono::steady_clock::now() >= deadline;
-                                          }});
+                                          },
+                                          0, keep});
                 ++backgroundSlices_;
                 if (layout.complete || state->cancel)
                     break;
@@ -324,6 +392,7 @@ void PageView::present(bool content) {
     }
     if (!layout_.complete)
         pagination_.start();
+    restoreSelection();
     selectionDirty_ = true;
     updateScrollbars();
     caretVisible_ = true;
@@ -902,8 +971,11 @@ bool PageView::goToPage(std::size_t number) {
     setFocus();
     return true;
 }
-QImage PageView::pageThumbnail(std::size_t page, QSize bounds) const {
+QImage PageView::pageThumbnail(std::size_t page, QSize bounds) {
     if (page >= layout_.pageCount || bounds.isEmpty())
+        return {};
+    restorePages(page, page);
+    if (page >= layout_.pageCount)
         return {};
     const auto &sheet = layout_.pageStyle(page);
     const auto factor = std::min(bounds.width() / sheet.width, bounds.height() / sheet.height);
@@ -1053,6 +1125,12 @@ void PageView::paintEvent(QPaintEvent *) {
         buffer_ = QImage(dimensions, QImage::Format_ARGB32_Premultiplied);
         sceneDirty_ = true;
         selectionDirty_ = true;
+    }
+    if (layout_.pageCount) {
+        auto last = pageAtY(0);
+        while (last + 1 < layout_.pageCount && pageTop(last + 1) < viewport()->height())
+            ++last;
+        restorePages(pageAtY(0), last);
     }
     const bool selected = editor_.selection.anchor != editor_.selection.focus && preedit_.isEmpty();
     const bool paintScene = sceneDirty_, paintSelection = selected && selectionDirty_;
@@ -1420,6 +1498,7 @@ void PageView::keyPressEvent(QKeyEvent *event) {
             ++page;
             y = layout_.pageStyle(page).marginTop;
         }
+        restorePages(page, page);
         moveCaret(layout_.hitTest(caret.x, y, page), extend);
         return;
     }
