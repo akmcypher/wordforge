@@ -92,6 +92,20 @@ template <class T, std::size_t N = 128> class ChunkedVector {
         std::size_t index_ = 0;
     };
     using iterator = const_iterator;
+    // A run of elements, for range-for. (Not std::ranges::subrange: Qt's moc reads this
+    // header and failed to parse <ranges> with GCC 13's library on Ubuntu.)
+    struct Range {
+        const_iterator first, last;
+        const_iterator begin() const {
+            return first;
+        }
+        const_iterator end() const {
+            return last;
+        }
+        bool empty() const {
+            return first == last;
+        }
+    };
 
     ChunkedVector() = default;
     ChunkedVector(std::initializer_list<T> values) {

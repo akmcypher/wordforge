@@ -22,7 +22,6 @@
 #include <include/ports/SkFontMgr_fontconfig.h>
 #include <include/ports/SkFontScanner_FreeType.h>
 #endif
-#include <ranges>
 namespace wf {
 namespace {
 // Identifies a page's drawn content; equal digests are taken to mean equal pages.
@@ -31,8 +30,7 @@ struct PageDigest {
     bool set = false; // false: no content known (or already taken by another page)
     bool operator==(const PageDigest &) const = default;
 };
-std::ranges::subrange<ChunkedVector<Line>::const_iterator> pageLines(const ChunkedVector<Line> &lines,
-                                                                   std::size_t page) {
+ChunkedVector<Line>::Range pageLines(const ChunkedVector<Line> &lines, std::size_t page) {
     auto first =
         std::lower_bound(lines.begin(), lines.end(), page,
                          [](const Line &line, std::size_t index) { return line.page < index; });

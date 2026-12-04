@@ -1,6 +1,5 @@
 #pragma once
 #include <array>
-#include <ranges>
 #include "core/layout/chunked_vector.hpp"
 #include "core/typography/shaper.hpp"
 #include <unordered_map>
@@ -82,8 +81,7 @@ struct Layout {
     ImageResources images;
     // The body lines on pages [first, last], found by binary search (lines are in page
     // order).
-    std::ranges::subrange<ChunkedVector<Line>::const_iterator> linesOnPages(std::size_t first,
-                                                                          std::size_t last) const;
+    ChunkedVector<Line>::Range linesOnPages(std::size_t first, std::size_t last) const;
     Position hitTest(double x, double y, std::size_t pageIndex) const;
     struct Caret {
         double x, y, height;

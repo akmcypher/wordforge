@@ -1880,8 +1880,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     generation_ = result.generation = ++generations;
     return result;
 }
-std::ranges::subrange<ChunkedVector<Line>::const_iterator>
-Layout::linesOnPages(std::size_t first, std::size_t last) const {
+ChunkedVector<Line>::Range Layout::linesOnPages(std::size_t first, std::size_t last) const {
     const auto begin = std::lower_bound(
         lines.begin(), lines.end(), first,
         [](const Line &line, std::size_t page) { return line.page < page; });
