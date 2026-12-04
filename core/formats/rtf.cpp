@@ -1,5 +1,7 @@
 #include "core/formats/rtf.hpp"
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <charconv>
 #include <cmath>
 #include <initializer_list>
@@ -196,6 +198,7 @@ struct State {
     bool first = true;
     bool starred = false;
     bool hidden = false, deleted = false;
+    bool inTable = false; // \intbl: the paragraph is in a table cell
     int font = -1;
     int uc = 1;
     int line = 0;
@@ -234,6 +237,10 @@ public:
         state().first = false;
         while (!frames_.empty())
             consume(lexer_.next());
+        flushTable();
+        // A table is followed by an ordinary paragraph.
+        if (!result_.document.paragraphs.empty() && result_.document.paragraphs.back().cell)
+            result_.document.paragraphs.push_back(emptyParagraph());
         for (auto token = lexer_.next(); token.kind != TokenKind::End; token = lexer_.next())
             if (token.kind != TokenKind::Literal || !whitespace(token.byte))
                 badRtf("unexpected data after root group");
@@ -534,7 +541,10 @@ private:
         runText_.clear();
     }
 
-    void finishParagraph() {
+    void finishParagraph(bool forceCell = false) {
+        const bool inCell = forceCell || state().inTable;
+        if (!inCell)
+            flushTable();
         auto &paragraphs = result_.document.paragraphs;
         if (paragraphs.size() == maxParagraphs)
             badRtf("document exceeds 100,000 paragraphs");
@@ -559,6 +569,11 @@ private:
         runs_.clear();
         paragraphs.push_back(std::move(paragraph));
         afterBreak_ = true;
+        if (inCell) {
+            if (!tableStart_)
+                tableStart_ = paragraphs.size() - 1;
+            cell_.push_back(paragraphs.size() - 1);
+        }
     }
 
     double points(int value, int minimum, int maximum) {
@@ -616,14 +631,9 @@ private:
         } else if (w == "par") {
             if (!s.hidden && !s.deleted)
                 finishParagraph();
-        } else if (oneOf(w, {"line", "page", "column", "sect", "cell", "nestcell", "row", "nestrow"})) {
-            if (oneOf(w, {"cell", "nestcell", "row", "nestrow"})) {
-                warn("RTF tables were flattened into paragraphs.");
-            } else {
-                warn("An RTF line break, page break or section break was converted to a paragraph.");
-            }
-            if (!s.hidden && !s.deleted &&
-                (!oneOf(w, {"row", "nestrow"}) || !afterBreak_))
+        } else if (oneOf(w, {"line", "page", "column", "sect"})) {
+            warn("An RTF line break, page break or section break was converted to a paragraph.");
+            if (!s.hidden && !s.deleted)
                 finishParagraph();
         } else if (w == "tab") {
             append(u'\t');
@@ -652,11 +662,8 @@ private:
         } else if (w == "zwnj" || w == "zwbo") {
             // Word uses the no-width optional break for a zero-width non-joiner.
             append(u'\u200c');
-        } else if (!characterControl(w, n) && !paragraphControl(w, n)) {
-            if (oneOf(w, {"trowd", "intbl", "itap", "cellx"}) || w.starts_with("tr") ||
-                w.starts_with("cl"))
-                warn("RTF tables were flattened into paragraphs.");
-            else if (!oneOf(w, {"viewkind", "viewscale", "fet", "widowctrl", "nouicompat"}))
+        } else if (!characterControl(w, n) && !paragraphControl(w, n) && !tableControl(w, n)) {
+            if (!oneOf(w, {"viewkind", "viewscale", "fet", "widowctrl", "nouicompat"}))
                 warn("Unsupported RTF formatting or document settings were ignored.");
         }
     }
@@ -750,6 +757,7 @@ private:
             format.alignment = static_cast<Alignment>(alignment - std::begin(alignmentControls));
         } else if (w == "pard") {
             format = defaultRtfParagraph();
+            s.inTable = false;
             s.line = 0;
             s.lineMultiple = false;
         } else if (w == "li") {
@@ -817,6 +825,380 @@ private:
     std::size_t textCount_ = 0;
     std::size_t runCount_ = 0;
     bool afterBreak_ = false;
+
+    // ---- Tables ------------------------------------------------------------------------
+    // Word writes each row as a definition (\trowd ... \cellx per cell) followed by the
+    // cells' paragraphs, each cell ended by \cell and the row by \row. Cell paragraphs are
+    // added to the document as they are read; when the table ends they are tagged with
+    // their cells (missing cells filled with empty paragraphs).
+    struct CellDefinition {
+        int edge = 0;
+        bool mergeFirst = false, merged = false, verticalFirst = false, verticalMerged = false;
+        int shading = -1;
+        CellVerticalAlignment alignment = CellVerticalAlignment::Top;
+        std::array<std::optional<TableBorder>, 4> borders; // top, right, bottom, left
+    };
+    struct RowDefinition {
+        std::vector<CellDefinition> cells;
+        int left = 0;
+        bool header = false, keep = false;
+        RowHeight height;
+    };
+    struct TableRow {
+        RowDefinition definition;
+        std::vector<std::vector<std::size_t>> cells; // paragraph indices
+    };
+
+    bool tableControl(std::string_view w, int n) {
+        auto &s = state();
+        if (w == "intbl") {
+            s.inTable = true;
+        } else if (w == "itap") {
+            s.inTable = n > 0;
+            if (n > 1)
+                warn("Nested RTF tables were flattened into their outer cell.");
+        } else if (w == "cell") {
+            if (!s.hidden && !s.deleted) {
+                finishParagraph(true);
+                rowCells_.push_back(std::move(cell_));
+                cell_.clear();
+            }
+        } else if (w == "nestcell") {
+            if (!s.hidden && !s.deleted)
+                finishParagraph(true);
+            warn("Nested RTF tables were flattened into their outer cell.");
+        } else if (w == "row") {
+            if (!rowCells_.empty()) {
+                tableRows_.push_back({row_, std::move(rowCells_)});
+                rowCells_.clear();
+            }
+            afterBreak_ = true;
+        } else if (w == "nestrow") {
+            // The nested row's paragraphs already belong to the outer cell.
+        } else if (w == "trowd") {
+            row_ = {};
+            cellDefinition_ = {};
+            borderSide_ = -1;
+        } else if (w == "cellx") {
+            if (row_.cells.size() < 64) {
+                cellDefinition_.edge = n;
+                row_.cells.push_back(cellDefinition_);
+            }
+            cellDefinition_ = {};
+            borderSide_ = -1;
+        } else if (w == "trleft") {
+            row_.left = n;
+        } else if (w == "trhdr") {
+            row_.header = n != 0;
+        } else if (w == "trkeep") {
+            row_.keep = n != 0;
+        } else if (w == "trrh") {
+            if (n)
+                row_.height = {n > 0 ? RowHeightRule::AtLeast : RowHeightRule::Exact,
+                               std::min(std::abs(n), 28800) / 20.0};
+        } else if (w == "clmgf") {
+            cellDefinition_.mergeFirst = true;
+        } else if (w == "clmrg") {
+            cellDefinition_.merged = true;
+        } else if (w == "clvmgf") {
+            cellDefinition_.verticalFirst = true;
+        } else if (w == "clvmrg") {
+            cellDefinition_.verticalMerged = true;
+        } else if (w == "clcbpat") {
+            cellDefinition_.shading = n;
+        } else if (w == "clvertalt" || w == "clvertalc" || w == "clvertalb") {
+            cellDefinition_.alignment = w == "clvertalc" ? CellVerticalAlignment::Center
+                                        : w == "clvertalb" ? CellVerticalAlignment::Bottom
+                                                           : CellVerticalAlignment::Top;
+        } else if (w == "clbrdrt" || w == "clbrdrr" || w == "clbrdrb" || w == "clbrdrl") {
+            borderSide_ = w == "clbrdrt" ? 0 : w == "clbrdrr" ? 1 : w == "clbrdrb" ? 2 : 3;
+            cellDefinition_.borders[borderSide_] = TableBorder{0.5, 0xff000000, BorderStyle::Single};
+        } else if (w.starts_with("brdr") && borderSide_ >= 0) {
+            auto &border = *cellDefinition_.borders[borderSide_];
+            if (w == "brdrw")
+                border.width = std::clamp(n, 0, 120) / 20.0;
+            else if (w == "brdrcf")
+                border.color = color(n, 0xff000000);
+            else if (w == "brdrnone" || w == "brdrnil")
+                border.width = 0;
+            else if (w == "brdrdb")
+                border.style = BorderStyle::Double;
+            else if (w == "brdrdash" || w == "brdrdashsm")
+                border.style = BorderStyle::Dashed;
+            else if (w == "brdrdot")
+                border.style = BorderStyle::Dotted;
+            else if (w != "brdrs" && w != "brdrth")
+                warn("Some RTF table borders were drawn as single lines.");
+        } else if (w.starts_with("trbrdr")) {
+            borderSide_ = -1; // row borders: the cells carry their own
+        } else if (w.starts_with("brdr")) {
+            warn("Unsupported RTF formatting or document settings were ignored.");
+        } else if ((w.starts_with("tr") && !w.starts_with("track")) || w.starts_with("cl")) {
+            // Row and cell layout details Wordforge resolves itself (gaps, padding, widths
+            // types, autofit, cell text flow).
+            if (!oneOf(w, {"trgaph", "trql", "trqc", "trqr", "trpaddl", "trpaddr", "trpaddt", "trpaddb",
+                           "trpaddfl", "trpaddfr", "trpaddft", "trpaddfb", "trftsWidth", "trwWidth",
+                           "trautofit", "clftsWidth", "clwWidth", "clpadl", "clpadr", "clpadt", "clpadb",
+                           "clpadfl", "clpadfr", "clpadft", "clpadfb", "cltxlrtb", "clshdrawnil",
+                           "trspdl", "trspdr", "trspdt", "trspdb", "trspdfl", "trspdfr", "trspdft",
+                           "trspdfb", "tblind", "tblindtype", "trbrdrt", "tblrsid", "trleft", "trftsWidthB",
+                           "trftsWidthA", "trwWidthB", "trwWidthA"}))
+                warn("Some RTF table formatting was ignored.");
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    Paragraph emptyParagraph() {
+        Paragraph paragraph(result_.document.allocateId());
+        static_cast<ParagraphFormat &>(paragraph) = defaultRtfParagraph();
+        paragraph.runs = {Run(std::u16string{}, defaultRtfCharacter())};
+        return paragraph;
+    }
+
+    // Ends the table being read: its paragraphs become cells, and anything that never reached
+    // the end of a cell or row follows it as ordinary paragraphs.
+    void flushTable() {
+        if (!tableStart_)
+            return;
+        auto &document = result_.document;
+        auto &paragraphs = document.paragraphs;
+        const auto start = *tableStart_;
+        tableStart_.reset();
+        std::vector<Paragraph> read;
+        for (auto i = start; i < paragraphs.size(); ++i)
+            read.push_back(paragraphs[i]);
+        while (paragraphs.size() > start)
+            paragraphs.pop_back();
+        auto rows = std::move(tableRows_);
+        tableRows_.clear();
+        rowCells_.clear();
+        cell_.clear();
+        // Cells sit on a column grid made of every row's cell edges, so a cell that is wider
+        // than the cells above or below it spans several columns.
+        struct Placed {
+            std::size_t column = 0, span = 1;
+            const CellDefinition *definition = nullptr;
+            std::vector<std::size_t> paragraphs;
+            bool absorbed = false;
+        };
+        const auto defined = [](const TableRow &row) {
+            return !row.definition.cells.empty() && row.definition.cells.size() == row.cells.size();
+        };
+        std::vector<bool> used(read.size(), false);
+        // A merged cell's own paragraphs join the first cell unless they are empty.
+        const auto absorb = [&](Placed &first, const std::vector<std::size_t> &merged) {
+            for (const auto index : merged) {
+                const auto &runs = read[index - start].runs;
+                if (std::ranges::any_of(runs, [](const auto &run) { return !run.text().empty() || run.image() || run.note(); }))
+                    first.paragraphs.push_back(index);
+                else
+                    used[index - start] = true;
+            }
+        };
+        std::vector<int> edges;
+        std::size_t columns = 0;
+        for (const auto &row : rows) {
+            columns = std::max(columns, row.cells.size());
+            if (defined(row)) {
+                edges.push_back(row.definition.left);
+                for (const auto &cell : row.definition.cells)
+                    edges.push_back(cell.edge);
+            }
+        }
+        std::ranges::sort(edges);
+        std::vector<int> grid;
+        for (const auto edge : edges)
+            if (grid.empty() || edge - grid.back() > 10)
+                grid.push_back(edge);
+        if (grid.size() > 1)
+            columns = std::max(columns, grid.size() - 1);
+        std::vector<std::vector<Placed>> placed(rows.size());
+        if (columns <= 10 && rows.size() <= 1000) {
+            const auto nearest = [&](int x) {
+                std::size_t best = 0;
+                for (std::size_t i = 1; i < grid.size(); ++i)
+                    if (std::abs(grid[i] - x) < std::abs(grid[best] - x))
+                        best = i;
+                return best;
+            };
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                const auto &row = rows[r];
+                const bool onGrid = defined(row) && grid.size() > 1;
+                std::size_t next = 0;
+                for (std::size_t i = 0; i < row.cells.size(); ++i) {
+                    Placed cell;
+                    cell.paragraphs = row.cells[i];
+                    cell.column = next;
+                    if (onGrid) {
+                        const auto &cells = row.definition.cells;
+                        cell.definition = &cells[i];
+                        cell.column = std::max(next, nearest(i ? cells[i - 1].edge : row.definition.left));
+                        const auto to = nearest(cells[i].edge);
+                        cell.span = to > cell.column ? to - cell.column : 1;
+                    }
+                    next = cell.column + cell.span;
+                    // Older writers merge across with clmgf/clmrg instead of one wide cell.
+                    if (cell.definition && cell.definition->merged && !placed[r].empty() &&
+                        placed[r].back().definition && placed[r].back().definition->mergeFirst) {
+                        auto &first = placed[r].back();
+                        first.span = next - first.column;
+                        absorb(first, cell.paragraphs);
+                        continue;
+                    }
+                    placed[r].push_back(std::move(cell));
+                }
+                columns = std::max(columns, next);
+            }
+        }
+        if (!rows.empty() && (columns > 10 || rows.size() > 1000)) {
+            warn("RTF tables with more than 10 columns or 1000 rows were flattened into paragraphs.");
+            rows.clear();
+        }
+        if (!rows.empty()) {
+            Table table;
+            table.id = document.allocateId();
+            table.rows = rows.size();
+            table.columns = columns;
+            bool ragged = false;
+            for (const auto &row : placed)
+                ragged |= row.empty() || row.back().column + row.back().span != columns;
+            if (ragged)
+                warn("RTF table rows with fewer cells were filled out with empty cells.");
+            if (grid.size() == columns + 1)
+                for (std::size_t c = 0; c < columns; ++c)
+                    table.widths.push_back(std::clamp((grid[c + 1] - grid[c]) / 20.0, 1.0, 2880.0));
+            // Merges: wide cells, and first cells with the cells merged into them below.
+            std::vector<bool> covered(table.rows * table.columns, false);
+            bool overlapping = false;
+            for (std::size_t r = 0; r < table.rows; ++r)
+                for (auto &cell : placed[r]) {
+                    if (cell.absorbed)
+                        continue;
+                    std::size_t down = 1;
+                    if (cell.definition && cell.definition->verticalFirst)
+                        for (; r + down < table.rows; ++down) {
+                            const auto below = std::ranges::find_if(placed[r + down], [&](const Placed &other) {
+                                return other.column == cell.column && !other.absorbed && other.definition &&
+                                       other.definition->verticalMerged;
+                            });
+                            if (below == placed[r + down].end())
+                                break;
+                            below->absorbed = true;
+                            absorb(cell, below->paragraphs);
+                        }
+                    if (cell.span * down < 2)
+                        continue;
+                    bool free = true;
+                    for (auto y = r; y < r + down; ++y)
+                        for (auto x = cell.column; x < cell.column + cell.span; ++x)
+                            free = free && !covered[y * table.columns + x];
+                    if (!free) {
+                        overlapping = true;
+                        continue;
+                    }
+                    for (auto y = r; y < r + down; ++y)
+                        for (auto x = cell.column; x < cell.column + cell.span; ++x)
+                            covered[y * table.columns + x] = true;
+                    table.merges.push_back({r, cell.column, down, cell.span});
+                }
+            if (overlapping)
+                warn("Overlapping RTF merged cells were kept separate.");
+            // Shading, vertical alignment and borders, kept on each cell's first column.
+            bool anyBorder = false, uniform = true;
+            std::optional<TableBorder> common;
+            for (std::size_t r = 0; r < table.rows; ++r)
+                for (const auto &placedCell : placed[r]) {
+                    if (placedCell.absorbed)
+                        continue;
+                    const auto *cell = placedCell.definition;
+                    const auto c = placedCell.column;
+                    if (!cell) {
+                        uniform = false;
+                        continue;
+                    }
+                    if (cell->shading > 0)
+                        if (const auto fill = color(cell->shading, 0))
+                            table.shading.push_back({r, c, fill});
+                    if (cell->alignment != CellVerticalAlignment::Top)
+                        table.cellFormats.push_back({r, c, table.padding, cell->alignment});
+                    for (const auto &border : cell->borders) {
+                        anyBorder |= border.has_value() && border->width > 0;
+                        const auto value = border.value_or(TableBorder{0, 0xff000000, BorderStyle::Single});
+                        if (!common)
+                            common = value;
+                        uniform = uniform && *common == value;
+                    }
+                }
+            if (!anyBorder) {
+                table.border.width = 0;
+            } else if (uniform && common) {
+                table.border = *common;
+            } else {
+                table.border.width = 0;
+                constexpr CellSide sides[]{CellSide::Top, CellSide::Right, CellSide::Bottom, CellSide::Left};
+                for (std::size_t r = 0; r < table.rows; ++r)
+                    for (const auto &placedCell : placed[r])
+                        if (const auto *cell = placedCell.definition; cell && !placedCell.absorbed)
+                            for (std::size_t side = 0; side < 4; ++side)
+                                if (cell->borders[side] && cell->borders[side]->width > 0)
+                                    table.cellBorders.push_back(
+                                        {r, placedCell.column, sides[side], *cell->borders[side]});
+            }
+            for (std::size_t r = 0; r < table.rows && rows[r].definition.header; ++r)
+                table.headerRows = r + 1;
+            if (std::ranges::any_of(rows, [](const auto &row) { return row.definition.height.rule != RowHeightRule::Auto; }))
+                for (const auto &row : rows)
+                    table.rowHeights.push_back(row.definition.height);
+            if (std::ranges::any_of(rows, [](const auto &row) { return row.definition.keep; }))
+                for (const auto &row : rows)
+                    table.rowCantSplit.push_back(row.definition.keep);
+            for (std::size_t r = 0; r < table.rows; ++r) {
+                auto cell = placed[r].begin();
+                for (std::size_t c = 0; c < table.columns; ++c) {
+                    const TableCell where{table.id, r, c};
+                    bool filled = false;
+                    while (cell != placed[r].end() && cell->absorbed)
+                        ++cell;
+                    if (cell != placed[r].end() && cell->column == c) {
+                        for (const auto index : cell->paragraphs) {
+                            auto paragraph = std::move(read[index - start]);
+                            used[index - start] = true;
+                            paragraph.cell = where;
+                            paragraph.pageBreakBefore = false;
+                            paragraph.sectionBreak.reset();
+                            paragraphs.push_back(std::move(paragraph));
+                            filled = true;
+                        }
+                        ++cell;
+                    }
+                    if (!filled) {
+                        auto paragraph = emptyParagraph();
+                        paragraph.cell = where;
+                        paragraphs.push_back(std::move(paragraph));
+                    }
+                }
+            }
+            document.tables.push_back(std::move(table));
+        }
+        bool unfinished = false;
+        for (std::size_t i = 0; i < read.size(); ++i)
+            if (!used[i]) {
+                unfinished |= !rows.empty();
+                paragraphs.push_back(std::move(read[i]));
+            }
+        if (unfinished)
+            warn("Text after the last complete RTF table row was kept as ordinary paragraphs.");
+    }
+
+    RowDefinition row_;
+    CellDefinition cellDefinition_;
+    int borderSide_ = -1;
+    std::vector<TableRow> tableRows_;
+    std::vector<std::vector<std::size_t>> rowCells_;
+    std::vector<std::size_t> cell_;
+    std::optional<std::size_t> tableStart_;
 };
 
 
@@ -839,6 +1221,15 @@ public:
         validateDocument(document);
         for (const auto &paragraph : document.paragraphs)
             collectFormatting(paragraph);
+        for (const auto &table : document.tables)
+            for (std::size_t r = 0; r < table.rows; ++r)
+                for (std::size_t c = 0; c < table.columns; ++c) {
+                    for (const auto side : {CellSide::Top, CellSide::Right, CellSide::Bottom, CellSide::Left})
+                        if (const auto border = table.borderAt(r, c, side); border.width > 0)
+                            registerColor(border.color);
+                    if (const auto fill = table.fillAt(r, c))
+                        registerColor(fill);
+                }
 
         add("{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0\n{\\fonttbl");
         for (const auto &[family, index] : fonts_) {
@@ -857,16 +1248,112 @@ public:
             add(";");
         }
         add("}\n");
-        for (const auto &paragraph : document.paragraphs)
-            writeParagraph(paragraph);
+        const auto &paragraphs = document.paragraphs;
+        for (std::size_t i = 0; i < paragraphs.size();) {
+            if (const auto &cell = paragraphs[i].cell) {
+                const auto *table = &*std::ranges::find(document.tables, cell->tableId, &Table::id);
+                i = writeTable(document, *table, i);
+            } else {
+                writeParagraph(paragraphs[i++]);
+            }
+        }
         add("}\n");
         return std::move(output_);
     }
 
+    // A table as Word writes one: per row a definition (\trowd ... \cellx), then each cell's
+    // paragraphs, the last ended by \cell, and \row. Returns the index after its paragraphs.
+    std::size_t writeTable(const Document &document, const Table &table, std::size_t first) {
+        const auto &paragraphs = document.paragraphs;
+        std::vector<std::vector<std::size_t>> cells(table.rows * table.columns);
+        auto end = first;
+        for (; end < paragraphs.size() && paragraphs[end].cell && paragraphs[end].cell->tableId == table.id; ++end)
+            cells[paragraphs[end].cell->row * table.columns + paragraphs[end].cell->column].push_back(end);
+        const auto edges = columnEdges(table, document.page.contentWidth());
+        const auto twips = [](double points) { return static_cast<int>(std::lround(points * 20)); };
+        const auto &padding = table.padding;
+        for (std::size_t r = 0; r < table.rows; ++r) {
+            add("\\trowd");
+            control("trgaph", twips((padding.left + padding.right) / 2));
+            add("\\trleft0");
+            control("trpaddl", twips(padding.left));
+            control("trpaddr", twips(padding.right));
+            control("trpaddt", twips(padding.top));
+            control("trpaddb", twips(padding.bottom));
+            add("\\trpaddfl3\\trpaddfr3\\trpaddft3\\trpaddfb3");
+            if (r < table.headerRows)
+                control("trhdr");
+            if (!table.rowCantSplit.empty() && table.rowCantSplit[r])
+                control("trkeep");
+            if (!table.rowHeights.empty() && table.rowHeights[r].rule != RowHeightRule::Auto) {
+                const auto height = twips(table.rowHeights[r].points);
+                control("trrh", table.rowHeights[r].rule == RowHeightRule::Exact ? -height : height);
+            }
+            // A merge across is one wide cell, as Word writes it; Word misreads \clmgf/\clmrg.
+            const auto spanAt = [&](std::size_t c) -> std::size_t {
+                const auto *merge = table.mergeAt(r, c);
+                return !merge ? 1 : c == merge->column ? merge->columns : 0;
+            };
+            for (std::size_t c = 0; c < table.columns; ++c) {
+                const auto span = spanAt(c);
+                if (!span)
+                    continue;
+                if (const auto *merge = table.mergeAt(r, c); merge && merge->rows > 1)
+                    control(r == merge->row ? "clvmgf" : "clvmrg");
+                const auto alignment = table.alignmentAt(r, c);
+                if (alignment != CellVerticalAlignment::Top)
+                    control(alignment == CellVerticalAlignment::Center ? "clvertalc" : "clvertalb");
+                const auto cellPadding = table.paddingAt(r, c);
+                if (cellPadding != padding) {
+                    control("clpadl", twips(cellPadding.left));
+                    control("clpadr", twips(cellPadding.right));
+                    control("clpadt", twips(cellPadding.top));
+                    control("clpadb", twips(cellPadding.bottom));
+                    add("\\clpadfl3\\clpadfr3\\clpadft3\\clpadfb3");
+                }
+                for (const auto [side, name] : {std::pair{CellSide::Top, "clbrdrt"}, std::pair{CellSide::Left, "clbrdrl"},
+                                                std::pair{CellSide::Bottom, "clbrdrb"}, std::pair{CellSide::Right, "clbrdrr"}}) {
+                    const auto border = table.borderAt(r, c, side);
+                    if (border.width <= 0)
+                        continue;
+                    control(name);
+                    add(border.style == BorderStyle::Double   ? "\\brdrdb"
+                        : border.style == BorderStyle::Dashed ? "\\brdrdash"
+                        : border.style == BorderStyle::Dotted ? "\\brdrdot"
+                                                              : "\\brdrs");
+                    control("brdrw", std::clamp(twips(border.width), 1, 75));
+                    control("brdrcf", colorIndices_.at(border.color));
+                }
+                if (const auto fill = table.fillAt(r, c))
+                    control("clcbpat", colorIndices_.at(fill));
+                control("cellx", twips(edges[c + span] - edges[0]));
+            }
+            add("\n");
+            for (std::size_t c = 0; c < table.columns; ++c) {
+                const auto span = spanAt(c);
+                if (!span)
+                    continue;
+                // Text left in the cells a merge covers joins the wide cell.
+                auto members = cells[r * table.columns + c];
+                for (auto x = c + 1; x < c + span; ++x)
+                    for (const auto index : cells[r * table.columns + x])
+                        if (!paragraphs[index].text().empty())
+                            members.push_back(index);
+                for (std::size_t k = 0; k < members.size(); ++k)
+                    writeParagraph(paragraphs[members[k]], true, k + 1 == members.size());
+            }
+            add("\\row\n");
+        }
+        return end;
+    }
+
 private:
     static void checkDocument(const Document &document) {
-        if (!document.tables.empty())
-            cannotExport("tables are unsupported");
+        for (const auto &table : document.tables)
+            if (std::ranges::any_of(table.cellBorders, [](const CellBorder &border) {
+                    return border.side == CellSide::DiagonalDown || border.side == CellSide::DiagonalUp;
+                }))
+                cannotExport("diagonal cell borders are unsupported");
         if (!document.images.empty())
             cannotExport("images are unsupported");
         if (!document.footnotes.empty())
@@ -891,8 +1378,8 @@ private:
 
         std::size_t textCount = 0, runCount = 0;
         for (const auto &paragraph : document.paragraphs) {
-            if (paragraph.cell || paragraph.sectionBreak)
-                cannotExport("table cells and section breaks are unsupported");
+            if (paragraph.sectionBreak)
+                cannotExport("section breaks are unsupported");
             if (paragraph.list != ListKind::None || paragraph.listId || paragraph.listLevel)
                 cannotExport("lists are unsupported");
             if (!paragraph.tabs.empty() || paragraph.contextualSpacing)
@@ -980,8 +1467,10 @@ private:
         }
     }
 
-    void writeParagraph(const Paragraph &p) {
+    void writeParagraph(const Paragraph &p, bool inTable = false, bool endsCell = false) {
         add("\\pard\\plain");
+        if (inTable)
+            add("\\intbl");
         control(alignmentControls[static_cast<unsigned>(p.alignment)]);
         control("li", exactUnits(p.indentLeft, 20, "left indent is not an exact twip value"));
         control("fi", exactUnits(p.indentFirstLine, 20, "first-line indent is not an exact twip value"));
@@ -1008,7 +1497,7 @@ private:
                 add("}");
             }
         }
-        add("\\par\n");
+        add(endsCell ? "\\cell\n" : "\\par\n");
     }
 
     void writeStyle(const CharacterStyle &style) {

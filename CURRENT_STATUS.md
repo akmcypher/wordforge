@@ -57,6 +57,12 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 checkpoint
 
+- RTF tables: Word's RTF tables open as editable tables with merges across and
+  down, column widths, shading, borders, vertical alignment, heading rows and
+  row heights, and are saved the way Word writes them. Word 16.0.20625 read an
+  exported table back with the same cells, merges and formatting. Nested tables
+  are flattened, and RTF lists, images and notes remain partial. See
+  `docs/evidence/2026-12-04-rtf-tables.md`.
 - Form controls and editing restrictions: rich text, plain text, check box,
   drop-down list, combo box and date content controls; Word's read-only,
   comments, tracked-changes and forms protection; regions everyone may edit.

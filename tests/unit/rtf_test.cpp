@@ -1,6 +1,10 @@
 #include "core/formats/rtf.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 
 namespace wf {
 namespace {
@@ -62,9 +66,12 @@ TEST(Rtf, RecoversVisibleTextAndWarnsAboutUnsupportedFeatures) {
 A{\field{\*\fldinst HYPERLINK "https://example.org"}{\fldrslt Link}}{\pict\pngblip 00}
 {\v hidden}{\footnote Footnote}\line B\par
 \trowd\cellx100\cellx200\intbl One\cell Two\cell\row})");
-    EXPECT_EQ(r.document.text(), u"ALink\nB\nOne\nTwo");
+    // The row is a table, followed by the paragraph every table needs.
+    EXPECT_EQ(r.document.text(), u"ALink\nB\nOne\nTwo\n");
+    ASSERT_EQ(r.document.tables.size(), 1u);
+    EXPECT_EQ(r.document.tables[0].columns, 2u);
     for (const auto *warning : {"header", "destination", "field", "picture", "hidden",
-                                "note", "line break", "table"})
+                                "note", "line break"})
         EXPECT_TRUE(warns(r, warning)) << warning;
 }
 
@@ -142,6 +149,113 @@ TEST(Rtf, RefusesExportWithActionableErrors) {
     document.page.header.left = u"Header";
     refusal(document, "page setup");
     EXPECT_EQ(document.paragraphs[0].text(), u"link");
+}
+
+std::string fixture(const char *name) {
+    const auto path = std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" / name;
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// The text of the cell at (row, column), its paragraphs joined by \r.
+std::u16string cellText(const Document &document, std::size_t row, std::size_t column) {
+    std::u16string text;
+    bool first = true;
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.cell && paragraph.cell->row == row && paragraph.cell->column == column) {
+            if (!first)
+                text += u'\r';
+            text += paragraph.text();
+            first = false;
+        }
+    return text;
+}
+
+// What Word read back from tests/fixtures/rtf-tables-word.rtf (rtf-tables-word.word.json,
+// made by tools/fidelity/make-rtf-table-fixture.ps1).
+void expectWordTable(const Document &document) {
+    ASSERT_EQ(document.tables.size(), 1u);
+    const auto &table = document.tables[0];
+    EXPECT_EQ(table.rows, 4u);
+    EXPECT_EQ(table.columns, 3u);
+    ASSERT_EQ(table.widths.size(), 3u);
+    // Widths are relative (the writer scales them to the text width): 72, 144 and 216 pt in Word.
+    EXPECT_NEAR(table.widths[1] / table.widths[0], 2, 0.01);
+    EXPECT_NEAR(table.widths[2] / table.widths[0], 3, 0.01);
+    EXPECT_EQ(table.headerRows, 1u);
+    EXPECT_EQ(table.merges, (std::vector<CellMerge>{{1, 0, 2, 1}, {3, 1, 1, 2}}));
+    EXPECT_EQ(table.fillAt(0, 0), 0xffffffccu);
+    EXPECT_EQ(table.fillAt(0, 1), 0u);
+    EXPECT_EQ(table.alignmentAt(1, 1), CellVerticalAlignment::Center);
+    EXPECT_EQ(table.alignmentAt(1, 0), CellVerticalAlignment::Top);
+    ASSERT_EQ(table.rowHeights.size(), 4u);
+    EXPECT_EQ(table.rowHeights[1].rule, RowHeightRule::Exact);
+    EXPECT_DOUBLE_EQ(table.rowHeights[1].points, 36);
+    EXPECT_EQ(table.rowHeights[0].rule, RowHeightRule::Auto);
+    EXPECT_GT(table.borderAt(2, 2, CellSide::Top).width, 0);
+    const std::u16string texts[4][3]{{u"Name", u"Role", u"Notes"},
+                                     {u"Ada", u"Analyst", u"First line\rSecond line"},
+                                     {u"", u"Admiral", u"Plain"},
+                                     {u"Alan", u"Wide cell", u""}};
+    for (std::size_t r = 0; r < 4; ++r)
+        for (std::size_t c = 0; c < 3; ++c)
+            EXPECT_EQ(cellText(document, r, c), texts[r][c]) << r << "," << c;
+    // Body text around the table.
+    EXPECT_EQ(document.paragraphs.front().text(), u"Before the table");
+    EXPECT_EQ(document.paragraphs.back().text(), u"After the table");
+    EXPECT_NO_THROW(validateDocument(document));
+}
+
+TEST(Rtf, ImportsAWordTableWithItsMergesShadingAndRows) {
+    const auto imported = parseRtf(fixture("rtf-tables-word.rtf"));
+    // Word's font, style and language settings bring their own warnings; none may be about tables.
+    for (const auto &warning : imported.warnings)
+        EXPECT_EQ(warning.find("table"), std::string::npos) << warning;
+    expectWordTable(imported.document);
+    EXPECT_EQ(imported.document.tables[0].widths, (std::vector<double>{72, 144, 216}));
+}
+
+TEST(Rtf, TablesRoundTripThroughTheRtfWriter) {
+    const auto imported = parseRtf(fixture("rtf-tables-word.rtf")).document;
+    auto document = imported;
+    const auto rtf = serializeRtf(document);
+    if (const char *out = std::getenv("WORDFORGE_RTF_TABLES_EXPORT")) {
+        std::ofstream file(out, std::ios::binary);
+        file << rtf;
+    }
+    const auto again = parseRtf(rtf);
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    expectWordTable(again.document);
+    EXPECT_EQ(again.document.tables[0].border, imported.tables[0].border);
+}
+
+TEST(Rtf, LargeAndNestedTablesAreFlattenedWithAWarning) {
+    std::string wide = R"({\rtf1\ansi \trowd)";
+    for (int c = 1; c <= 12; ++c)
+        wide += "\\cellx" + std::to_string(c * 500);
+    for (int c = 1; c <= 12; ++c)
+        wide += "\\intbl c" + std::to_string(c) + "\\cell";
+    wide += "\\row}";
+    const auto flattened = parseRtf(wide);
+    EXPECT_TRUE(flattened.document.tables.empty());
+    EXPECT_TRUE(warns(flattened, "more than 10 columns"));
+    EXPECT_EQ(flattened.document.paragraphs.size(), 12u);
+
+    const auto nested = parseRtf(R"({\rtf1\ansi \trowd\cellx3000\intbl Outer\par
+\itap2 Inner\nestcell{\*\nesttableprops\trowd\cellx1000\nestrow}\itap1 \cell\row Done\par})");
+    ASSERT_EQ(nested.document.tables.size(), 1u);
+    EXPECT_EQ(cellText(nested.document, 0, 0), u"Outer\rInner\r");
+    EXPECT_TRUE(warns(nested, "Nested"));
+    EXPECT_EQ(nested.document.paragraphs.back().text(), u"Done");
+}
+
+TEST(Rtf, TablesWithDiagonalBordersAreRefusedOnExport) {
+    auto document = parseRtf(fixture("rtf-tables-word.rtf")).document;
+    auto table = document.tables[0];
+    table.cellBorders.push_back({3, 2, CellSide::DiagonalDown, TableBorder{}});
+    std::vector<Table> tables{table};
+    document.tables = tables;
+    EXPECT_THROW(serializeRtf(document), std::invalid_argument);
 }
 } // namespace
 } // namespace wf

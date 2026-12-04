@@ -1,0 +1,113 @@
+﻿{
+    "schema":  "word-rtf-tables/1",
+    "word":  "16.0.20625",
+    "tables":  1,
+    "headingRow":  true,
+    "cells":  [
+                  {
+                      "row":  1,
+                      "column":  1,
+                      "text":  "Name",
+                      "width":  72,
+                      "shading":  13434879,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  1,
+                      "column":  2,
+                      "text":  "Role",
+                      "width":  144,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  1,
+                      "column":  3,
+                      "text":  "Notes",
+                      "width":  216,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  2,
+                      "column":  1,
+                      "text":  "Ada",
+                      "width":  72,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  9999999,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  2,
+                      "column":  2,
+                      "text":  "Analyst",
+                      "width":  144,
+                      "shading":  -16777216,
+                      "vertical":  1,
+                      "heightRule":  2,
+                      "height":  36
+                  },
+                  {
+                      "row":  2,
+                      "column":  3,
+                      "text":  "First line\rSecond line",
+                      "width":  216,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  2,
+                      "height":  36
+                  },
+                  {
+                      "row":  3,
+                      "column":  2,
+                      "text":  "Admiral",
+                      "width":  144,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  3,
+                      "column":  3,
+                      "text":  "Plain",
+                      "width":  216,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  4,
+                      "column":  1,
+                      "text":  "Alan",
+                      "width":  72,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  },
+                  {
+                      "row":  4,
+                      "column":  2,
+                      "text":  "Wide cell",
+                      "width":  360,
+                      "shading":  -16777216,
+                      "vertical":  0,
+                      "heightRule":  0,
+                      "height":  9999999
+                  }
+              ],
+    "bodyParagraphs":  [
+                           "Before the table",
+                           "",
+                           "After the table"
+                       ]
+}
