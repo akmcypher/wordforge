@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Cheaper pagination slices (2026-12-04)
+
+`wordforge_desktop_benchmark --long <paragraphs> 100`, alternating runs. Whole-document
+pagination 3.32–3.39 → 3.10–3.14 s at 32,000 paragraphs (1,067 pages) and
+23.39–23.60 → 20.18–20.43 s at 160,000 (5,334 pages, machine about 30% busy; 17.7 →
+15.7 s on a quiet run). Peak 318 → 284 MiB and 1,012 → 889 MiB. Keystrokes unchanged.
+Evidence: `docs/evidence/2026-12-04-cheaper-pagination-slices.md`.
+
 ## Compact layout and renderer memory (2026-12-04)
 
 `wordforge_desktop_benchmark --long <paragraphs> 100`, three alternating runs per build on

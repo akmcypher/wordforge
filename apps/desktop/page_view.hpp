@@ -242,6 +242,10 @@ class PageView : public QAbstractScrollArea {
     // the current layout places them) and the selection's paragraphs of `editor`.
     ComposeLimit viewLimit(const Editor &editor, std::size_t pages = 0) const;
     void continuePagination();
+    // What is in view: the first page shown, the widest page's width and each shown page's
+    // stamp. Equal before and after a pagination slice means the view need not repaint;
+    // empty when that cannot be known (a page without a stamp).
+    std::vector<std::uint64_t> pagesInView() const;
     // Composes as far as the selection when it moved past an incomplete layout.
     void composeThroughSelection();
     void updateScrollbars();

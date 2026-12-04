@@ -591,3 +591,55 @@ TEST(Rendering, TextPictureSizesIncludeTheirGlyphs) {
     // At least each glyph's id, position and cluster.
     EXPECT_GE(renderer.pictureBytes(), glyphs * 14);
 }
+// Pagination slices synchronize without recording: new pages are recorded when first
+// drawn and look the same as eagerly recorded ones, unchanged leading pages keep their
+// pictures, and a drawn page's picture is reused after a recomposition that leaves it
+// as it was.
+TEST(Rendering, DeferredRecordingDrawsTheSamePagesAndReusesDrawnOnes) {
+    std::u16string text;
+    for (int n = 0; n < 400; ++n)
+        text += (n ? u"\n" : u"") + std::u16string(u"Paragraph text that fills a line or so of the page.");
+    Editor editor;
+    editor.replace(text);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(editor.document, ComposeLimit{2});
+    ASSERT_FALSE(layout.complete);
+    PageRenderer deferred;
+    EXPECT_EQ(deferred.synchronize(layout, false), 0u);
+    EXPECT_EQ(deferred.pictureBytes(), 0u);
+    auto pixels = [&](const PageRenderer &source, std::size_t page) {
+        const auto &style = layout.pageStyle(page);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(
+            static_cast<int>(style.width), static_cast<int>(style.height)));
+        source.drawPage(*surface->getCanvas(), layout, page);
+        SkPixmap map;
+        surface->peekPixels(&map);
+        const auto *bytes = static_cast<const char *>(map.addr());
+        return std::string(bytes, map.computeByteSize());
+    };
+    const auto first = pixels(deferred, 0);
+    const auto drawn = deferred.pictureBytes();
+    EXPECT_GT(drawn, 0u);
+    // Continuing in slices adds pages without recording or dropping the drawn one.
+    while (!layout.complete) {
+        layout = engine.compose(editor.document, std::move(layout),
+                                ComposeLimit{layout.completePages + 3});
+        EXPECT_EQ(deferred.synchronize(layout, false), 0u);
+        EXPECT_EQ(deferred.pictureBytes(), drawn);
+    }
+    PageRenderer eager;
+    eager.synchronize(layout);
+    for (std::size_t page = 0; page < layout.pageCount; ++page)
+        EXPECT_EQ(pixels(deferred, page), pixels(eager, page)) << "page " << page;
+    EXPECT_EQ(pixels(deferred, 0), first);
+    // A fresh engine gives every page a new stamp; drawn pages match by content and are
+    // not recorded again.
+    const auto kept = deferred.pictureBytes();
+    ASSERT_GT(kept, drawn);
+    LayoutEngine other(shaper);
+    layout = other.compose(editor.document);
+    EXPECT_EQ(deferred.synchronize(layout, false), 0u);
+    EXPECT_EQ(deferred.pictureBytes(), kept);
+    EXPECT_EQ(pixels(deferred, 0), first);
+}
