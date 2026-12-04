@@ -63,6 +63,12 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   exported table back with the same cells, merges and formatting. Nested tables
   are flattened, and RTF lists, images and notes remain partial. See
   `docs/evidence/2026-12-04-rtf-tables.md`.
+- WPS: Microsoft Works documents (Works 2 for DOS to Works 9) open as editable
+  copies through libwps, keeping text, formatting, lists and page setup;
+  omitted parts are named in the import warning. Kingsoft `.wps` files are
+  Word documents and use the DOC or DOCX reader. Nine real Works samples were
+  checked; Works 8/9 and Kingsoft-made files were not. See
+  `docs/evidence/2026-12-04-wps.md`.
 - Form controls and editing restrictions: rich text, plain text, check box,
   drop-down list, combo box and date content controls; Word's read-only,
   comments, tracked-changes and forms protection; regions everyone may edit.
