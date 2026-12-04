@@ -6,6 +6,9 @@ dictionary, e.g. hunspell-en-us), libwps with librevenge (optional: without it M
 documents do not open) and GoogleTest. Qt PrintSupport is part of qt6-base.
 All document operations are native.
 
+Skia must be the tested m143 build (commit da51f0d6); CMake refuses any other unless
+`-DWORDFORGE_ALLOW_UNTESTED_SKIA=ON`. See `docs/compat/skia-matrix.md`.
+
 Initial Windows ARM64 environment: `C:/dev/wordforge-deps/msys64`, CLANGARM64.
 Launch its shell with `MSYSTEM=CLANGARM64`, then:
 
