@@ -6,6 +6,7 @@
 #include "core/rendering/page_export.hpp"
 #include <QApplication>
 #include <QDateTime>
+#include <QLocale>
 #include <QTime>
 #include <QClipboard>
 #include <QContextMenuEvent>
@@ -224,9 +225,73 @@ QString userName() {
     return qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "Author")).left(80);
 }
 } // namespace
-bool PageView::change(const std::function<void(Editor &)> &command) {
-    if (readOnly_)
+QString PageView::protectionSummary() const {
+    const auto &protection = editor_.document.protection;
+    switch (protection.mode) {
+    case ProtectionMode::ReadOnly:
+        return editor_.document.editableRegions.empty() ? "Read only" : "Read only except editable regions";
+    case ProtectionMode::Comments:
+        return "Protected: comments only";
+    case ProtectionMode::TrackedChanges:
+        return "Protected: changes are tracked";
+    case ProtectionMode::Forms:
+        return "Protected: filling in forms";
+    case ProtectionMode::None:
+        break;
+    }
+    return protection.formatting ? "Protected: formatting is restricted" : QString{};
+}
+Selection PageView::eraseRange(bool backward) const {
+    auto range = editor_.selection;
+    if (range.anchor != range.focus)
+        return range;
+    const auto &paragraphs = editor_.document.paragraphs;
+    auto &p = backward ? range.anchor : range.focus;
+    const auto length = paragraphs[p.paragraph].text().size();
+    if (backward && p.offset)
+        --p.offset;
+    else if (backward && p.paragraph)
+        p = {p.paragraph - 1, paragraphs[p.paragraph - 1].text().size()};
+    else if (!backward && p.offset < length)
+        ++p.offset;
+    else if (!backward && p.paragraph + 1 < paragraphs.size())
+        p = {p.paragraph + 1, 0};
+    return range;
+}
+bool PageView::allowed(Edit kind, std::optional<Selection> range) const {
+    const auto &protection = editor_.document.protection;
+    switch (kind) {
+    case Edit::History:
+        return true;
+    case Edit::Text: {
+        const auto selection = range.value_or(editor_.selection);
+        const auto start = std::min(selection.anchor, selection.focus),
+                   end = std::max(selection.anchor, selection.focus);
+        return editor_.editable(start, end);
+    }
+    case Edit::Comment:
+        return protection.mode == ProtectionMode::None || protection.mode == ProtectionMode::Comments ||
+               protection.mode == ProtectionMode::TrackedChanges ||
+               (protection.mode == ProtectionMode::ReadOnly && editor_.selectionEditable());
+    case Edit::Fill: // checked by the caller with Editor::fillable
+        return true;
+    case Edit::Protection:
+        return !protection.password;
+    case Edit::Review:
+        return protection.mode == ProtectionMode::None && editor_.structureEditable();
+    case Edit::Structure:
+        return editor_.structureEditable();
+    }
+    return false;
+}
+bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
+                      std::optional<Selection> range) {
+    if (!allowed(kind, range)) {
+        const auto summary = protectionSummary();
+        emit editRefused(summary.isEmpty() ? QString("This content control cannot be edited here")
+                                           : "This part of the document is protected (" + summary + ")");
         return false;
+    }
     try {
         const auto revision = editor_.document.revision;
         Editor candidate = editor_;
@@ -263,7 +328,6 @@ bool PageView::change(const std::function<void(Editor &)> &command) {
     }
 }
 void PageView::setDocument(Document d) {
-    const bool readOnly = docxEditingRestricted(d);
     Editor candidate = editor_;
     candidate.reset(std::move(d));
     try {
@@ -275,8 +339,6 @@ void PageView::setDocument(Document d) {
         invalidateScene();
         editor_ = std::move(candidate);
         layout_ = std::move(nextLayout);
-        readOnly_ = readOnly;
-        setAttribute(Qt::WA_InputMethodEnabled, !readOnly_);
         preedit_.clear();
         displayCaret_ = editor_.selection.focus;
         emit layoutChanged();
@@ -337,7 +399,7 @@ bool PageView::replaceCurrent(const QString &query, const QString &replacement) 
     return editor_.document.revision != revision;
 }
 void PageView::insertText(const QString &text) {
-    change([&](Editor &candidate) { candidate.replace(text.toStdU16String()); });
+    change([&](Editor &candidate) { candidate.replace(text.toStdU16String()); }, Edit::Text);
 }
 bool PageView::insertPicture(const QString &path) {
     try {
@@ -405,26 +467,31 @@ bool PageView::addComment(const std::u16string &text) {
     const auto date = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     return change([&](Editor &candidate) {
         candidate.addComment(text, userName().toStdString(), date.toStdString());
-    });
+    }, Edit::Comment);
 }
 bool PageView::setTrackChanges(bool on) {
+    // Protection for tracked changes keeps tracking on, and changes can't be accepted or rejected.
+    if (editor_.document.protection.mode == ProtectionMode::TrackedChanges && !on) {
+        emit editRefused("This document is protected: changes are tracked");
+        return false;
+    }
     return change([on](Editor &candidate) { candidate.setTrackChanges(on); });
 }
 bool PageView::acceptChanges() {
     bool found = false;
-    change([&](Editor &candidate) { found = candidate.acceptChanges(); });
+    change([&](Editor &candidate) { found = candidate.acceptChanges(); }, Edit::Review);
     return found;
 }
 bool PageView::rejectChanges() {
     bool found = false;
-    change([&](Editor &candidate) { found = candidate.rejectChanges(); });
+    change([&](Editor &candidate) { found = candidate.rejectChanges(); }, Edit::Review);
     return found;
 }
 bool PageView::acceptAllChanges() {
-    return change([](Editor &candidate) { candidate.acceptAllChanges(); });
+    return change([](Editor &candidate) { candidate.acceptAllChanges(); }, Edit::Review);
 }
 bool PageView::rejectAllChanges() {
-    return change([](Editor &candidate) { candidate.rejectAllChanges(); });
+    return change([](Editor &candidate) { candidate.rejectAllChanges(); }, Edit::Review);
 }
 bool PageView::nextChange() {
     if (!editor_.nextChange())
@@ -433,10 +500,10 @@ bool PageView::nextChange() {
     return true;
 }
 bool PageView::setCommentText(std::uint64_t id, const std::u16string &text) {
-    return change([&](Editor &candidate) { candidate.setCommentText(id, text); });
+    return change([&](Editor &candidate) { candidate.setCommentText(id, text); }, Edit::Comment);
 }
 bool PageView::deleteComment(std::uint64_t id) {
-    return change([&](Editor &candidate) { candidate.deleteComment(id); });
+    return change([&](Editor &candidate) { candidate.deleteComment(id); }, Edit::Comment);
 }
 std::optional<std::uint64_t> PageView::commentAtCaret() const {
     const auto caret = editor_.selection.focus;
@@ -451,6 +518,70 @@ void PageView::selectRange(Selection range) {
     moveCaret(range.anchor, false);
     moveCaret(range.focus, true);
     setFocus();
+}
+bool PageView::insertContentControl(ContentControlKind kind) {
+    const auto selection = editor_.selection;
+    // A rich text control over several paragraphs covers them whole, as a block.
+    const bool block = kind == ContentControlKind::RichText && selection.anchor.paragraph != selection.focus.paragraph;
+    return change([&](Editor &candidate) { candidate.insertContentControl(kind, block); });
+}
+bool PageView::setContentControlProperties(const ContentControl &control) {
+    return change([&](Editor &candidate) { candidate.setContentControlProperties(control); });
+}
+bool PageView::removeContentControl(std::uint64_t id) {
+    return change([&](Editor &candidate) { candidate.removeContentControl(id); });
+}
+bool PageView::setContentControlChecked(std::uint64_t id, bool checked) {
+    if (!editor_.fillable(id)) {
+        emit editRefused("This content control cannot be changed");
+        return false;
+    }
+    return change([&](Editor &candidate) { candidate.setContentControlChecked(id, checked); }, Edit::Fill);
+}
+bool PageView::chooseContentControlItem(std::uint64_t id, std::size_t index) {
+    if (!editor_.fillable(id)) {
+        emit editRefused("This content control cannot be changed");
+        return false;
+    }
+    return change([&](Editor &candidate) { candidate.chooseContentControlItem(id, index); }, Edit::Fill);
+}
+bool PageView::setContentControlDate(std::uint64_t id, QDate date) {
+    if (!editor_.fillable(id) || !date.isValid()) {
+        emit editRefused("This content control cannot be changed");
+        return false;
+    }
+    std::string format;
+    for (const auto &control : editor_.document.controls)
+        if (control.id == id)
+            format = control.dateFormat;
+    // Word's date formats (M/d/yyyy, dddd, MMMM d...) read the same in Qt, in English as Word's
+    // default language.
+    const auto text = QLocale(QLocale::English, QLocale::UnitedStates)
+                          .toString(date, QString::fromStdString(format.empty() ? "M/d/yyyy" : format));
+    return change([&](Editor &candidate) {
+        candidate.setContentControlDate(id, date.toString(Qt::ISODate).toStdString(), text.toStdU16String());
+    }, Edit::Fill);
+}
+bool PageView::setProtection(Protection protection) {
+    const bool changed = change([&](Editor &candidate) { candidate.setProtection(protection); }, Edit::Protection);
+    if (changed)
+        emit selectionChanged(); // commands enabled by the protection follow it
+    return changed;
+}
+bool PageView::addEditableRegion() {
+    return change([](Editor &candidate) { candidate.addEditableRegion(); }, Edit::Protection);
+}
+bool PageView::removeEditableRegion(std::uint64_t id) {
+    return change([&](Editor &candidate) { candidate.removeEditableRegion(id); }, Edit::Protection);
+}
+std::optional<std::uint64_t> PageView::editableRegionAtCaret() const {
+    const auto caret = editor_.selection.focus;
+    for (const auto &region : editor_.document.editableRegions) {
+        const auto start = editor_.document.resolve(region.start), end = editor_.document.resolve(region.end);
+        if (start && end && *start <= caret && caret <= *end)
+            return region.id;
+    }
+    return std::nullopt;
 }
 bool PageView::insertEquation(const Equation &equation) {
     return change([&](Editor &candidate) { candidate.insertEquation(equation); });
@@ -714,10 +845,10 @@ void PageView::setPage(PageStyle page) {
     change([&](Editor &candidate) { candidate.setPage(page); });
 }
 void PageView::undo() {
-    change([&](Editor &candidate) { candidate.undo(); });
+    change([&](Editor &candidate) { candidate.undo(); }, Edit::History);
 }
 void PageView::redo() {
-    change([&](Editor &candidate) { candidate.redo(); });
+    change([&](Editor &candidate) { candidate.redo(); }, Edit::History);
 }
 QString PageView::selectedText() const {
     const auto start = std::min(editor_.selection.anchor, editor_.selection.focus),
@@ -743,14 +874,10 @@ void PageView::copy() {
     QApplication::clipboard()->setMimeData(data);
 }
 void PageView::cut() {
-    if (readOnly_)
-        return;
     copy();
     insertText("");
 }
 void PageView::paste() {
-    if (readOnly_)
-        return;
     const auto *data = QApplication::clipboard()->mimeData();
     if (!data)
         return;
@@ -758,7 +885,7 @@ void PageView::paste() {
         try {
             const auto fragment = fragmentFromHtml(data->html(), editor_.typingStyle);
             if (!fragment.empty() &&
-                change([&](Editor &candidate) { candidate.insertFragment(fragment); }))
+                change([&](Editor &candidate) { candidate.insertFragment(fragment); }, Edit::Text))
                 return;
         } catch (const std::exception &error) {
             emit errorOccurred(QString::fromUtf8(error.what()));
@@ -852,6 +979,14 @@ void PageView::paintEvent(QPaintEvent *) {
                                  shadow);
                 transform(canvas);
                 renderer_.drawPage(*canvas, layout_, page);
+                // Text everyone may edit in a read-only document is shaded, as in Word.
+                if (editor_.document.protection.mode == ProtectionMode::ReadOnly)
+                    for (const auto &region : editor_.document.editableRegions) {
+                        const auto start = editor_.document.resolve(region.start),
+                                   end = editor_.document.resolve(region.end);
+                        if (start && end)
+                            renderer_.drawSelection(*canvas, layout_, {*start, *end}, page, 0x30ffd400);
+                    }
                 canvas->restore();
             }
             if (overlay) {
@@ -960,7 +1095,7 @@ bool PageView::replaceRange(std::size_t paragraph, std::size_t start, std::size_
         candidate.selection = {{paragraph, start}, {paragraph, end}};
         candidate.typingStyle = candidate.document.styleAt({paragraph, start + (start < end)});
         candidate.replace(text.toStdU16String());
-    });
+    }, Edit::Text, Selection{{paragraph, start}, {paragraph, end}});
 }
 void PageView::contextMenuEvent(QContextMenuEvent *event) {
     QMenu menu(this);
@@ -1015,8 +1150,8 @@ void PageView::contextMenuEvent(QContextMenuEvent *event) {
     auto *cutAction = menu.addAction("Cut", this, &PageView::cut);
     auto *copyAction = menu.addAction("Copy", this, &PageView::copy);
     auto *pasteAction = menu.addAction("Paste", this, &PageView::paste);
-    pasteAction->setEnabled(!readOnly_);
-    cutAction->setEnabled(selected && !readOnly_);
+    pasteAction->setEnabled(allowed(Edit::Text, std::nullopt));
+    cutAction->setEnabled(selected && allowed(Edit::Text, std::nullopt));
     copyAction->setEnabled(selected);
     menu.exec(event->globalPos());
 }
@@ -1097,17 +1232,17 @@ void PageView::keyPressEvent(QKeyEvent *event) {
     const auto text = editor_.document.paragraphs[position.paragraph].text();
     switch (event->key()) {
     case Qt::Key_Backspace:
-        change([&](Editor &candidate) { candidate.eraseBackward(); });
+        change([&](Editor &candidate) { candidate.eraseBackward(); }, Edit::Text, eraseRange(true));
         return;
     case Qt::Key_Delete:
-        change([&](Editor &candidate) { candidate.eraseForward(); });
+        change([&](Editor &candidate) { candidate.eraseForward(); }, Edit::Text, eraseRange(false));
         return;
     case Qt::Key_Return:
     case Qt::Key_Enter:
         if (event->modifiers().testFlag(Qt::ControlModifier))
             insertPageBreak();
         else
-            change([](Editor &candidate) { candidate.insertParagraphBreak(); });
+            change([](Editor &candidate) { candidate.insertParagraphBreak(); }, Edit::Text);
         return;
     case Qt::Key_Tab:
         // In a table, Tab moves to the next cell (adding a row after the last one).
@@ -1210,6 +1345,17 @@ void PageView::mousePressEvent(QMouseEvent *event) {
                 return;
             }
         moveCaret(position, event->modifiers().testFlag(Qt::ShiftModifier));
+        // Clicking a check box ticks or clears it, as in Word.
+        if (event->modifiers() == Qt::NoModifier)
+            for (const auto &control : editor_.document.controls) {
+                if (control.kind != ContentControlKind::CheckBox)
+                    continue;
+                const auto start = editor_.document.resolve(control.start), end = editor_.document.resolve(control.end);
+                if (start && end && *start <= position && position <= *end && *start != *end) {
+                    setContentControlChecked(control.id, !control.checked);
+                    break;
+                }
+            }
     } else
         QAbstractScrollArea::mousePressEvent(event);
 }
@@ -1223,7 +1369,8 @@ void PageView::mouseMoveEvent(QMouseEvent *event) {
         QToolTip::hideText();
 }
 void PageView::inputMethodEvent(QInputMethodEvent *event) {
-    if (readOnly_) {
+    if (!event->commitString().isEmpty() && !allowed(Edit::Text, std::nullopt)) {
+        emit editRefused("This part of the document is protected (" + protectionSummary() + ")");
         event->ignore();
         return;
     }

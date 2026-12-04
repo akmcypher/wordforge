@@ -1,5 +1,6 @@
 #include "core/formats/docx.hpp"
 #include "core/formats/omml.hpp"
+#include "core/formats/content_controls.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
 #include <cctype>
@@ -31,6 +32,8 @@ bool unchangedDocxModel(const Document &document, const Document &baseline) {
     if (document.page != baseline.page || document.styles != baseline.styles ||
         document.bookmarks != baseline.bookmarks || document.tables != baseline.tables ||
         document.footnotes != baseline.footnotes || document.fields != baseline.fields ||
+        document.controls != baseline.controls || document.editableRegions != baseline.editableRegions ||
+        document.protection != baseline.protection ||
         document.comments != baseline.comments || document.revisions != baseline.revisions ||
         document.lists != baseline.lists || document.trackChanges != baseline.trackChanges ||
         document.paragraphs.size() != baseline.paragraphs.size() ||
@@ -861,6 +864,63 @@ std::string withSetting(const std::string &data, const std::string &name, bool o
     settings.save(output, "", pugi::format_raw, pugi::encoding_utf8);
     return output.str();
 }
+// Word's enforced editing restrictions in its settings.
+Protection protectionOf(pugi::xml_node settings) {
+    Protection protection;
+    for (auto node : settings.children()) {
+        if (!is(node, "documentProtection"))
+            continue;
+        const auto enforcement = attr(node, "enforcement");
+        // Word treats omitted enforcement as enabled when a restriction is present.
+        if (enforcement == "0" || enforcement == "false" || enforcement == "off")
+            continue;
+        const auto edit = attr(node, "edit");
+        protection.mode = edit == "readOnly"         ? ProtectionMode::ReadOnly
+                          : edit == "comments"       ? ProtectionMode::Comments
+                          : edit == "trackedChanges" ? ProtectionMode::TrackedChanges
+                          : edit == "forms"          ? ProtectionMode::Forms
+                                                     : ProtectionMode::None;
+        const auto formatting = attr(node, "formatting");
+        protection.formatting = formatting == "1" || formatting == "true" || formatting == "on";
+        protection.password = !attr(node, "hashValue").empty() || !attr(node, "hash").empty();
+    }
+    return protection;
+}
+const char *protectionName(ProtectionMode mode) {
+    switch (mode) {
+    case ProtectionMode::ReadOnly: return "readOnly";
+    case ProtectionMode::Comments: return "comments";
+    case ProtectionMode::TrackedChanges: return "trackedChanges";
+    case ProtectionMode::Forms: return "forms";
+    default: return "none";
+    }
+}
+// Settings XML with `protection` enforced; the kept bytes (with any password hash) when they
+// already say so.
+std::string withProtection(const std::string &data, const Protection &protection) {
+    pugi::xml_document settings;
+    if (!settings.load_buffer(data.data(), data.size()) || protectionOf(settings.document_element()) == protection)
+        return data;
+    auto cleared = withSetting(data, "documentProtection", false);
+    if (protection.mode == ProtectionMode::None && !protection.formatting)
+        return cleared;
+    auto added = withSetting(cleared, "documentProtection", true);
+    pugi::xml_document result;
+    if (!result.load_buffer(added.data(), added.size()))
+        return added;
+    for (auto node : result.document_element().children())
+        if (is(node, "documentProtection")) {
+            const std::string name = node.name();
+            const auto prefix = name.substr(0, name.find(':') + 1);
+            node.append_attribute((prefix + "edit").c_str()) = protectionName(protection.mode);
+            if (protection.formatting)
+                node.append_attribute((prefix + "formatting").c_str()) = "1";
+            node.append_attribute((prefix + "enforcement").c_str()) = "1";
+        }
+    std::ostringstream output;
+    result.save(output, "", pugi::format_raw, pugi::encoding_utf8);
+    return output.str();
+}
 std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
                                                         const std::string &main,
                                                         std::vector<std::string> &warnings,
@@ -948,7 +1008,8 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
         }
     };
     roots("", true, {"core-properties", "extended-properties", "custom-properties"});
-    roots(main, false, {"theme", "settings", "fontTable", "webSettings", "customXml"});
+    // The glossary holds the building blocks of content controls' placeholder text.
+    roots(main, false, {"theme", "settings", "fontTable", "webSettings", "customXml", "glossaryDocument"});
     if (tooLarge)
         warn(warnings, "Some document parts (theme, fonts or custom data) are too large to keep.");
     // Settings name footnote separators that are not kept. (The even-page header switch is
@@ -985,6 +1046,7 @@ std::shared_ptr<const PreservedPackage> preservePackage(const opc::Parts &parts,
                                                    "commentsIds", "commentsExtensible",
                                                    "people"};
         if (relation.target.empty() || handled.contains(kind) ||
+            (kind == "glossaryDocument" && included.contains(relation.target)) ||
             (retainsMacroPackage && kind == "vbaProject"))
             continue;
         const auto found = parts.find(relation.target);
@@ -1227,31 +1289,6 @@ std::map<std::string, std::string> wordBookmarkNames(const std::vector<Bookmark>
     return result;
 }
 } // namespace
-bool docxEditingRestricted(const Document &document) {
-    if (!document.preserved)
-        return false;
-    for (const auto &part : document.preserved->parts) {
-        if (part.contentType !=
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml")
-            continue;
-        auto settings = xml(part.data);
-        for (auto node : settings.document_element().children()) {
-            if (!is(node, "documentProtection"))
-                continue;
-            const auto enforcement = attr(node, "enforcement");
-            // Word treats omitted enforcement as enabled when a restriction is present.
-            if (enforcement == "0" || enforcement == "false" || enforcement == "off")
-                continue;
-            const auto edit = attr(node, "edit");
-            const auto formatting = attr(node, "formatting");
-            if ((!edit.empty() && edit != "none") ||
-                formatting == "1" || formatting == "true" || formatting == "on")
-                return true;
-        }
-    }
-    return false;
-}
-
 DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPicture) {
     auto parts = opc::read(bytes);
     if (!parts.contains("[Content_Types].xml"))
@@ -1430,6 +1467,21 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     auto bookmarkKey = [](pugi::xml_node node) { return "\1b" + attr(node, "id"); };
     std::map<std::string, std::string> fieldInstructions;
     std::size_t fieldCount = 0;
+    // Content controls ("c" keys) and editable regions ("p" keys) join commentMarks too.
+    std::map<std::string, ContentControl> controlInfo;
+    std::size_t controlCount = 0;
+    std::map<std::string, EditableRegion> regionInfo;
+    auto regionFrom = [](pugi::xml_node perm) {
+        EditableRegion region;
+        const auto group = attr(perm, "edGrp"), person = attr(perm, "ed");
+        region.group = person.empty();
+        region.editor = !person.empty() ? person : !group.empty() ? group : std::string("everyone");
+        if (region.editor.size() > 256)
+            region.editor = "everyone";
+        std::replace_if(region.editor.begin(), region.editor.end(),
+                        [](char c) { return static_cast<unsigned char>(c) < 0x20; }, ' ');
+        return region;
+    };
     if (!body)
         throw std::runtime_error("DOCX document has no body");
     DocxImport result;
@@ -1444,6 +1496,24 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // A bookmark mark between paragraphs (in the body, a table, a row or a cell): a start
     // goes to the next paragraph's start, an end to the end of the paragraph before it.
     auto blockBookmark = [&](pugi::xml_node node) {
+        if (is(node, "permStart")) {
+            const auto key = "p" + attr(node, "id");
+            regionInfo[key] = regionFrom(node);
+            pendingBookmarks.push_back(key);
+            return true;
+        }
+        if (is(node, "permEnd")) {
+            const auto key = "p" + attr(node, "id");
+            const auto pending = std::find(pendingBookmarks.begin(), pendingBookmarks.end(), key);
+            if (pending != pendingBookmarks.end()) {
+                pendingBookmarks.erase(pending); // an empty region
+                regionInfo.erase(key);
+            } else if (!document.paragraphs.empty()) {
+                const auto &last = document.paragraphs.back();
+                commentMarks.push_back({key, false, last.id, last.text().size()});
+            }
+            return true;
+        }
         if (is(node, "bookmarkStart")) {
             bookmarkNames.emplace_back(bookmarkKey(node), attr(node, "name"));
             pendingBookmarks.push_back(bookmarkKey(node));
@@ -2161,6 +2231,33 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     marks.push_back({bookmarkKey(run), is(run, "bookmarkStart"), 0, offset});
                     continue;
                 }
+                if (is(run, "permStart") || is(run, "permEnd")) {
+                    std::size_t offset = 0;
+                    for (const auto &existing : paragraph.runs)
+                        offset += existing.text().size();
+                    const auto key = "p" + attr(run, "id");
+                    if (is(run, "permStart"))
+                        regionInfo[key] = regionFrom(run);
+                    marks.push_back({key, is(run, "permStart"), 0, offset});
+                    continue;
+                }
+                if (is(run, "sdt")) {
+                    auto here = [&] {
+                        std::size_t offset = 0;
+                        for (const auto &existing : paragraph.runs)
+                            offset += existing.text().size();
+                        return offset;
+                    };
+                    const auto key = "c" + std::to_string(++controlCount);
+                    auto control = readContentControl(child(run, "sdtPr"));
+                    control.block = false;
+                    controlInfo[key] = std::move(control);
+                    marks.push_back({key, true, 0, here()});
+                    if (const auto content = child(run, "sdtContent"))
+                        readRuns(content, depth + 1);
+                    marks.push_back({key, false, 0, here()});
+                    continue;
+                }
                 if (is(run, "commentRangeStart") || is(run, "commentRangeEnd")) {
                     std::size_t offset = 0;
                     for (const auto &existing : paragraph.runs)
@@ -2430,6 +2527,30 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // cells hold paragraphs. Merged cells are split; nested tables are flattened into the
     // cell that holds them; larger tables become plain paragraphs.
     bool nestedWarned = false;
+    // Block content controls: their paragraphs (and tables, outside cells) are read in place.
+    std::function<void(pugi::xml_node, const std::optional<TableCell> &, unsigned)> readBlockSdt;
+    // Rows and cells inside content controls: the controls are removed, their rows and cells kept.
+    bool unwrappedWarned = false;
+    std::function<void(pugi::xml_node, std::vector<pugi::xml_node> &, unsigned)> unwrapControls =
+        [&](pugi::xml_node parent, std::vector<pugi::xml_node> &out, unsigned depth) {
+            if (depth > 32)
+                throw std::runtime_error("Excessively nested DOCX content controls");
+            for (auto item : parent.children()) {
+                if (is(item, "sdt")) {
+                    if (!unwrappedWarned)
+                        warn(warnings, "Content controls around table rows or cells are removed; "
+                                       "their rows and cells are kept.");
+                    unwrappedWarned = true;
+                    unwrapControls(child(item, "sdtContent"), out, depth + 1);
+                } else
+                    out.push_back(item);
+            }
+        };
+    auto unwrapped = [&](pugi::xml_node parent) {
+        std::vector<pugi::xml_node> out;
+        unwrapControls(parent, out, 0);
+        return out;
+    };
     std::function<void(pugi::xml_node, const std::optional<TableCell> &, unsigned)> readCell =
         [&](pugi::xml_node cellNode, const std::optional<TableCell> &cell, unsigned depth) {
             if (depth > 16)
@@ -2439,6 +2560,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     continue;
                 if (is(item, "p"))
                     readParagraph(item, cell);
+                else if (is(item, "sdt"))
+                    readBlockSdt(item, cell, 0);
                 else if (is(item, "tbl")) {
                     if (!nestedWarned)
                         warn(warnings,
@@ -2467,7 +2590,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             int vertical;
         };
         std::vector<Span> spans;
-        for (auto row : table.children()) {
+        for (auto row : unwrapped(table)) {
             if (row.type() != pugi::node_element || is(row, "tblPr") || is(row, "tblGrid"))
                 continue;
             if (!is(row, "tr")) {
@@ -2476,7 +2599,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 continue;
             }
             std::vector<pugi::xml_node> cells;
-            for (auto cell : row.children()) {
+            for (auto cell : unwrapped(row)) {
                 if (!is(cell, "tc")) {
                     if (cell.type() == pugi::node_element && !is(cell, "trPr") &&
                         !is(cell, "tblPrEx") && !blockBookmark(cell))
@@ -3092,6 +3215,35 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             (header ? document.page.header : document.page.footer) = readBand(id, header);
         }
     };
+    readBlockSdt = [&](pugi::xml_node sdt, const std::optional<TableCell> &cell, unsigned depth) {
+        if (depth > 32)
+            throw std::runtime_error("Excessively nested DOCX content controls");
+        const auto key = "c" + std::to_string(++controlCount);
+        auto control = readContentControl(child(sdt, "sdtPr"));
+        control.block = true;
+        controlInfo[key] = std::move(control);
+        pendingBookmarks.push_back(key);
+        for (auto item : child(sdt, "sdtContent").children()) {
+            if (item.type() != pugi::node_element)
+                continue;
+            if (is(item, "p"))
+                readParagraph(item, cell);
+            else if (is(item, "tbl") && !cell)
+                readTable(item);
+            else if (is(item, "sdt"))
+                readBlockSdt(item, cell, depth + 1);
+            else if (!blockBookmark(item))
+                opaqueWarning("Unsupported document content was omitted: " + local(item.name()));
+        }
+        const auto pending = std::find(pendingBookmarks.begin(), pendingBookmarks.end(), key);
+        if (pending != pendingBookmarks.end()) {
+            pendingBookmarks.erase(pending); // nothing inside
+            controlInfo.erase(key);
+        } else if (!document.paragraphs.empty()) {
+            const auto &last = document.paragraphs.back();
+            commentMarks.push_back({key, false, last.id, last.text().size()});
+        }
+    };
     for (auto node : body.children()) {
         if (node.type() != pugi::node_element)
             continue;
@@ -3112,6 +3264,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         }
         if (is(node, "tbl")) {
             readTable(node);
+            continue;
+        }
+        if (is(node, "sdt")) {
+            readBlockSdt(node, std::nullopt, 0);
             continue;
         }
         if (blockBookmark(node))
@@ -3306,6 +3462,85 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (dropped)
             warn(warnings, "Some fields were kept as plain text.");
     }
+    // Content controls and editable regions from their marks: a control that does not nest,
+    // or a range that does not resolve, is left out and its text kept.
+    if (!controlInfo.empty() || !regionInfo.empty()) {
+        std::map<std::string, std::pair<std::optional<Anchor>, std::optional<Anchor>>> ranges;
+        for (const auto &mark : commentMarks) {
+            if (!mark.id.starts_with("c") && !mark.id.starts_with("p"))
+                continue;
+            auto &range = ranges[mark.id];
+            auto &slot = mark.start ? range.first : range.second;
+            if (!slot)
+                slot = Anchor{mark.paragraph, mark.offset, mark.start ? Affinity::Before : Affinity::After};
+        }
+        auto resolveRange = [&](const std::string &key) -> std::optional<std::pair<Anchor, Anchor>> {
+            const auto found = ranges.find(key);
+            if (found == ranges.end() || !found->second.first || !found->second.second)
+                return {};
+            auto start = snap(*found->second.first), end = snap(*found->second.second);
+            start.affinity = Affinity::Before;
+            end.affinity = Affinity::After;
+            const auto from = document.resolve(start), to = document.resolve(end);
+            if (!from || !to || *to < *from)
+                return {};
+            return std::pair{start, end};
+        };
+        bool droppedControls = false;
+        struct Candidate {
+            Position from, to;
+            ContentControl control;
+        };
+        std::vector<Candidate> candidates;
+        for (std::size_t n = 1; n <= controlCount; ++n) {
+            const auto key = "c" + std::to_string(n);
+            const auto info = controlInfo.find(key);
+            if (info == controlInfo.end())
+                continue;
+            const auto range = resolveRange(key);
+            if (!range || candidates.size() >= 100000) {
+                droppedControls = true;
+                continue;
+            }
+            auto control = info->second;
+            control.start = range->first;
+            control.end = range->second;
+            candidates.push_back({*document.resolve(range->first), *document.resolve(range->second), std::move(control)});
+        }
+        // Outer controls first; one that crosses an open control is left out.
+        std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+            return a.from < b.from || (a.from == b.from && b.to < a.to);
+        });
+        std::vector<Position> open;
+        for (auto &candidate : candidates) {
+            while (!open.empty() && open.back() <= candidate.from &&
+                   !(open.back() == candidate.from && candidate.from == candidate.to))
+                open.pop_back();
+            if (!open.empty() && open.back() < candidate.to) {
+                droppedControls = true;
+                continue;
+            }
+            open.push_back(candidate.to);
+            candidate.control.id = document.allocateId();
+            document.controls.push_back(std::move(candidate.control));
+        }
+        if (droppedControls)
+            warn(warnings, "Some content controls were removed; their text is kept.");
+        bool droppedRegions = false;
+        for (auto &[key, region] : regionInfo) {
+            const auto range = resolveRange(key);
+            if (!range || document.editableRegions.size() >= 100000) {
+                droppedRegions = true;
+                continue;
+            }
+            region.id = document.allocateId();
+            region.start = range->first;
+            region.end = range->second;
+            document.editableRegions.push_back(region);
+        }
+        if (droppedRegions)
+            warn(warnings, "Some editable regions without a marked range were omitted.");
+    }
     // Bookmarks from their marks: a range, or a place where start and end meet. Word's names
     // are unique; a repeated or unusable name, or one without a start, is left out.
     if (!bookmarkNames.empty()) {
@@ -3428,10 +3663,15 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                                                     attr(node, "val") != "off";
                         else if (is(node, "evenAndOddHeaders"))
                             document.page.differentOddEven = enabled(node);
+                        else if (is(node, "documentProtection"))
+                            document.protection = protectionOf(settings.document_element());
                         else if (is(node, "defaultTabStop") && twips(attr(node, "val")) != 720)
                             warn(warnings, "The custom default tab interval is preserved, but "
                                            "Wordforge displays automatic tabs every 36 points.");
             }
+    // Changes in a document protected for tracked changes are always tracked.
+    if (document.protection.mode == ProtectionMode::TrackedChanges)
+        document.trackChanges = true;
     // Word ignores even-page headers unless the settings ask for them.
     if (!document.page.differentOddEven)
         document.page.evenHeader = document.page.evenFooter = {};
@@ -3445,7 +3685,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     else if (hasMacroParts)
         warn(warnings, "The file declares macro data without a macro-enabled main part. "
                        "The original package cannot be saved.");
-    if (opaqueContent || hasMacroParts || macroPackage || docxEditingRestricted(document)) {
+    if (opaqueContent || hasMacroParts || macroPackage) {
         // opc::read verified paths, duplicates, checksums, count and package/expansion
         // limits before these bytes became eligible for exact no-edit roundtrip.
         document.pruneUnusedImages();
@@ -3584,8 +3824,6 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                                      "link targets rejected during import.");
         if (unchangedDocxModel(document, document.docxSource->baseline))
             return document.docxSource->bytes;
-        if (docxEditingRestricted(document.docxSource->baseline))
-            throw std::runtime_error("Cannot save changes to a Word document with enforced editing restrictions.");
         if (auto edited = preservedTextEdit(document, *document.docxSource)) return *edited;
         throw std::runtime_error("Cannot preserve unsupported content for this DOCX edit. "
                                  "Only one uniquely mapped plain text span can be changed; "
@@ -3664,7 +3902,18 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         bool field = false;
         bool empty = false; // a field with no result: written whole at its start
         bool bookmark = false; // id: the bookmark's index in document.bookmarks
+        bool control = false;  // id: the control's index in exportedControls
+        bool region = false;   // id: the editable region's index in document.editableRegions
     };
+    // Content controls with their text (for the chosen list item).
+    std::vector<std::pair<const ContentControl *, std::u16string>> exportedControls;
+    // Controls around whole paragraphs (and tables), by the paragraph they start at; and
+    // controls around paragraphs in one table cell.
+    struct BlockOpen {
+        std::size_t end, index;
+        bool cell;
+    };
+    std::map<std::size_t, std::vector<BlockOpen>> blockOpens; // by the paragraph they start at
     const auto bookmarkNames = wordBookmarkNames(document.bookmarks);
     // A table or cell border side: a line in its style, or nil for none.
     auto writeBorder = [](pugi::xml_node border, const TableBorder &line) {
@@ -3725,6 +3974,64 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             if (!empty)
                 markers[end.paragraph].push_back({end.offset, true, id, true});
         }
+        // Content controls: inside one paragraph as inline controls; around whole paragraphs
+        // (a table only whole) as block controls, in the body or in one table cell.
+        {
+            struct Placed {
+                Position from, to;
+                const ContentControl *control;
+            };
+            std::vector<Placed> placed;
+            for (const auto &control : document.controls) {
+                const auto from = document.resolve(control.start), to = document.resolve(control.end);
+                if (from && to && written(from->paragraph) && written(to->paragraph))
+                    placed.push_back({*from, *to, &control});
+            }
+            std::stable_sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) {
+                return a.from < b.from || (a.from == b.from && b.to < a.to);
+            });
+            auto tableStart = [&](std::size_t index) {
+                const auto &cell = document.paragraphs[index].cell;
+                return !cell || index == 0 || !document.paragraphs[index - 1].cell ||
+                       document.paragraphs[index - 1].cell->tableId != cell->tableId;
+            };
+            auto tableEnd = [&](std::size_t index) {
+                const auto &cell = document.paragraphs[index].cell;
+                return !cell || index + 1 == document.paragraphs.size() || !document.paragraphs[index + 1].cell ||
+                       document.paragraphs[index + 1].cell->tableId != cell->tableId;
+            };
+            for (const auto &[from, to, control] : placed) {
+                const auto &first = document.paragraphs[from.paragraph], &last = document.paragraphs[to.paragraph];
+                const bool whole = from.offset == 0 && to.offset == last.text().size();
+                std::u16string text;
+                if (from.paragraph == to.paragraph)
+                    text = first.text().substr(from.offset, to.offset - from.offset);
+                const auto index = exportedControls.size();
+                if (from.paragraph == to.paragraph && !(control->block && whole)) {
+                    exportedControls.emplace_back(control, text);
+                    const bool empty = from == to;
+                    markers[from.paragraph].push_back({from.offset, false, index, false, empty, false, true});
+                    if (!empty)
+                        markers[to.paragraph].push_back({to.offset, true, index, false, false, false, true});
+                    continue;
+                }
+                // Around paragraphs: in one cell, or in the body around whole tables.
+                const bool oneCell = first.cell && last.cell && *first.cell == *last.cell;
+                if (!oneCell && !(tableStart(from.paragraph) && tableEnd(to.paragraph)))
+                    continue; // starts or ends inside a table: not written
+                exportedControls.emplace_back(control, text);
+                blockOpens[from.paragraph].push_back({to.paragraph, index, oneCell});
+            }
+        }
+        // Editable regions: w:permStart and w:permEnd.
+        for (std::size_t n = 0; n < document.editableRegions.size(); ++n) {
+            const auto &region = document.editableRegions[n];
+            const auto start = document.resolve(region.start), end = document.resolve(region.end);
+            if (!start || !end || !written(start->paragraph) || !written(end->paragraph))
+                continue;
+            markers[start->paragraph].push_back({start->offset, false, n, false, false, false, false, true});
+            markers[end->paragraph].push_back({end->offset, true, n, false, false, false, false, true});
+        }
         // Bookmarks: a place is written as a start and an end together.
         for (std::size_t n = 0; n < document.bookmarks.size(); ++n) {
             const auto &bookmark = document.bookmarks[n];
@@ -3744,12 +4051,16 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 if (a.offset != b.offset)
                     return a.offset < b.offset;
                 auto phase = [](const Marker &m) {
-                    return m.field      ? (m.end ? 0 : 4)
+                    return m.control    ? (m.end ? -1 : 6)
+                           : m.region   ? (m.end ? 1 : 3)
+                           : m.field    ? (m.end ? 0 : 4)
                            : m.bookmark ? (m.end ? 1 : 3)
                                         : (m.end ? 5 : 2);
                 };
                 if (phase(a) != phase(b))
                     return phase(a) < phase(b);
+                if (a.control)
+                    return a.end ? a.id > b.id : a.id < b.id; // inner ends first, outer starts first
                 return a.field && (a.end ? a.id > b.id : a.id < b.id);
             });
     }
@@ -3817,15 +4128,38 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
     pugi::xml_node tableNode, rowNode, cellNode;
     std::vector<double> edges;
     std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
+    // Open block content controls: where body content and cell content go, and the
+    // paragraphs they end at.
+    pugi::xml_node bodyTarget = body, cellOwner, cellTarget;
+    std::vector<std::size_t> bodyControls, cellControls;
+    auto openControl = [&](pugi::xml_node &into, std::size_t index) {
+        auto sdt = element(into, "sdt");
+        const auto &[control, text] = exportedControls[index];
+        writeContentControl(*control, text, sdt, static_cast<int>(index + 1));
+        into = element(sdt, "sdtContent");
+    };
     for (std::size_t paragraphIndex = 0; paragraphIndex < document.paragraphs.size();
          ++paragraphIndex) {
         const auto &paragraph = document.paragraphs[paragraphIndex];
-        auto parent = body;
+        for (auto *open : {&bodyControls, &cellControls})
+            while (!open->empty() && open->back() < paragraphIndex) {
+                auto &into = open == &bodyControls ? bodyTarget : cellTarget;
+                into = into.parent().parent();
+                open->pop_back();
+            }
+        const auto opens = blockOpens.find(paragraphIndex);
+        if (opens != blockOpens.end())
+            for (const auto &open : opens->second)
+                if (!open.cell) {
+                    openControl(bodyTarget, open.index);
+                    bodyControls.push_back(open.end);
+                }
+        auto parent = bodyTarget;
         if (paragraph.cell) {
             const auto &cell = *paragraph.cell;
             if (!previousCell || previousCell->tableId != cell.tableId) {
                 const auto &table = *tables.at(cell.tableId);
-                tableNode = element(body, "tbl");
+                tableNode = element(bodyTarget, "tbl");
                 auto properties = element(tableNode, "tblPr");
                 const auto width = (document.page.contentWidth()) * 20;
                 edges = columnEdges(table, document.page.contentWidth());
@@ -3922,6 +4256,17 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 parent = anchors.at({merge->row, merge->column});
             } else
                 parent = cellNode;
+            if (parent != cellOwner) {
+                cellOwner = cellTarget = parent;
+                cellControls.clear();
+            }
+            if (opens != blockOpens.end())
+                for (const auto &open : opens->second)
+                    if (open.cell) {
+                        openControl(cellTarget, open.index);
+                        cellControls.push_back(open.end);
+                    }
+            parent = cellTarget;
         } else if (previousCell) {
             ownNum = {};
         }
@@ -3991,6 +4336,8 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             }
         }
         std::size_t nextMarker = 0;
+        // Runs and marks go into the paragraph, or into the open inline content control.
+        pugi::xml_node target = p;
         pugi::xml_node hyperlink; // the open w:hyperlink, while runs continue its target
         std::string hyperlinkTarget;
         // Field characters go inside an open link when the link continues past them.
@@ -4004,14 +4351,36 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             const auto &list = paragraphMarkers->second;
             while (nextMarker < list.size() && list[nextMarker].offset <= upTo) {
                 const auto &marker = list[nextMarker++];
+                if (marker.control) {
+                    if (marker.end) {
+                        target = target.parent().parent(); // out of w:sdtContent and w:sdt
+                    } else {
+                        auto sdt = element(target, "sdt");
+                        const auto &[control, text] = exportedControls[marker.id];
+                        writeContentControl(*control, text, sdt, static_cast<int>(marker.id + 1));
+                        target = element(sdt, "sdtContent");
+                        if (marker.empty)
+                            target = target.parent().parent();
+                    }
+                    hyperlink = {};
+                    continue;
+                }
+                if (marker.region) {
+                    const auto &region = document.editableRegions[marker.id];
+                    auto node = element(target, marker.end ? "permEnd" : "permStart");
+                    set(node, "id", static_cast<double>(marker.id + 1));
+                    if (!marker.end)
+                        set(node, region.group ? "edGrp" : "ed", region.editor);
+                    continue;
+                }
                 if (marker.field) {
                     if (marker.end) {
                         // Beside its begin: inside the link only if that one is still open.
                         const auto saved = fieldTarget;
                         fieldTarget = hyperlink && fieldParents[marker.id] == hyperlink &&
-                                              p.last_child() == hyperlink
+                                              target.last_child() == hyperlink
                                           ? hyperlink
-                                          : p;
+                                          : target;
                         fieldChar("end");
                         fieldTarget = saved;
                         continue;
@@ -4029,32 +4398,32 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 }
                 if (marker.bookmark) {
                     if (!marker.end) {
-                        auto start = element(p, "bookmarkStart");
+                        auto start = element(target, "bookmarkStart");
                         set(start, "id", static_cast<double>(marker.id));
                         set(start, "name",
                             bookmarkNames.at(document.bookmarks[marker.id].name));
                     }
                     if (marker.end || marker.empty)
-                        set(element(p, "bookmarkEnd"), "id", static_cast<double>(marker.id));
+                        set(element(target, "bookmarkEnd"), "id", static_cast<double>(marker.id));
                     continue;
                 }
-                set(element(p, marker.end ? "commentRangeEnd" : "commentRangeStart"), "id",
+                set(element(target, marker.end ? "commentRangeEnd" : "commentRangeStart"), "id",
                     static_cast<double>(marker.id));
                 if (marker.end)
-                    set(element(element(p, "r"), "commentReference"), "id",
+                    set(element(element(target, "r"), "commentReference"), "id",
                         static_cast<double>(marker.id));
             }
         };
         for (const auto &[pieceOffset, run] : pieces) {
-            fieldTarget = hyperlink && p.last_child() == hyperlink && run.link == hyperlinkTarget
+            fieldTarget = hyperlink && target.last_child() == hyperlink && run.link == hyperlinkTarget
                               ? hyperlink
-                              : p;
+                              : target;
             emitMarkers(pieceOffset);
             // Links wrap runs: w:hyperlink, then tracked changes (w:ins, then w:del inside).
-            auto container = p;
+            auto container = target;
             if (!run.link.empty()) {
-                if (!hyperlink || p.last_child() != hyperlink || hyperlinkTarget != run.link) {
-                    hyperlink = element(p, "hyperlink");
+                if (!hyperlink || target.last_child() != hyperlink || hyperlinkTarget != run.link) {
+                    hyperlink = element(target, "hyperlink");
                     hyperlinkTarget = run.link;
                     if (run.link[0] == '#') {
                         const auto found = bookmarkNames.find(run.link.substr(1));
@@ -4582,12 +4951,21 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                         return part.contentType == "application/vnd.openxmlformats-"
                                                    "officedocument.wordprocessingml.settings+xml";
                     });
-    if ((document.trackChanges || document.page.differentOddEven) && !keptSettings) {
+    const bool protectedDocument =
+        document.protection.mode != ProtectionMode::None || document.protection.formatting;
+    if ((document.trackChanges || document.page.differentOddEven || protectedDocument) && !keptSettings) {
         pugi::xml_document settings, types, relationships;
         auto root = settings.append_child("w:settings");
         root.append_attribute("xmlns:w") = wordNs;
         if (document.trackChanges)
             element(root, "trackRevisions");
+        if (protectedDocument) {
+            auto protection = element(root, "documentProtection");
+            set(protection, "edit", std::string(protectionName(document.protection.mode)));
+            if (document.protection.formatting)
+                set(protection, "formatting", std::string("1"));
+            set(protection, "enforcement", std::string("1"));
+        }
         if (document.page.differentOddEven)
             element(root, "evenAndOddHeaders");
         types.load_string(parts.at("[Content_Types].xml").c_str());
@@ -4618,10 +4996,11 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
             if (!parts
                      .emplace(part.path, settings
-                                             ? withSetting(withSetting(part.data, "trackRevisions",
+                                             ? withProtection(withSetting(withSetting(part.data, "trackRevisions",
                                                                        document.trackChanges),
                                                            "evenAndOddHeaders",
-                                                           document.page.differentOddEven)
+                                                           document.page.differentOddEven),
+                                                              document.protection)
                                                   : part.data)
                      .second)
                 throw std::runtime_error("A kept document part collides with generated content");

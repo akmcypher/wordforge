@@ -356,6 +356,7 @@ std::string serializeHtml(const Document &document) {
     validateDocument(document);
     if (!document.tables.empty() || !document.images.empty() || !document.footnotes.empty() ||
         !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
+        !document.controls.empty() || !document.editableRegions.empty() || document.protection != Protection{} ||
         !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
         document.preserved || document.docxSource || document.page != PageStyle{} ||
         document.styles != builtinStyles())

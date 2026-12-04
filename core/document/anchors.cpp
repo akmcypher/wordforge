@@ -47,6 +47,14 @@ std::vector<Anchor *> Document::anchors() {
         result.push_back(&field.start);
         result.push_back(&field.end);
     }
+    for (auto &control : controls) {
+        result.push_back(&control.start);
+        result.push_back(&control.end);
+    }
+    for (auto &region : editableRegions) {
+        result.push_back(&region.start);
+        result.push_back(&region.end);
+    }
     return result;
 }
 std::vector<const Anchor *> Document::anchors() const {
@@ -63,6 +71,14 @@ std::vector<const Anchor *> Document::anchors() const {
     for (const auto &field : fields) {
         result.push_back(&field.start);
         result.push_back(&field.end);
+    }
+    for (const auto &control : controls) {
+        result.push_back(&control.start);
+        result.push_back(&control.end);
+    }
+    for (const auto &region : editableRegions) {
+        result.push_back(&region.start);
+        result.push_back(&region.end);
     }
     return result;
 }

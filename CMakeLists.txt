@@ -46,10 +46,10 @@ if(NOT WORDFORGE_BUILD_ID)
     set(WORDFORGE_BUILD_ID "local")
   endif()
 endif()
-add_library(wordforge_core core/document/document.cpp core/document/paragraph_list.cpp core/document/anchors.cpp core/document/fields.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp core/document/math.cpp)
+add_library(wordforge_core core/document/document.cpp core/document/paragraph_list.cpp core/document/anchors.cpp core/document/fields.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp core/document/math.cpp core/document/controls.cpp)
 target_include_directories(wordforge_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(wordforge_core PUBLIC PkgConfig::ICU)
-add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
+add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/content_controls.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
                               core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
                              core/formats/doc.cpp core/formats/doc_export.cpp
@@ -127,12 +127,12 @@ if(BUILD_TESTING)
   find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
   find_package(GTest CONFIG REQUIRED)
   add_executable(core_tests tests/unit/document_test.cpp tests/unit/table_test.cpp
-                            tests/unit/shared_paragraphs_test.cpp tests/unit/math_test.cpp)
+                            tests/unit/shared_paragraphs_test.cpp tests/unit/math_test.cpp tests/unit/controls_test.cpp)
   target_link_libraries(core_tests PRIVATE wordforge_core GTest::gtest_main)
   add_test(NAME document COMMAND core_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
                               tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
-                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/malformed_input_test.cpp
+                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/forms_format_test.cpp tests/unit/malformed_input_test.cpp
                               tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats Qt6::Gui GTest::gtest_main)
   target_compile_definitions(format_tests PRIVATE WORDFORGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")

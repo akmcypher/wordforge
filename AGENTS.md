@@ -26,7 +26,8 @@ frozen. Development happens here only.
   rewritten); footnotes, endnotes and comments are imported as plain text, hyperlinks with their
   targets, Word theme colours and built-in heading styles as Word defines them, fields (TOC,
   PAGEREF, PAGE...) as anchored ranges with their result text, and tracked text
-  insertions/deletions as tracked changes; other unknown content inside the document body
+  insertions/deletions as tracked changes, content controls (with their Word properties),
+  editable regions and document protection as editable model state; other unknown content inside the document body
   (formatting/paragraph-mark revisions, unknown elements) is still omitted with a warning;
   sections keep size, orientation, all four margins and equal columns. Do
   not describe this as full DOCX preservation.

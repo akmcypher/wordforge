@@ -1,0 +1,107 @@
+﻿{
+    "schema":  "word-forms-fixture/1",
+    "word":  "16.0.20625",
+    "protection":  3,
+    "controls":  [
+                     {
+                         "type":  1,
+                         "title":  "Name",
+                         "tag":  "name",
+                         "text":  "Click or tap here to enter text.",
+                         "placeholder":  true,
+                         "checked":  false,
+                         "lockContents":  false,
+                         "lockControl":  false,
+                         "entries":  [
+
+                                     ]
+                     },
+                     {
+                         "type":  8,
+                         "title":  "Agree",
+                         "tag":  "agree",
+                         "text":  "☒",
+                         "placeholder":  false,
+                         "checked":  true,
+                         "lockContents":  false,
+                         "lockControl":  false,
+                         "entries":  [
+
+                                     ]
+                     },
+                     {
+                         "type":  4,
+                         "title":  "Colour",
+                         "tag":  "colour",
+                         "text":  "Green",
+                         "placeholder":  false,
+                         "checked":  false,
+                         "lockContents":  false,
+                         "lockControl":  false,
+                         "entries":  [
+                                         {
+                                             "text":  "Red",
+                                             "value":  "red"
+                                         },
+                                         {
+                                             "text":  "Green",
+                                             "value":  "green"
+                                         },
+                                         {
+                                             "text":  "Blue",
+                                             "value":  "blue"
+                                         }
+                                     ]
+                     },
+                     {
+                         "type":  6,
+                         "title":  "Date",
+                         "tag":  "date",
+                         "text":  "2026-12-03",
+                         "placeholder":  false,
+                         "checked":  false,
+                         "lockContents":  false,
+                         "lockControl":  false,
+                         "entries":  [
+
+                                     ]
+                     },
+                     {
+                         "type":  3,
+                         "title":  "Size",
+                         "tag":  "size",
+                         "text":  "Medium",
+                         "placeholder":  false,
+                         "checked":  false,
+                         "lockContents":  false,
+                         "lockControl":  false,
+                         "entries":  [
+                                         {
+                                             "text":  "Small",
+                                             "value":  "small"
+                                         },
+                                         {
+                                             "text":  "Large",
+                                             "value":  "large"
+                                         }
+                                     ]
+                     },
+                     {
+                         "type":  0,
+                         "title":  "Notes",
+                         "tag":  "notes",
+                         "text":  "First block paragraph.\rSecond block paragraph.",
+                         "placeholder":  false,
+                         "checked":  false,
+                         "lockContents":  false,
+                         "lockControl":  true,
+                         "entries":  [
+
+                                     ]
+                     }
+                 ],
+    "editableParagraphs":  [
+                               "Comments: anyone may edit this paragraph.",
+                               "The end."
+                           ]
+}

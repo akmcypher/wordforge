@@ -113,6 +113,9 @@ class Writer {
             cannotExport("fields are not supported yet");
         if (!document_.bookmarks.empty())
             cannotExport("bookmarks are not supported yet");
+        if (!document_.controls.empty() || !document_.editableRegions.empty() ||
+            document_.protection != Protection{})
+            cannotExport("content controls and editing restrictions are not supported yet");
         if (document_.page.anyBand())
             cannotExport("headers and footers are not supported yet");
         for (const auto &table : document_.tables) {
