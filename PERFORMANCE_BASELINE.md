@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Background pagination (2026-12-04, 0.6.24)
+
+The rest of a long document is paginated on a background thread. While the document was
+paginated, the 99th-percentile event-loop pass fell from 14.0–14.7 ms to 0.01 ms at
+1,067 and 5,334 pages, and the longest pass from 50–69 to 37–46 ms. Whole-document
+pagination is 4–7% faster, and peak memory is 10–12 MiB (1,067 pages) and 45–49 MiB
+(5,334 pages) higher. See `docs/evidence/2026-12-04-background-pagination.md`.
+
 ## Shareable layout (2026-12-04)
 
 Copy-on-write chunks for layout lines, cells, notes, bands and page settings. Copying a

@@ -34,6 +34,13 @@ Published channels read WFG1–25. Release notes are in `docs/releases/v0.6.23.m
 0.6.23 also carries the 0.6.22 format work, which was never released on its own.
 Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state).
 
+## 0.6.24 engineering hardening
+
+- Branch `codex/engineering-0624` starts 0.6.24, tracked in `docs/compat/0.6.24.md`.
+  The rest of a long document is now paginated on a background thread with
+  revision-checked hand-off, so input no longer waits for pagination slices.
+  See `docs/evidence/2026-12-04-background-pagination.md`.
+
 ## 0.6.23 engineering hardening
 
 - Branch `codex/word-navigation-0623` adds Go to page through Edit,
