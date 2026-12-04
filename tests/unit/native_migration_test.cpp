@@ -17,6 +17,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <regex>
 #include <string>
 using namespace wf;
 namespace {
@@ -33,6 +34,12 @@ void writeFile(const std::filesystem::path &path, const std::string &bytes) {
 // The XML of a native file in either transport.
 std::string xml(const std::string &bytes) {
     return bytes.starts_with("PK") ? opc::read(bytes).at("document.xml") : bytes;
+}
+// pugixml versions differ in how they close an empty element (Ubuntu's writes <r ...></r>
+// where the MSYS2 build writes <r ... />); both are the same document.
+std::string canonical(const std::string &text) {
+    static const std::regex empty(R"(<([A-Za-z][\w:]*)([^<>]*?)\s*></\1>)");
+    return std::regex_replace(text, empty, "<$1$2 />");
 }
 int version(const std::string &bytes) {
     const auto text = xml(bytes);
@@ -224,7 +231,7 @@ TEST(NativeMigration, EveryVersionOpensAsItAlwaysHas) {
         const auto expectedPath = fixtures / ("wfg" + std::to_string(n) + ".expected.xml");
         if (accept)
             writeFile(expectedPath, current);
-        EXPECT_EQ(current, readFile(expectedPath));
+        EXPECT_EQ(canonical(current), canonical(readFile(expectedPath)));
         // Saving keeps the oldest version that holds it (WFG1 becomes WFG2), and reopening
         // the saved file changes nothing.
         EXPECT_EQ(version(saved), std::max(n, 2));
