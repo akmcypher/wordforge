@@ -61,7 +61,7 @@ includedir=\${prefix}
 
 Name: Skia
 Description: Wordforge pinned Skia m143 raster/PDF build
-Version: 143
+Version: 143.r77119.${skia_revision:0:8}
 Libs: -L\${libdir} -lskia -lskcms -ldl -lpthread -lfontconfig -lexpat -lfreetype -lpng -ljpeg -lz -lharfbuzz -lharfbuzz-subset -lwebp -lwebpdemux -lwebpmux
 Cflags: -I\${includedir} -DSK_R32_SHIFT=16
 PC

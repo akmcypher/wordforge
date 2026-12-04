@@ -5,8 +5,16 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <include/core/SkMilestone.h>
+#include <string>
 #include <include/core/SkSurface.h>
 using namespace wf;
+// Every platform builds the tested Skia (docs/compat/skia-matrix.md); the version names it.
+TEST(Rendering, BuiltWithTheTestedSkia) {
+    const std::string version = wf::skiaVersion();
+    EXPECT_TRUE(version.starts_with("143")) << version;
+    EXPECT_EQ(SK_MILESTONE, 143);
+}
 TEST(Rendering, PdfCarriesWebLinksButSkipsLocalTargets) {
     Editor editor;
     editor.replace(u"Web link\nLocal");

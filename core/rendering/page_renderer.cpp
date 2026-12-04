@@ -1,4 +1,7 @@
 #include "core/rendering/page_renderer.hpp"
+#include <include/core/SkMilestone.h>
+// The headers must be the tested Skia's (CMake checks the library's version).
+static_assert(SK_MILESTONE == 143, "Wordforge is tested with Skia m143 (docs/compat/skia-matrix.md)");
 #include <unordered_map>
 #include <algorithm>
 #include <include/codec/SkPngDecoder.h>
@@ -23,6 +26,9 @@
 #include <include/ports/SkFontScanner_FreeType.h>
 #endif
 namespace wf {
+const char *skiaVersion() {
+    return WORDFORGE_SKIA_VERSION;
+}
 namespace {
 // Identifies a page's drawn content; equal digests are taken to mean equal pages.
 struct PageDigest {

@@ -32,8 +32,19 @@ if(NOT WORDFORGE_FORMATS_ONLY)
   pkg_check_modules(TYPOGRAPHY REQUIRED IMPORTED_TARGET harfbuzz freetype2)
   pkg_check_modules(SKIA REQUIRED IMPORTED_TARGET skia)
   pkg_check_modules(HUNSPELL REQUIRED IMPORTED_TARGET hunspell)
+  # The tested Skia build (docs/compat/skia-matrix.md): m143 at commit da51f0d6, from MSYS2's
+  # package on Windows and tools/build-linux.sh on Ubuntu; both name the commit in their
+  # version. Another build needs WORDFORGE_ALLOW_UNTESTED_SKIA and the matrix's checks.
+  option(WORDFORGE_ALLOW_UNTESTED_SKIA "Build with a Skia other than the tested one" OFF)
   if(NOT SKIA_VERSION MATCHES "^143($|[.])")
     message(FATAL_ERROR "Wordforge currently targets Skia m143; validate API changes before upgrading")
+  elseif(NOT SKIA_VERSION MATCHES "^143[.]r[0-9]+[.]da51f0d6")
+    if(WORDFORGE_ALLOW_UNTESTED_SKIA)
+      message(WARNING "Skia ${SKIA_VERSION} is not the tested build (143.*.da51f0d6)")
+    else()
+      message(FATAL_ERROR "Skia ${SKIA_VERSION} is not the tested build (143.*.da51f0d6); "
+                          "see docs/compat/skia-matrix.md or set WORDFORGE_ALLOW_UNTESTED_SKIA")
+    endif()
   endif()
 endif()
 include(CTest)
@@ -80,6 +91,7 @@ add_library(wordforge_layout core/typography/shaper.cpp core/typography/math_lay
 target_link_libraries(wordforge_layout PUBLIC wordforge_core PkgConfig::TYPOGRAPHY)
 add_library(wordforge_rendering core/rendering/page_renderer.cpp core/rendering/page_export.cpp)
 target_link_libraries(wordforge_rendering PUBLIC wordforge_layout PkgConfig::SKIA)
+target_compile_definitions(wordforge_rendering PRIVATE WORDFORGE_SKIA_VERSION="${SKIA_VERSION}")
 if(NOT WIN32)
   find_package(Qt6 6.4 REQUIRED COMPONENTS DBus)
   pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)

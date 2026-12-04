@@ -4,6 +4,9 @@
 #include <include/core/SkPicture.h>
 #include <memory>
 namespace wf {
+// The version of the Skia build this was compiled with (pkg-config's, such as
+// "143.r77119.da51f0d6").
+const char *skiaVersion();
 // Keeps a recorded picture of each page of the latest synchronized layout, up to about
 // `pictureBudget` bytes of pictures; beyond it pages are recorded when first drawn and
 // the least recently drawn pictures are dropped (and recorded again when needed).
