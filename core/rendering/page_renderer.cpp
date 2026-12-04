@@ -22,6 +22,7 @@
 #include <include/ports/SkFontMgr_fontconfig.h>
 #include <include/ports/SkFontScanner_FreeType.h>
 #endif
+#include <ranges>
 namespace wf {
 namespace {
 // Identifies a page's drawn content; equal digests are taken to mean equal pages.
@@ -30,7 +31,8 @@ struct PageDigest {
     bool set = false; // false: no content known (or already taken by another page)
     bool operator==(const PageDigest &) const = default;
 };
-std::span<const Line> pageLines(const std::vector<Line> &lines, std::size_t page) {
+std::ranges::subrange<ChunkedVector<Line>::const_iterator> pageLines(const ChunkedVector<Line> &lines,
+                                                                   std::size_t page) {
     auto first =
         std::lower_bound(lines.begin(), lines.end(), page,
                          [](const Line &line, std::size_t index) { return line.page < index; });
@@ -223,7 +225,7 @@ std::string pageKey(const Layout &layout, std::size_t page) {
             keyValue(key, static_cast<std::uint8_t>(border.style));
         }
     }
-    for (const auto *source : {&layout.lines, &layout.furniture})
+    for (const auto *source : {&layout.lines, &layout.notes, &layout.bands})
     for (const auto &line : pageLines(*source, page)) {
         keyValue(key, line.x);
         keyValue(key, line.baseline);
@@ -458,7 +460,7 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
             canvas->drawLine(left, static_cast<float>(noteY), left + 120,
                              static_cast<float>(noteY), rule);
         }
-    for (const auto *source : {&layout.lines, &layout.furniture})
+    for (const auto *source : {&layout.lines, &layout.notes, &layout.bands})
     for (const auto &line : pageLines(*source, page)) {
         const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
         SkAutoCanvasRestore restore(canvas, clip);
@@ -643,8 +645,8 @@ void PageRenderer::drawSelection(SkCanvas &canvas, const Layout &layout, Selecti
         return;
     SkPaint paint;
     paint.setColor(color);
-    for (const auto &line : layout.lines)
-        if (line.page == page && line.paragraph >= start.paragraph &&
+    for (const auto &line : layout.linesOnPages(page, page))
+        if (line.paragraph >= start.paragraph &&
             line.paragraph <= end.paragraph) {
             const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
             SkAutoCanvasRestore restore(&canvas, clip);

@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <ranges>
+#include "core/layout/chunked_vector.hpp"
 #include "core/typography/shaper.hpp"
 #include <unordered_map>
 namespace wf {
@@ -40,14 +42,20 @@ struct UnresolvedImage {
     Anchor anchor;
     std::string reason;
 };
+// A composition's result. Lines, cells, notes, bands and page settings are kept in shared
+// chunks, so a copy of a layout costs a pointer per chunk, and a composition continued from
+// a copy (while the original is still shown) shares every chunk it does not change.
 struct Layout {
-    std::vector<Line> lines;
-    std::vector<CellRectangle> cells;
+    ChunkedVector<Line> lines;
+    ChunkedVector<CellRectangle> cells;
     // Page-local resolved rectangles, in document anchor order. Original offsets stay in image.
     std::vector<FloatingBox> floatingImages;
     std::vector<UnresolvedImage> unresolvedImages;
-    // Header, footer and footnote lines, sorted by page; not hit-tested.
-    std::vector<Line> furniture;
+    // Footnote and endnote lines, and header and footer lines (bands), each sorted by page;
+    // not hit-tested. On a page the notes are drawn first.
+    ChunkedVector<Line> notes, bands;
+    // The notes and bands merged in page order, notes first on each page (a copy).
+    std::vector<Line> furniture() const;
     // The rule above each page's footnotes: (page, y).
     std::vector<std::pair<std::size_t, double>> noteSeparators;
     std::size_t pageCount = 1, measuredParagraphs = 0;
@@ -67,11 +75,15 @@ struct Layout {
     std::vector<std::uint64_t> pageStamps;
     PageStyle page; // the first page's
     // Each page's size, margins and columns (sections can differ); pageCount entries.
-    std::vector<PageStyle> pageStyles;
+    ChunkedVector<PageStyle, 64> pageStyles;
     const PageStyle &pageStyle(std::size_t index) const {
         return index < pageStyles.size() ? pageStyles[index] : page;
     }
     ImageResources images;
+    // The body lines on pages [first, last], found by binary search (lines are in page
+    // order).
+    std::ranges::subrange<ChunkedVector<Line>::const_iterator> linesOnPages(std::size_t first,
+                                                                          std::size_t last) const;
     Position hitTest(double x, double y, std::size_t pageIndex) const;
     struct Caret {
         double x, y, height;
@@ -146,7 +158,7 @@ class LayoutEngine {
     struct Checkpoint {
         bool valid = false; // false inside a table row group
         State state;
-        std::size_t lines = 0, cells = 0, furniture = 0, separators = 0; // output so far
+        std::size_t lines = 0, cells = 0, notes = 0, separators = 0; // output so far
     };
     Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     Shaper &shaper_;

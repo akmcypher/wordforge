@@ -228,7 +228,7 @@ TEST(Rendering, RetainedPagesInvalidateWhenPdfTextOrClustersChange) {
     layout.pageStamps.clear();
     ASSERT_EQ(layout.lines.size(), 1u);
     ASSERT_EQ(layout.lines.front().shaped.runs.size(), 1u);
-    auto &run = layout.lines.front().shaped.runs.front();
+    auto &run = layout.lines.edit(0).shaped.runs.front();
     ASSERT_EQ(run.glyphs.size(), 3u);
 
     EXPECT_EQ(renderer.synchronize(layout), 1u);
@@ -447,7 +447,7 @@ TEST(Rendering, ExactRowsClipOverflowWithoutDiscardingEditableText) {
         return ink;
     };
     EXPECT_EQ(inkBelow(layout), 0);
-    layout.cells[0].clipContent = false;
+    layout.cells.edit(0).clipContent = false;
     EXPECT_GT(inkBelow(layout), 20);
     EXPECT_EQ(e.document.paragraphs[5].text(), u"Foxtrot");
 }

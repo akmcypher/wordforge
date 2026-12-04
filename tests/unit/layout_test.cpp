@@ -321,8 +321,8 @@ TEST(Pagination, FootnotesMoveWithTheKeptGroup) {
     const auto kept = engine.compose(e.document);
     EXPECT_EQ(kept.lines[3].page, 1u);
     EXPECT_EQ(kept.lines[4].page, 1u);
-    ASSERT_FALSE(kept.furniture.empty());
-    EXPECT_EQ(kept.furniture[0].page, 1u);
+    ASSERT_FALSE(kept.furniture().empty());
+    EXPECT_EQ(kept.furniture()[0].page, 1u);
 }
 TEST(Pagination, OversizedKeepsSplitWithoutBlankPages) {
     Shaper shaper(systemFontFiles());
@@ -725,15 +725,15 @@ TEST(Layout, HeadersAndFootersRepeatInTheMarginsWithPageNumbers) {
     LayoutEngine engine(shaper);
     const auto plain = engine.compose(editor.document);
     ASSERT_EQ(plain.pageCount, 3u);
-    EXPECT_TRUE(plain.furniture.empty());
+    EXPECT_TRUE(plain.furniture().empty());
     auto page = editor.document.page;
     page.header = {u"Report", u"", u"Draft"};
     page.footer = {u"", u"Page {PAGE} of {NUMPAGES}", u""};
     editor.setPage(page);
     const auto layout = engine.compose(editor.document);
-    ASSERT_EQ(layout.furniture.size(), 9u); // three pieces on each of three pages
-    for (std::size_t i = 0; i < layout.furniture.size(); ++i) {
-        const auto &line = layout.furniture[i];
+    ASSERT_EQ(layout.furniture().size(), 9u); // three pieces on each of three pages
+    for (std::size_t i = 0; i < layout.furniture().size(); ++i) {
+        const auto line = layout.furniture()[i];
         EXPECT_EQ(line.page, i / 3);
         const double top = line.baseline - line.shaped.ascent;
         if (i % 3 < 2) { // header: left at the margin, right ending at the margin
@@ -755,12 +755,12 @@ TEST(Layout, HeadersAndFootersRepeatInTheMarginsWithPageNumbers) {
     page.differentFirstPage = true;
     editor.setPage(page);
     const auto skipped = engine.compose(editor.document);
-    ASSERT_EQ(skipped.furniture.size(), 6u);
-    EXPECT_EQ(skipped.furniture.front().page, 1u);
+    ASSERT_EQ(skipped.furniture().size(), 6u);
+    EXPECT_EQ(skipped.furniture().front().page, 1u);
 
     page.setMargins(20); // no room
     editor.setPage(page);
-    EXPECT_TRUE(engine.compose(editor.document).furniture.empty());
+    EXPECT_TRUE(engine.compose(editor.document).furniture().empty());
 }
 TEST(Layout, FirstPageShowsItsOwnHeaderAndFooter) {
     auto editor = threePages();
@@ -772,19 +772,19 @@ TEST(Layout, FirstPageShowsItsOwnHeaderAndFooter) {
     page.firstFooter = {u"", u"{PAGE}", u""};
     editor.setPage(page);
     // Without the switch the first-page bands are unused.
-    ASSERT_EQ(engine.compose(editor.document).furniture.size(), 3u);
+    ASSERT_EQ(engine.compose(editor.document).furniture().size(), 3u);
     page.differentFirstPage = true;
     editor.setPage(page);
     const auto layout = engine.compose(editor.document);
     // Page 1: the first-page header and footer; pages 2 and 3: the header.
-    ASSERT_EQ(layout.furniture.size(), 4u);
-    EXPECT_EQ(layout.furniture[0].page, 0u);
-    EXPECT_NEAR(layout.furniture[0].x + layout.furniture[0].shaped.width,
+    ASSERT_EQ(layout.furniture().size(), 4u);
+    EXPECT_EQ(layout.furniture()[0].page, 0u);
+    EXPECT_NEAR(layout.furniture()[0].x + layout.furniture()[0].shaped.width,
                 page.width - page.marginRight, 0.01);
-    EXPECT_EQ(layout.furniture[1].page, 0u);
-    EXPECT_GT(layout.furniture[1].baseline, page.height - page.marginBottom);
-    EXPECT_EQ(layout.furniture[2].page, 1u);
-    EXPECT_EQ(layout.furniture[3].page, 2u);
+    EXPECT_EQ(layout.furniture()[1].page, 0u);
+    EXPECT_GT(layout.furniture()[1].baseline, page.height - page.marginBottom);
+    EXPECT_EQ(layout.furniture()[2].page, 1u);
+    EXPECT_EQ(layout.furniture()[3].page, 2u);
 }
 TEST(Layout, EvenPagesShowTheirOwnHeaderAndFooter) {
     auto editor = threePages();
@@ -797,23 +797,23 @@ TEST(Layout, EvenPagesShowTheirOwnHeaderAndFooter) {
     editor.setPage(page);
     // Without the switch, every page shows the header alone.
     auto layout = engine.compose(editor.document);
-    ASSERT_EQ(layout.furniture.size(), 3u);
+    ASSERT_EQ(layout.furniture().size(), 3u);
     page.differentOddEven = true;
     editor.setPage(page);
     layout = engine.compose(editor.document);
     // Pages 1 and 3: the header; page 2: the even-page header and footer.
-    ASSERT_EQ(layout.furniture.size(), 4u);
-    EXPECT_EQ(layout.furniture[0].page, 0u);
-    EXPECT_EQ(layout.furniture[1].page, 1u);
-    EXPECT_NEAR(layout.furniture[1].x + layout.furniture[1].shaped.width,
+    ASSERT_EQ(layout.furniture().size(), 4u);
+    EXPECT_EQ(layout.furniture()[0].page, 0u);
+    EXPECT_EQ(layout.furniture()[1].page, 1u);
+    EXPECT_NEAR(layout.furniture()[1].x + layout.furniture()[1].shaped.width,
                 page.width - page.marginRight, 0.01);
-    EXPECT_EQ(layout.furniture[2].page, 1u);
-    EXPECT_GT(layout.furniture[2].baseline, page.height - page.marginBottom);
-    EXPECT_EQ(layout.furniture[3].page, 2u);
+    EXPECT_EQ(layout.furniture()[2].page, 1u);
+    EXPECT_GT(layout.furniture()[2].baseline, page.height - page.marginBottom);
+    EXPECT_EQ(layout.furniture()[3].page, 2u);
     // An empty odd header with even-page text still draws the even pages.
     page.header = {};
     editor.setPage(page);
-    EXPECT_EQ(engine.compose(editor.document).furniture.size(), 2u);
+    EXPECT_EQ(engine.compose(editor.document).furniture().size(), 2u);
 }
 TEST(Layout, HeaderTextIsValidated) {
     PageStyle page;
@@ -1085,7 +1085,7 @@ TEST(Layout, FootnotesSitAtTheBottomOfTheirPageNumberedInOrder) {
         lowestBody[line.page] =
             std::max(lowestBody[line.page], line.baseline - line.shaped.ascent + line.height);
     std::size_t noteLines = 0;
-    for (const auto &line : layout.furniture) {
+    for (const auto &line : layout.furniture()) {
         ASSERT_TRUE(rule.contains(line.page));
         const double top = line.baseline - line.shaped.ascent;
         EXPECT_GT(top, rule[line.page]);
@@ -1203,9 +1203,9 @@ TEST(Layout, EndnotesFollowTheTextNumberedInRomanNumerals) {
         std::min(layout.noteSeparators[0].second, layout.noteSeparators[1].second);
     EXPECT_GT(endnoteRule, lastBody);
     // Three note lines: two endnotes after the text, the footnote at the page bottom.
-    ASSERT_EQ(layout.furniture.size(), 3u);
+    ASSERT_EQ(layout.furniture().size(), 3u);
     std::vector<double> tops;
-    for (const auto &line : layout.furniture)
+    for (const auto &line : layout.furniture())
         tops.push_back(line.baseline - line.shaped.ascent);
     std::sort(tops.begin(), tops.end());
     EXPECT_GT(tops[0], endnoteRule);
@@ -1229,9 +1229,9 @@ TEST(Layout, LongEndnotesContinueOnNewPages) {
     const auto layout = engine.compose(e.document);
     EXPECT_GE(layout.pageCount, 2u);
     const double bottom = e.document.page.height - e.document.page.marginBottom;
-    for (const auto &line : layout.furniture)
+    for (const auto &line : layout.furniture())
         EXPECT_LE(line.baseline - line.shaped.ascent + line.height, bottom + 0.5);
-    EXPECT_EQ(layout.furniture.back().page, layout.pageCount - 1);
+    EXPECT_EQ(layout.furniture().back().page, layout.pageCount - 1);
 }
 TEST(Layout, SectionsChangePageSizeAndColumnsFlowLeftToRight) {
     Editor e;
@@ -1424,13 +1424,13 @@ TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
     EXPECT_GT(layout.lines[0].baseline, 100);
     EXPECT_LT(layout.lines[0].baseline - layout.lines[0].shaped.ascent, 100 + 1);
     EXPECT_DOUBLE_EQ(layout.caret({0, 0}).x, 90);
-    ASSERT_EQ(layout.furniture.size(), 6u);
+    ASSERT_EQ(layout.furniture().size(), 6u);
     // The header ends at the right margin, halfway into the top margin; the footer starts
     // at the left margin, halfway into the bottom margin.
-    const auto &header = layout.furniture[0];
+    const auto header = layout.furniture()[0];
     EXPECT_NEAR(header.x + header.shaped.width, page.width - 30, 0.01);
     EXPECT_NEAR(header.baseline - header.shaped.ascent + header.height / 2, 50, 0.01);
-    const auto &footer = layout.furniture[1];
+    const auto footer = layout.furniture()[1];
     EXPECT_DOUBLE_EQ(footer.x, 90);
     EXPECT_NEAR(footer.baseline - footer.shaped.ascent + footer.height / 2, page.height - 20,
                 0.01);

@@ -1069,9 +1069,7 @@ void PageView::paintSpelling(QPainter &painter) {
     painter.setPen(pen);
     const auto height = viewport()->height();
     const auto firstPage = pageAtY(-4), lastPage = pageAtY(height + 4);
-    for (const auto &line : layout_.lines) {
-        if (line.page < firstPage || line.page > lastPage)
-            continue;
+    for (const auto &line : layout_.linesOnPages(firstPage, lastPage)) {
         const auto y = pageTop(line.page) + (line.baseline + 2) * scale();
         if (y < -4 || y > height + 4)
             continue;

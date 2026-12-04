@@ -5,6 +5,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <string>
 using namespace wf;
 namespace {
 Shaper &sharedShaper() {
@@ -34,9 +35,10 @@ void expectSame(const Layout &a, const Layout &b) {
     ASSERT_EQ(a.lines.size(), b.lines.size());
     for (std::size_t i = 0; i < a.lines.size(); ++i)
         expectSameLine(a.lines[i], b.lines[i], "line", i);
-    ASSERT_EQ(a.furniture.size(), b.furniture.size());
-    for (std::size_t i = 0; i < a.furniture.size(); ++i)
-        expectSameLine(a.furniture[i], b.furniture[i], "furniture", i);
+    const auto aFurniture = a.furniture(), bFurniture = b.furniture();
+    ASSERT_EQ(aFurniture.size(), bFurniture.size());
+    for (std::size_t i = 0; i < aFurniture.size(); ++i)
+        expectSameLine(aFurniture[i], bFurniture[i], "furniture", i);
     ASSERT_EQ(a.cells.size(), b.cells.size());
     for (std::size_t i = 0; i < a.cells.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "cell " << i);
@@ -59,7 +61,7 @@ std::vector<double> pageContent(const Layout &layout, std::size_t page) {
     const auto &style = layout.pageStyle(page);
     content.insert(content.end(), {style.width, style.height, style.marginTop, style.marginBottom,
                                     style.marginLeft, style.marginRight});
-    for (const auto *lines : {&layout.lines, &layout.furniture})
+    for (const auto *lines : {&layout.lines, &layout.notes, &layout.bands})
         for (const auto &line : *lines)
             if (line.page == page)
                 content.insert(content.end(),
@@ -482,8 +484,8 @@ void expectSamePages(const Layout &partial, const Layout &full, std::size_t page
     }
     auto notes = [&](const Layout &layout) {
         std::vector<const Line *> found;
-        for (const auto &line : layout.furniture)
-            if (line.page < pages && line.paragraph != noBox)
+        for (const auto &line : layout.notes)
+            if (line.page < pages)
                 found.push_back(&line);
         return found;
     };
@@ -730,4 +732,154 @@ TEST(LayoutCaret, MatchesAScanOfEveryLine) {
             ++checked;
         }
     EXPECT_GT(checked, 800u);
+}
+TEST(ChunkedVector, CopiesShareChunksUntilOneChanges) {
+    ChunkedVector<std::string, 4> a;
+    for (int i = 0; i < 10; ++i)
+        a.push_back(std::to_string(i));
+    auto b = a;
+    EXPECT_EQ(a.sharedChunks(), 3u);
+    b.edit(5) = "five";
+    b.push_back("10");
+    EXPECT_EQ(a[5], "5");
+    EXPECT_EQ(a.size(), 10u);
+    EXPECT_EQ(b[5], "five");
+    EXPECT_EQ(b[10], "10");
+    EXPECT_EQ(a.sharedChunks(), 1u); // the first chunk; b copied the other two
+    // Shrinking a copy keeps the shared chunk intact for the other.
+    auto c = a;
+    c.resize(6);
+    c.push_back("x");
+    EXPECT_EQ(a[6], "6");
+    EXPECT_EQ(c[6], "x");
+    EXPECT_EQ(c.size(), 7u);
+    // Splitting keeps [0, at) and gives [at, size) at the same indices.
+    auto d = a;
+    auto tail = d.splitAt(6);
+    EXPECT_EQ(d.size(), 6u);
+    EXPECT_EQ(tail.size(), 10u);
+    for (std::size_t i = 6; i < 10; ++i)
+        EXPECT_EQ(tail.take(i), std::to_string(i));
+    d.push_back("y");
+    EXPECT_EQ(a[6], "6");
+    // Alone, a split moves the later elements of its chunk out instead of copying.
+    b.clear();
+    c.clear();
+    d.clear();
+    tail.clear();
+    auto e = std::move(a);
+    EXPECT_TRUE(a.empty());
+    auto rest = e.splitAt(2);
+    EXPECT_EQ(e.sharedChunks(), 0u);
+    EXPECT_EQ(rest.sharedChunks(), 0u);
+    EXPECT_EQ(rest[3], "3");
+    e.push_back("z");
+    EXPECT_EQ(e[2], "z");
+    EXPECT_EQ(rest[2], "2");
+    EXPECT_EQ(std::vector<std::string>(rest.begin() + 2, rest.end()).size(), 8u);
+    // Appending lined-up elements shares their chunks; others are taken one by one.
+    ChunkedVector<std::string, 4> source;
+    for (int i = 0; i < 11; ++i)
+        source.push_back(std::to_string(i));
+    const auto shown = source;
+    ChunkedVector<std::string, 4> lined, shifted;
+    for (int i = 0; i < 2; ++i)
+        lined.push_back("new");
+    lined.appendFrom(source, 2, 11);
+    EXPECT_EQ(lined.size(), 11u);
+    EXPECT_EQ(lined.sharedChunks(), 2u); // [4, 8) and [8, 11); [2, 4) was copied
+    shifted.push_back("new");
+    shifted.appendFrom(source, 2, 11);
+    EXPECT_EQ(shifted.size(), 10u);
+    EXPECT_EQ(shifted.sharedChunks(), 0u);
+    for (std::size_t i = 2; i < 11; ++i) {
+        EXPECT_EQ(lined[i], std::to_string(i));
+        EXPECT_EQ(shifted[i - 1], std::to_string(i));
+        EXPECT_EQ(shown[i], std::to_string(i));
+    }
+    lined.push_back("11");
+    EXPECT_EQ(shown.size(), 11u);
+    EXPECT_EQ(lined[11], "11");
+}
+namespace {
+template <class V> V unshared(const V &items) {
+    V copy;
+    for (const auto &item : items)
+        copy.push_back(item);
+    return copy;
+}
+// A copy of `layout` that shares no chunk with it.
+Layout deepCopy(const Layout &layout) {
+    auto copy = layout;
+    copy.lines = unshared(layout.lines);
+    copy.cells = unshared(layout.cells);
+    copy.notes = unshared(layout.notes);
+    copy.bands = unshared(layout.bands);
+    copy.pageStyles = unshared(layout.pageStyles);
+    return copy;
+}
+} // namespace
+TEST(SharedLayout, CompositionsFromACopyLeaveTheShownLayoutUnchanged) {
+    // A composition on another thread would continue from a copy of the layout the view
+    // still shows; the copy shares its chunks, which must not change under the view.
+    auto editor = annotatedLongDocument(900);
+    LayoutEngine engine(sharedShaper());
+    LayoutEngine oracle(sharedShaper());
+    auto shown = engine.compose(editor.document, ComposeLimit{3});
+    std::size_t slices = 0;
+    while (!shown.complete) {
+        const auto kept = deepCopy(shown);
+        auto next = engine.compose(editor.document, Layout(shown),
+                                   ComposeLimit{shown.completePages + 9});
+        expectSame(shown, kept);
+        EXPECT_EQ(shown.pageStamps, kept.pageStamps);
+        // The slice shares the pages it did not change.
+        EXPECT_GE(next.lines.sharedChunks() + 2, shown.lines.size() / ChunkedVector<Line>::chunkSize);
+        shown = std::move(next);
+        ASSERT_LT(++slices, 200u);
+    }
+    EXPECT_GT(slices, 3u);
+    expectSame(shown, oracle.compose(editor.document));
+    // A change within a line moves nothing after it: the composition shares the old
+    // chunks after the change too.
+    {
+        editor.selection = {{450, 2}, {450, 3}};
+        editor.replace(u"x");
+        const auto kept = deepCopy(shown);
+        auto next = engine.compose(editor.document, Layout(shown));
+        expectSame(shown, kept);
+        EXPECT_GE(next.lines.sharedChunks() + 2, shown.lines.size() / ChunkedVector<Line>::chunkSize);
+        expectSame(next, oracle.compose(editor.document));
+        shown = std::move(next);
+    }
+    // Edits early, in the middle and late, each composed from a copy of the shown layout.
+    for (const std::size_t paragraph : {3u, 450u, 880u}) {
+        SCOPED_TRACE(testing::Message() << "paragraph " << paragraph);
+        caret(editor, paragraph);
+        editor.replace(u"an edit long enough to need another line in this paragraph ");
+        const auto kept = deepCopy(shown);
+        auto next = engine.compose(editor.document, Layout(shown));
+        expectSame(shown, kept);
+        EXPECT_EQ(shown.pageStamps, kept.pageStamps);
+        if (paragraph > 100)
+            EXPECT_GT(next.lines.sharedChunks(), 0u);
+        expectSame(next, oracle.compose(editor.document));
+        shown = std::move(next);
+    }
+}
+TEST(SharedLayout, LinesOnPagesMatchAScanOfEveryLine) {
+    const auto editor = annotatedLongDocument(600);
+    LayoutEngine engine(sharedShaper());
+    const auto layout = engine.compose(editor.document);
+    ASSERT_GT(layout.pageCount, 20u);
+    for (const auto [first, last] : {std::pair<std::size_t, std::size_t>{0, 0}, {3, 5},
+                                     {layout.pageCount - 1, layout.pageCount + 3}, {7, 6}}) {
+        std::vector<const Line *> scanned, found;
+        for (const auto &line : layout.lines)
+            if (line.page >= first && line.page <= last)
+                scanned.push_back(&line);
+        for (const auto &line : layout.linesOnPages(first, last))
+            found.push_back(&line);
+        EXPECT_EQ(found, scanned) << first << '-' << last;
+    }
 }

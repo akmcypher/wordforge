@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## Shareable layout (2026-12-04)
+
+Copy-on-write chunks for layout lines, cells, notes, bands and page settings. Copying a
+layout 23–25 ms → 0.007 ms at 1,067 pages and 260–729 ms → 0.07 ms at 5,334 (it held
+85–529 MiB; now 0). Typing in the middle with the layout handed over 0.90–1.25 → 0.17–0.19
+ms and 15.3–27.3 → 1.1–1.8 ms; from a copy 0.64–0.68 and 2.6–2.7 ms. Desktop benchmark:
+keystroke P50 3.13–3.48 → 2.97–3.35 ms at 1,067 pages, pagination and peak memory unchanged
+(machine 79–100% busy). Evidence: `docs/evidence/2026-12-04-shareable-layout.md`.
+
 ## Cheaper pagination slices (2026-12-04)
 
 `wordforge_desktop_benchmark --long <paragraphs> 100`, alternating runs. Whole-document

@@ -375,8 +375,9 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
     json.out << "],";
     json.key("furniture");
     json.out << '[';
-    for (std::size_t i = 0; i < layout.furniture.size(); ++i) {
-        const auto &line = layout.furniture[i];
+    const auto furniture = layout.furniture();
+    for (std::size_t i = 0; i < furniture.size(); ++i) {
+        const auto &line = furniture[i];
         json.out << (i ? "," : "") << '{';
         json.key("kind");
         json.string(bandKind(line, layout.pageStyle(line.page)));

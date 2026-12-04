@@ -91,7 +91,7 @@ class DesktopTest : public QObject {
             QCOMPARE(view.layout().lines[i].page, full.lines[i].page);
             QCOMPARE(view.layout().lines[i].baseline, full.lines[i].baseline);
         }
-        QCOMPARE(view.layout().furniture.size(), full.furniture.size());
+        QCOMPARE(view.layout().furniture().size(), full.furniture().size());
     }
     void wordEditingRestrictionsOpenInReadOnlyView() {
         wf::Editor editor;

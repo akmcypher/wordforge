@@ -173,7 +173,7 @@ std::uint64_t tableKey(const Table &table) {
     return key.value;
 }
 // Header and footer lines are marked so incremental composition can tell them apart from
-// footnote and endnote lines in Layout::furniture.
+// footnote and endnote lines (Layout::bands and Layout::notes).
 constexpr std::size_t bandLine = noBox;
 std::atomic<std::uint64_t> generations{0}, stamps{0};
 } // namespace
@@ -564,14 +564,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     State state;
     std::vector<std::uint64_t> endnoteIds;
     std::vector<Checkpoint> checkpoints;
-    // The previous composition's output after the resume point, for reuse on convergence.
+    // The previous composition's output after the resume point, for reuse on convergence,
+    // at its old indices (split off the result, which keeps what comes before).
     struct Tail {
-        std::vector<Line> lines, notes;
-        std::vector<CellRectangle> cells;
+        ChunkedVector<Line> lines, notes;
+        ChunkedVector<CellRectangle> cells;
         std::vector<std::pair<std::size_t, double>> separators;
-        std::vector<PageStyle> pageStyles;
+        ChunkedVector<PageStyle, 64> pageStyles;
     } tail;
-    std::vector<Line> oldBands;
+    ChunkedVector<Line> oldBands;
     std::vector<std::uint64_t> oldEndnotes, oldStamps;
     // Old pages reused unchanged: [0, keptPrefix) at the same index, and old pages
     // (tailFirst, tailEnd) moved by tailShift.
@@ -597,18 +598,20 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                       std::make_move_iterator(from.end()));
             from.resize(at);
         };
+        // Chunks `previous` shares with another layout (one still shown) stay shared: only
+        // the chunk at each split point and the chunks changed later are copied.
         oldStamps = std::move(previous->pageStamps);
         result.lines = std::move(previous->lines);
-        split(result.lines, tail.lines, base.lines);
+        tail.lines = result.lines.splitAt(base.lines);
         result.cells = std::move(previous->cells);
-        split(result.cells, tail.cells, base.cells);
-        for (auto &line : previous->furniture)
-            (line.paragraph == bandLine ? oldBands : result.furniture).push_back(std::move(line));
-        split(result.furniture, tail.notes, base.furniture);
+        tail.cells = result.cells.splitAt(base.cells);
+        result.notes = std::move(previous->notes);
+        tail.notes = result.notes.splitAt(base.notes);
+        oldBands = std::move(previous->bands);
         result.noteSeparators = std::move(previous->noteSeparators);
         split(result.noteSeparators, tail.separators, base.separators);
         result.pageStyles = std::move(previous->pageStyles);
-        split(result.pageStyles, tail.pageStyles, state.pageIndex);
+        tail.pageStyles = result.pageStyles.splitAt(state.pageIndex);
         result.pageStyles.push_back(page);
         endnoteIds.assign(oldEndnotes.begin(),
                           oldEndnotes.begin() + static_cast<std::ptrdiff_t>(state.endnotes));
@@ -884,7 +887,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 line.markerX += page.marginLeft;
                 line.baseline = cursor + line.shaped.ascent;
                 cursor += line.height;
-                result.furniture.push_back(std::move(line));
+                result.notes.push_back(std::move(line));
             }
         pageNotes.clear();
         notesHeight = 0;
@@ -910,7 +913,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         checkpoint.state.endnotes = endnoteIds.size();
         checkpoint.lines = result.lines.size();
         checkpoint.cells = result.cells.size();
-        checkpoint.furniture = result.furniture.size();
+        checkpoint.notes = result.notes.size();
         checkpoint.separators = result.noteSeparators.size();
     };
     auto sameState = [](const State &a, const State &b) {
@@ -949,8 +952,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                static_cast<std::ptrdiff_t>(from.lines);
         const auto cellShift = static_cast<std::ptrdiff_t>(result.cells.size()) -
                                static_cast<std::ptrdiff_t>(from.cells);
-        const auto noteShift = static_cast<std::ptrdiff_t>(result.furniture.size()) -
-                               static_cast<std::ptrdiff_t>(from.furniture);
+        const auto noteShift = static_cast<std::ptrdiff_t>(result.notes.size()) -
+                               static_cast<std::ptrdiff_t>(from.notes);
         const auto ruleShift = static_cast<std::ptrdiff_t>(result.noteSeparators.size()) -
                                static_cast<std::ptrdiff_t>(from.separators);
         auto shift = [](std::size_t &value, std::ptrdiff_t by) {
@@ -963,35 +966,54 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 throw std::logic_error("Reused table header no longer exists");
             return static_cast<std::size_t>(found - ids.begin());
         };
-        for (auto k = from.lines - base.lines; k < end.lines - base.lines; ++k) {
-            auto &line = tail.lines[k];
-            const auto oldBox = line.box;
-            if (oldBox != noBox && tail.cells.at(oldBox - base.cells).repeatedHeader)
-                line.paragraph = headerParagraph(line.paragraph);
-            else
-                shift(line.paragraph, delta);
-            shift(line.page, pageDelta);
-            if (line.box != noBox)
-                shift(line.box, cellShift);
-            result.lines.push_back(std::move(line));
+        // Where nothing after the change moves (a change within a line), the old output is
+        // taken over in whole chunks, shared with a layout still shown instead of copied.
+        bool headersStay = !delta;
+        for (auto k = from.cells; k < end.cells && headersStay; ++k) {
+            const auto &cell = tail.cells[k];
+            headersStay = !cell.repeatedHeader ||
+                          (headerParagraph(cell.firstParagraph) == cell.firstParagraph &&
+                           headerParagraph(cell.lastParagraph) == cell.lastParagraph);
         }
-        for (auto k = from.cells - base.cells; k < end.cells - base.cells; ++k) {
-            auto &cell = tail.cells[k];
-            shift(cell.page, pageDelta);
-            if (cell.repeatedHeader) {
-                cell.firstParagraph = headerParagraph(cell.firstParagraph);
-                cell.lastParagraph = headerParagraph(cell.lastParagraph);
-            } else {
-                shift(cell.firstParagraph, delta);
-                shift(cell.lastParagraph, delta);
+        const bool cellsStay = headersStay && !pageDelta && !cellShift;
+        if (cellsStay && !lineShift)
+            result.lines.appendFrom(tail.lines, from.lines, end.lines);
+        else
+            for (auto k = from.lines; k < end.lines; ++k) {
+                auto line = tail.lines.take(k);
+                const auto oldBox = line.box;
+                if (oldBox != noBox && tail.cells[oldBox].repeatedHeader)
+                    line.paragraph = headerParagraph(line.paragraph);
+                else
+                    shift(line.paragraph, delta);
+                shift(line.page, pageDelta);
+                if (line.box != noBox)
+                    shift(line.box, cellShift);
+                result.lines.push_back(std::move(line));
             }
-            result.cells.push_back(cell);
-        }
-        for (auto k = from.furniture - base.furniture; k < end.furniture - base.furniture; ++k) {
-            auto &line = tail.notes[k];
-            shift(line.page, pageDelta);
-            result.furniture.push_back(std::move(line));
-        }
+        if (cellsStay)
+            result.cells.appendFrom(tail.cells, from.cells, end.cells);
+        else
+            for (auto k = from.cells; k < end.cells; ++k) {
+                auto cell = tail.cells[k];
+                shift(cell.page, pageDelta);
+                if (cell.repeatedHeader) {
+                    cell.firstParagraph = headerParagraph(cell.firstParagraph);
+                    cell.lastParagraph = headerParagraph(cell.lastParagraph);
+                } else {
+                    shift(cell.firstParagraph, delta);
+                    shift(cell.lastParagraph, delta);
+                }
+                result.cells.push_back(cell);
+            }
+        if (!pageDelta && !noteShift)
+            result.notes.appendFrom(tail.notes, from.notes, end.notes);
+        else
+            for (auto k = from.notes; k < end.notes; ++k) {
+                auto line = tail.notes.take(k);
+                shift(line.page, pageDelta);
+                result.notes.push_back(std::move(line));
+            }
         for (auto k = from.separators - base.separators; k < end.separators - base.separators; ++k) {
             auto separator = tail.separators[k];
             shift(separator.first, pageDelta);
@@ -999,9 +1021,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         }
         // The current page's settings as the rest of the old composition left them.
         result.pageStyles.pop_back();
-        for (auto k = from.state.pageIndex - base.state.pageIndex;
-             k <= end.state.pageIndex - base.state.pageIndex; ++k)
-            result.pageStyles.push_back(std::move(tail.pageStyles[k]));
+        result.pageStyles.appendFrom(tail.pageStyles, from.state.pageIndex,
+                                     end.state.pageIndex + 1);
         endnoteIds.insert(endnoteIds.end(),
                           oldEndnotes.begin() + static_cast<std::ptrdiff_t>(from.state.endnotes),
                           oldEndnotes.begin() + static_cast<std::ptrdiff_t>(end.state.endnotes));
@@ -1012,7 +1033,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     shift(checkpoint.state.pageIndex, pageDelta);
                     shift(checkpoint.lines, lineShift);
                     shift(checkpoint.cells, cellShift);
-                    shift(checkpoint.furniture, noteShift);
+                    shift(checkpoint.notes, noteShift);
                     shift(checkpoint.separators, ruleShift);
                 }
             }
@@ -1056,7 +1077,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 // Continues on this page below the previous section's text.
                 y = std::max(y, sectionBottom);
                 useSection(next);
-                result.pageStyles.back() = page;
+                result.pageStyles.edit(result.pageStyles.size() - 1) = page;
                 column = 0;
                 sectionTop = sectionBottom = y;
             } else {
@@ -1422,7 +1443,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                          table.borderAt(box.row, box.column, CellSide::Left),
                                          table.borderAt(box.row, box.column, CellSide::DiagonalDown),
                                          table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
-                auto &rectangle = result.cells.back();
+                auto &rectangle = result.cells.edit(result.cells.size() - 1);
                 rectangle.clipContent = box.height + box.padding.bottom > height;
                 const double spare = std::max(0.0, height - box.height - box.padding.bottom);
                 const auto alignment = table.alignmentAt(box.row, box.column);
@@ -1705,7 +1726,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 line.markerX += page.marginLeft;
                 line.baseline = y + line.shaped.ascent;
                 y += line.height;
-                result.furniture.push_back(std::move(line));
+                result.notes.push_back(std::move(line));
             }
     }
     flushNotes();
@@ -1766,14 +1787,27 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 key.add(static_cast<std::uint64_t>(stoppedAt ? 0 : result.pageCount));
             pageBands[number] = key.value;
         }
-    std::vector<Line> bands;
-    std::size_t oldBand = 0; // old band lines are in page order
-    for (std::size_t number = 0; number < result.pageCount && banded; ++number) {
-        while (oldBand < oldBands.size() && oldBands[oldBand].page < number)
+    // The leading pages whose bands are unchanged keep their band lines in place (sharing
+    // their chunks); the rest are reused one by one or made anew.
+    std::size_t sameBands = 0;
+    if (incremental && banded)
+        while (sameBands < result.pageCount && sameBands < pageBands_.size() &&
+               pageBands_[sameBands] == pageBands[sameBands])
+            ++sameBands;
+    const auto keptBands = static_cast<std::size_t>(
+        std::lower_bound(oldBands.begin(), oldBands.end(), sameBands,
+                         [](const Line &line, std::size_t page) { return line.page < page; }) -
+        oldBands.begin());
+    if (banded)
+        result.bands = std::move(oldBands);
+    auto laterBands = result.bands.splitAt(keptBands);
+    std::size_t oldBand = keptBands; // old band lines are in page order
+    for (std::size_t number = sameBands; number < result.pageCount && banded; ++number) {
+        while (oldBand < laterBands.size() && laterBands[oldBand].page < number)
             ++oldBand;
         if (incremental && number < pageBands_.size() && pageBands_[number] == pageBands[number]) {
-            while (oldBand < oldBands.size() && oldBands[oldBand].page == number)
-                bands.push_back(std::move(oldBands[oldBand++]));
+            while (oldBand < laterBands.size() && laterBands[oldBand].page == number)
+                result.bands.push_back(laterBands.take(oldBand++));
             continue;
         }
         const auto &page = result.pageStyles[number];
@@ -1803,20 +1837,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 const double middle =
                     top ? page.marginTop / 2 : page.height - page.marginBottom / 2;
                 line.baseline = middle - line.height / 2 + line.shaped.ascent;
-                bands.push_back(std::move(line));
+                result.bands.push_back(std::move(line));
             }
         }
-    }
-    // Notes and bands are each in page order; on a page the notes come first.
-    if (!bands.empty()) {
-        std::vector<Line> furniture;
-        furniture.reserve(result.furniture.size() + bands.size());
-        std::merge(std::make_move_iterator(result.furniture.begin()),
-                   std::make_move_iterator(result.furniture.end()),
-                   std::make_move_iterator(bands.begin()), std::make_move_iterator(bands.end()),
-                   std::back_inserter(furniture),
-                   [](const Line &a, const Line &b) { return a.page < b.page; });
-        result.furniture = std::move(furniture);
     }
     // New stamps for every page this composition drew; reused pages keep theirs unless
     // their header or footer changed.
@@ -1856,6 +1879,23 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     pageBands_ = std::move(pageBands);
     generation_ = result.generation = ++generations;
     return result;
+}
+std::ranges::subrange<ChunkedVector<Line>::const_iterator>
+Layout::linesOnPages(std::size_t first, std::size_t last) const {
+    const auto begin = std::lower_bound(
+        lines.begin(), lines.end(), first,
+        [](const Line &line, std::size_t page) { return line.page < page; });
+    const auto end = std::upper_bound(
+        begin, lines.end(), last, [](std::size_t page, const Line &line) { return page < line.page; });
+    return {begin, end};
+}
+std::vector<Line> Layout::furniture() const {
+    // Notes and bands are each in page order; on a page the notes come first.
+    std::vector<Line> merged;
+    merged.reserve(notes.size() + bands.size());
+    std::merge(notes.begin(), notes.end(), bands.begin(), bands.end(), std::back_inserter(merged),
+               [](const Line &a, const Line &b) { return a.page < b.page; });
+    return merged;
 }
 Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
     const Line *closest = nullptr;

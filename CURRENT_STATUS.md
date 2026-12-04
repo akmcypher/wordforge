@@ -52,6 +52,11 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   pages (keystroke P50 7.6 ms at 10,000 pages; peak memory about 2.8 GiB,
   still linear in pages). Accessibility proof, Windows signing and
   collaboration semantics remain open.
+- Layouts are now kept in copy-on-write chunks, so a copy is nearly free and a
+  composition can continue from a copy while the view keeps the original: the
+  groundwork for paginating on a worker thread, which is not done yet.
+  Edits that leave later lines in place take them over in whole chunks.
+  See `docs/evidence/2026-12-04-shareable-layout.md`.
 - The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
   remain in development.
 
