@@ -24,7 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential clang cmake ninja-build generate-ninja \
             pkg-config ca-certificates curl python3 qt6-base-dev qt6-base-dev-tools \
-            libicu-dev libharfbuzz-dev libfreetype6-dev libpugixml-dev libzip-dev libhunspell-dev hunspell-en-us libfontconfig1-dev \
+            libicu-dev libharfbuzz-dev libfreetype6-dev libpugixml-dev libzip-dev libhunspell-dev hunspell-en-us libfontconfig1-dev libwps-dev librevenge-dev \
             libgtest-dev libjpeg-dev libpng-dev libwebp-dev zlib1g-dev libexpat1-dev \
             libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev libxkbcommon-dev \
             fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji qt6-wayland \
@@ -67,7 +67,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config qt6-base-dev \
-            libicu-dev libpugixml-dev libzip-dev libgtest-dev
+            libicu-dev libpugixml-dev libzip-dev libgtest-dev libwps-dev librevenge-dev
       - name: Build with sanitizers
         run: |
           cmake -S . -B build/sanitizers -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -124,6 +124,7 @@ jobs:
             mingw-w64-clang-aarch64-libzip
             mingw-w64-clang-aarch64-hunspell
             mingw-w64-clang-aarch64-hunspell-en
+            mingw-w64-clang-aarch64-libwps
       - name: Configure and build
         run: |
           cmake --preset release -DCMAKE_CXX_COMPILER=clang++

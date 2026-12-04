@@ -64,6 +64,7 @@ jobs:
             ${{ matrix.pkg }}-libzip
             ${{ matrix.pkg }}-hunspell
             ${{ matrix.pkg }}-hunspell-en
+            ${{ matrix.pkg }}-libwps
       # x64 only: MSYS2's libskia.dll runs AVX-512 code on every CPU (tools/build-skia-msys2.sh).
       - name: Restore baseline x64 Skia
         if: matrix.arch == 'x64'

@@ -5,6 +5,7 @@
 #include "core/formats/native.hpp"
 #include "core/formats/odt.hpp"
 #include "core/formats/rtf.hpp"
+#include "core/formats/wps.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +31,7 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
     {DocumentFormat::Doc, "doc", "Word 97-2003 document", true, true},
     {DocumentFormat::Doc, "dot", "Word 97-2003 template", false, true},
+    {DocumentFormat::Wps, "wps", "Works or WPS Office document", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -88,6 +90,10 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
         auto imported = parseDoc(bytes);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
+    case DocumentFormat::Wps: {
+        auto imported = parseWps(bytes);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
     case DocumentFormat::PlainText: {
         auto decoded = decodePlainText(bytes, textEncoding);
         Editor editor;
@@ -135,6 +141,7 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
     case DocumentFormat::Doc:
         return serializeDoc(document);
     case DocumentFormat::Ott:
+    case DocumentFormat::Wps:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

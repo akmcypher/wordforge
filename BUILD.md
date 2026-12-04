@@ -2,7 +2,8 @@
 
 Requires CMake >=3.25, Ninja, a C++20 compiler, pkg-config, Qt6 Widgets/Test,
 Skia, HarfBuzz, FreeType, ICU, pugixml, libzip >=1.7, Hunspell (with at least one
-dictionary, e.g. hunspell-en-us) and GoogleTest. Qt PrintSupport is part of qt6-base.
+dictionary, e.g. hunspell-en-us), libwps with librevenge (optional: without it Microsoft Works
+documents do not open) and GoogleTest. Qt PrintSupport is part of qt6-base.
 All document operations are native.
 
 Initial Windows ARM64 environment: `C:/dev/wordforge-deps/msys64`, CLANGARM64.
