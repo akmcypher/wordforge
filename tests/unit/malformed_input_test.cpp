@@ -197,8 +197,10 @@ TEST(MalformedInput, HostileTextFormatsAreBoundedAndRejectedOrValid) {
     parse(DocumentFormat::Native, nested("<p>", "</p>", 20000));
     EXPECT_EQ(parse(DocumentFormat::Native, R"(<wordforge version="999999"><p/></wordforge>)"),
               Outcome::Rejected);
-    // None of the bounded cases may take long.
-    EXPECT_LT(std::chrono::duration<double>(Clock::now() - start).count(), 30.0);
+    // None of the bounded cases may take long. This catches hangs and quadratic parsing,
+    // not ordinary speed: it takes about 1 s on a developer machine, but took 31 s on a
+    // hosted Windows x64 runner (v0.6.23 release run), so the limit leaves that room.
+    EXPECT_LT(std::chrono::duration<double>(Clock::now() - start).count(), 120.0);
 }
 
 // Found by fuzzing: one byte of a Word table's paragraph properties (offset 3689 of the
