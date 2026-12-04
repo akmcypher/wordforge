@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
@@ -164,7 +165,7 @@ template <class T, std::size_t N = 128> class ChunkedVector {
     // `i` must not be read again.
     T take(std::size_t i) {
         auto &chunk = chunks_.at(i / N);
-        if (chunk.use_count() == 1)
+        if (alone(chunk))
             return std::move((*chunk)[i % N]);
         return (*chunk)[i % N];
     }
@@ -203,7 +204,7 @@ template <class T, std::size_t N = 128> class ChunkedVector {
         size_ = size;
         chunks_.resize((size + N - 1) / N);
         // A chunk still shared keeps its later elements until it is copied.
-        if (size % N && chunks_.back().use_count() == 1)
+        if (size % N && alone(chunks_.back()))
             trim(*chunks_.back(), size % N);
     }
     // Splits off the elements from `at`: this vector keeps [0, at), and the result has this
@@ -221,7 +222,7 @@ template <class T, std::size_t N = 128> class ChunkedVector {
             tail.chunks_[c] = std::move(chunks_[c]);
         if (offset) {
             auto &kept = chunks_[first];
-            if (kept.use_count() == 1) {
+            if (alone(kept)) {
                 auto moved = std::make_shared<Chunk>();
                 moved->reserve(N);
                 moved->resize(offset); // placeholders, never read
@@ -271,6 +272,15 @@ template <class T, std::size_t N = 128> class ChunkedVector {
     }
 
   private:
+    // Whether this vector alone holds `chunk`, so it may change it. Another copy, perhaps on
+    // another thread, may have just let it go: the fence orders that copy's last reads of
+    // the chunk before this vector's changes (use_count() itself is a relaxed load).
+    static bool alone(const std::shared_ptr<Chunk> &chunk) {
+        if (chunk.use_count() != 1)
+            return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
     static void trim(Chunk &chunk, std::size_t count) {
         if (chunk.size() > count)
             chunk.erase(chunk.begin() + static_cast<std::ptrdiff_t>(count), chunk.end());
@@ -279,7 +289,7 @@ template <class T, std::size_t N = 128> class ChunkedVector {
     std::shared_ptr<Chunk> &own(std::size_t c) {
         auto &chunk = chunks_[c];
         const auto count = std::min(N, size_ - c * N);
-        if (chunk.use_count() != 1) {
+        if (!alone(chunk)) {
             auto copy = std::make_shared<Chunk>();
             copy->reserve(N);
             copy->assign(chunk->begin(), chunk->begin() + static_cast<std::ptrdiff_t>(count));

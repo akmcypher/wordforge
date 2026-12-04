@@ -471,7 +471,7 @@ class ParagraphList {
             throw std::out_of_range("Paragraph index outside the document");
         const auto [chunk, offset] = locate(i);
         auto &node = (*ownChunk(chunk))[offset];
-        if (node.use_count() > 1)
+        if (shared(node))
             node = std::make_shared<Paragraph>(std::as_const(*node));
         return *node;
     }
@@ -567,8 +567,17 @@ class ParagraphList {
         const auto [chunk, offset] = locate(i);
         return (*tree_->chunks[chunk])[offset];
     }
+    // Whether another list shares `part`, so it must be copied before a change. A copy on
+    // another thread (such as background pagination's) may have just let it go: the fence
+    // orders that copy's last reads before this list's changes.
+    template <class Part> static bool shared(const std::shared_ptr<Part> &part) {
+        if (part.use_count() > 1)
+            return true;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return false;
+    }
     Tree &ownTree() {
-        if (tree_.use_count() > 1)
+        if (shared(tree_))
             tree_ = std::make_shared<Tree>(*tree_);
         else
             tree_->stamp = nextStamp();
@@ -576,7 +585,7 @@ class ParagraphList {
     }
     Chunk *ownChunk(std::size_t chunk) {
         auto &held = ownTree().chunks[chunk];
-        if (held.use_count() > 1)
+        if (shared(held))
             held = std::make_shared<Chunk>(*held);
         return held.get();
     }
