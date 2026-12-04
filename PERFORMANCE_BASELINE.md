@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Bounded layout result (2026-12-04, 0.6.24)
+
+Lines away from the view are composed without glyphs and caret stops, and measured again
+when drawn. Peak memory fell from 298 to 200 MiB at 1,067 pages, from 944 to 464 MiB at
+5,334 and from 1,920–1,942 to 1,131–1,143 MiB at 10,000. Keystrokes and pagination time
+are unchanged. Memory is still linear, at about 110 KiB per page. See
+`docs/evidence/2026-12-04-bounded-layout.md`.
+
 ## Background pagination (2026-12-04, 0.6.24)
 
 The rest of a long document is paginated on a background thread. While the document was

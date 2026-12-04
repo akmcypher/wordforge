@@ -40,6 +40,9 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   The rest of a long document is now paginated on a background thread with
   revision-checked hand-off, so input no longer waits for pagination slices.
   See `docs/evidence/2026-12-04-background-pagination.md`.
+- Lines away from the view keep no glyphs and are measured again when drawn, roughly
+  halving peak memory (464 MiB instead of 944 at 5,334 pages). Memory is still linear in
+  pages. See `docs/evidence/2026-12-04-bounded-layout.md`.
 
 ## 0.6.23 engineering hardening
 
