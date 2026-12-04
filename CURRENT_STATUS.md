@@ -61,8 +61,10 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   down, column widths, shading, borders, vertical alignment, heading rows and
   row heights, and are saved the way Word writes them. Word 16.0.20625 read an
   exported table back with the same cells, merges and formatting. Nested tables
-  are flattened, and RTF lists, images and notes remain partial. See
-  `docs/evidence/2026-12-04-rtf-tables.md`.
+  are flattened. RTF bulleted and numbered lists (with levels) and inline PNG and
+  JPEG pictures now open and save too, and Word read them back; notes, fields
+  and floating pictures remain unsupported. See
+  `docs/evidence/2026-12-04-rtf.md`.
 - WPS: Microsoft Works documents (Works 2 for DOS to Works 9) open as editable
   copies through libwps, keeping text, formatting, lists and page setup;
   omitted parts are named in the import warning. Kingsoft `.wps` files are

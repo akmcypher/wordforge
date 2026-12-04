@@ -1,7 +1,9 @@
 #include "core/formats/rtf.hpp"
+#include "core/document/lists.hpp"
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <initializer_list>
@@ -15,6 +17,7 @@ constexpr std::size_t maxBytes = 16 * 1024 * 1024;
 constexpr std::size_t maxText = 4 * 1024 * 1024; // UTF-16 code units
 constexpr std::size_t maxParagraphs = 100'000;
 constexpr std::size_t maxRuns = 200'000;
+constexpr std::size_t maxPicture = 64 * 1024 * 1024; // all pictures together
 constexpr std::size_t maxTableEntries = 512;
 constexpr std::size_t maxDepth = 128;
 
@@ -191,7 +194,9 @@ CharacterStyle defaultRtfCharacter() {
 constexpr std::string_view alignmentControls[] = {"ql", "qc", "qr", "qj"};
 constexpr std::string_view underlineControls[] = {"ul", "uldb", "ulth", "uld", "uldash", "ulwave"};
 
-enum class Destination { Body, Skip, FontTable, ColorTable, Field };
+// ListText: a list paragraph's label as written (\listtext, or \pntext from older writers).
+// Picture: a \pict group's settings and hexadecimal data.
+enum class Destination { Body, Skip, FontTable, ColorTable, Field, ListText, Picture };
 
 struct State {
     Destination destination = Destination::Body;
@@ -199,6 +204,7 @@ struct State {
     bool starred = false;
     bool hidden = false, deleted = false;
     bool inTable = false; // \intbl: the paragraph is in a table cell
+    int list = 0;         // \ls: the paragraph's list (0 for none)
     int font = -1;
     int uc = 1;
     int line = 0;
@@ -224,7 +230,8 @@ bool lowSurrogate(char16_t ch) { return ch >= 0xdc00 && ch <= 0xdfff; }
 
 class Reader {
 public:
-    explicit Reader(std::string_view bytes) : lexer_(bytes) {}
+    Reader(std::string_view bytes, const PictureConverter &convertPicture)
+        : lexer_(bytes), convertPicture_(convertPicture) {}
 
     RtfImport read() {
         if (lexer_.next().kind != TokenKind::Open)
@@ -284,6 +291,14 @@ private:
             if (state().destination == Destination::ColorTable &&
                 frames_[frames_.size() - 2].destination != Destination::ColorTable && rgbSet_)
                 badRtf("unterminated color table entry");
+            if (state().destination == Destination::Picture &&
+                frames_[frames_.size() - 2].destination != Destination::Picture) {
+                const bool shown = !state().hidden && !state().deleted;
+                frames_.pop_back();
+                if (shown)
+                    finishPicture();
+                return;
+            }
             if (frames_.size() == 1 && (!afterBreak_ || result_.document.paragraphs.empty()))
                 finishParagraph();
             frames_.pop_back();
@@ -314,6 +329,9 @@ private:
             if (separator && state().destination == Destination::FontTable) {
                 flushBytes();
                 finishFont();
+            } else if (state().destination == Destination::Picture) {
+                if (std::isxdigit(static_cast<unsigned char>(token.byte)) && picture_.hex.size() < 2 * maxPicture)
+                    picture_.hex += token.byte;
             } else if (state().destination == Destination::ColorTable) {
                 if (separator)
                     finishColor();
@@ -340,6 +358,10 @@ private:
         switch (s.destination) {
         case Destination::Skip:
         case Destination::ColorTable:
+        case Destination::ListText:
+            return;
+        case Destination::Picture:
+            s.destination = Destination::Skip; // \picprop, \blipuid
             return;
         case Destination::Field:
             s.destination = word == "fldrslt" ? Destination::Body : Destination::Skip;
@@ -364,21 +386,33 @@ private:
         } else if (word.starts_with("header") || word.starts_with("footer")) {
             s.destination = Destination::Skip;
             warn("RTF headers and footers were omitted.");
-        } else if (oneOf(word, {"pict", "shp", "shpinst", "shppict", "nonshppict", "object", "objdata",
-                                "objattph", "do", "background"})) {
+        } else if (word == "pict") {
+            s.destination = Destination::Picture;
+            picture_ = {};
+        } else if (word == "shppict") {
+            // Word's picture, read as an inline picture; \nonshppict is its copy for older readers.
+            return;
+        } else if (word == "nonshppict") {
+            s.destination = Destination::Skip;
+        } else if (oneOf(word, {"shp", "shpinst", "object", "objdata", "objattph", "do", "background"})) {
             s.destination = Destination::Skip;
             warn("RTF pictures, drawings and embedded objects were omitted.");
         } else if (oneOf(word, {"footnote", "annotation", "atnid", "atnauthor", "atnref",
                                 "atnparent", "atndate"})) {
             s.destination = Destination::Skip;
             warn("RTF notes and comments were omitted.");
-        } else if (oneOf(word, {"stylesheet", "listtable", "listoverridetable", "listtext", "pn",
-                                "pntext", "revtbl", "info", "filetbl", "datastore", "themedata",
+        } else if (word == "listtext" || word == "pntext") {
+            s.destination = Destination::ListText;
+            listText_.clear();
+        } else if (oneOf(word, {"listtable", "listoverridetable", "pn", "pnseclvl"})) {
+            // List paragraphs take their kind from their labels (\listtext) instead.
+            s.destination = Destination::Skip;
+        } else if (oneOf(word, {"stylesheet", "revtbl", "info", "filetbl", "datastore", "themedata",
                                 "colorschememapping", "xmlnstbl", "defchp", "defpap", "datafield",
                                 "bkmkstart", "bkmkend", "fldinst", "xe", "tc", "txe", "rxe",
                                 "htmltag", "mhtmltag", "private", "latentstyles", "nesttableprops"})) {
             s.destination = Destination::Skip;
-            warn("RTF styles, lists or other unsupported document structures were omitted.");
+            warn("RTF styles or other unsupported document structures were omitted.");
         } else if (word == "generator") {
             s.destination = Destination::Skip;
         } else if (s.starred) {
@@ -485,6 +519,9 @@ private:
             if (fontEntry_.name.size() + text.size() > 256)
                 badRtf("font name exceeds 256 UTF-16 units");
             fontEntry_.name += text;
+        } else if (state().destination == Destination::ListText) {
+            if (listText_.size() < 64)
+                listText_ += text.substr(0, 64 - listText_.size());
         } else if (state().destination == Destination::Body && !state().hidden && !state().deleted) {
             if (text.size() > maxText - textCount_)
                 badRtf("text exceeds 4 Mi UTF-16 units");
@@ -554,6 +591,17 @@ private:
 
         Paragraph paragraph(paragraphs.empty() ? 1 : result_.document.allocateId());
         auto format = state().paragraph;
+        if (state().list > 0 || !listText_.empty()) {
+            format.list = listKind(state().list);
+            // Word puts the label at \li + \fi and the text at \li; Wordforge puts the label
+            // at indentLeft + indentFirstLine and the text 18 pt after indentLeft (as DOCX).
+            const double labelAt = format.indentLeft + format.indentFirstLine;
+            format.indentLeft = std::max(0.0, format.indentLeft - 18);
+            format.indentFirstLine = labelAt - format.indentLeft;
+        } else {
+            format.listLevel = 0;
+        }
+        listText_.clear();
         if (format.indentFirstLine < -format.indentLeft) {
             format.indentFirstLine = -format.indentLeft;
             warn("An RTF hanging indent was limited to the left margin.");
@@ -609,6 +657,8 @@ private:
                 badRtf("invalid UTF-16 code unit");
             append(static_cast<char16_t>(n));
             fallback_ = s.uc;
+        } else if (s.destination == Destination::Picture) {
+            pictureControl(w, n);
         } else if (s.destination == Destination::FontTable) {
             fontControl(w, n);
         } else if (s.destination == Destination::ColorTable) {
@@ -663,7 +713,7 @@ private:
             // Word uses the no-width optional break for a zero-width non-joiner.
             append(u'\u200c');
         } else if (!characterControl(w, n) && !paragraphControl(w, n) && !tableControl(w, n)) {
-            if (!oneOf(w, {"viewkind", "viewscale", "fet", "widowctrl", "nouicompat"}))
+            if (!oneOf(w, {"viewkind", "viewscale", "fet", "widowctrl", "nouicompat", "shppict"}))
                 warn("Unsupported RTF formatting or document settings were ignored.");
         }
     }
@@ -758,6 +808,7 @@ private:
         } else if (w == "pard") {
             format = defaultRtfParagraph();
             s.inTable = false;
+            s.list = 0;
             s.line = 0;
             s.lineMultiple = false;
         } else if (w == "li") {
@@ -774,6 +825,10 @@ private:
             s.line = n;
         } else if (w == "slmult") {
             s.lineMultiple = n != 0;
+        } else if (w == "ls") {
+            s.list = std::max(n, 0);
+        } else if (w == "ilvl") {
+            format.listLevel = static_cast<std::uint8_t>(std::clamp(n, 0, 8));
         } else if (w == "pagebb") {
             format.pageBreakBefore = n != 0;
         } else if (w == "keep") {
@@ -948,6 +1003,119 @@ private:
             return false;
         }
         return true;
+    }
+
+    // A list paragraph's kind from its label: numbers and letters followed by "." or ")" are
+    // numbered, anything else a bullet. A list's paragraphs without a label take the kind of
+    // its earlier paragraphs. Each level is then numbered as Wordforge numbers its own lists.
+    ListKind listKind(int list) {
+        std::u16string label;
+        for (const auto ch : listText_)
+            if (ch != u'\t' && ch != u' ' && ch != u' ')
+                label += ch;
+        if (label.starts_with(u'('))
+            label.erase(0, 1); // "(a)"
+        auto kind = ListKind::Bullet;
+        if (label.empty() && list > 0) {
+            if (const auto known = listKinds_.find(list); known != listKinds_.end())
+                kind = known->second;
+        } else if (!label.empty()) {
+            const auto ascii = [](char16_t ch) {
+                return (ch >= u'0' && ch <= u'9') || (ch >= u'a' && ch <= u'z') || (ch >= u'A' && ch <= u'Z');
+            };
+            const auto last = label.back();
+            if ((last == u'.' || last == u')') && label.size() > 1 &&
+                std::all_of(label.begin(), label.end() - 1, [&](char16_t ch) { return ascii(ch) || ch == u'.'; }))
+                kind = ListKind::Decimal;
+            else if (std::ranges::all_of(label, [](char16_t ch) { return ch >= u'0' && ch <= u'9'; }))
+                kind = ListKind::Decimal;
+        }
+        if (list > 0 && listKinds_.size() < maxTableEntries)
+            listKinds_.try_emplace(list, kind);
+        return kind;
+    }
+
+    void pictureControl(std::string_view w, int n) {
+        auto &p = picture_;
+        if (oneOf(w, {"pngblip", "jpegblip", "emfblip", "wmetafile", "macpict", "pmmetafile", "dibitmap",
+                      "wbitmap"}))
+            p.format = w;
+        else if (w == "picw")
+            p.width = n;
+        else if (w == "pich")
+            p.height = n;
+        else if (w == "picwgoal")
+            p.goalWidth = n;
+        else if (w == "pichgoal")
+            p.goalHeight = n;
+        else if (w == "picscalex")
+            p.scaleX = n;
+        else if (w == "picscaley")
+            p.scaleY = n;
+        // Cropping, bit depths and identifiers are not kept.
+    }
+
+    // An inline picture from the \pict just read: PNG as it is, JPEG through the converter.
+    void finishPicture() {
+        auto &p = picture_;
+        std::string bytes;
+        bytes.reserve(p.hex.size() / 2);
+        const auto digit = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) ? c - '0' : (c | 0x20) - 'a' + 10; };
+        for (std::size_t i = 0; i + 1 < p.hex.size(); i += 2)
+            bytes += static_cast<char>(digit(p.hex[i]) * 16 + digit(p.hex[i + 1]));
+        p.hex.clear();
+        if (p.format != "pngblip") {
+            std::optional<std::string> converted;
+            if (p.format == "jpegblip" && convertPicture_)
+                converted = convertPicture_(bytes);
+            if (!converted) {
+                warn("RTF pictures other than PNG and JPEG were omitted.");
+                return;
+            }
+            bytes = std::move(*converted);
+        }
+        if (bytes.size() < 24 || bytes.compare(0, 8, std::string("\x89PNG\r\n\x1a\n", 8)) != 0) {
+            warn("An unreadable RTF picture was omitted.");
+            return;
+        }
+        const auto dimension = [&](std::size_t offset) {
+            std::uint32_t value = 0;
+            for (auto index = offset; index < offset + 4; ++index)
+                value = (value << 8) | static_cast<unsigned char>(bytes[index]);
+            return value;
+        };
+        auto resource = std::make_shared<ImageResource>(ImageResource{dimension(16), dimension(20), std::move(bytes)});
+        try {
+            validateImageResource(*resource);
+        } catch (const std::exception &) {
+            warn("An RTF picture larger than the preview limits was omitted.");
+            return;
+        }
+        if (resource->png.size() > maxPicture - pictureBytes_) {
+            warn("RTF pictures beyond the 64 MiB document limit were omitted.");
+            return;
+        }
+        pictureBytes_ += resource->png.size();
+        // The size shown: \picwgoal and \pichgoal (twips) scaled by \picscalex/y percent.
+        double width = p.goalWidth > 0 ? p.goalWidth / 20.0 : resource->pixelWidth * 0.75;
+        double height = p.goalHeight > 0 ? p.goalHeight / 20.0 : resource->pixelHeight * 0.75;
+        if (p.scaleX > 0 && p.scaleX <= 1000)
+            width *= p.scaleX / 100.0;
+        if (p.scaleY > 0 && p.scaleY <= 1000)
+            height *= p.scaleY / 100.0;
+        const auto fit = std::min({1.0, result_.document.page.contentWidth() / width, 2880 / height});
+        if (fit < 1)
+            warn("An RTF picture larger than the page was shown smaller.");
+        width = std::max(1.0, width * fit);
+        height = std::max(1.0, height * fit);
+        if (runCount_ == maxRuns)
+            badRtf("document exceeds 200,000 runs");
+        finishRun();
+        ++runCount_;
+        const auto id = result_.document.allocateId();
+        result_.document.images[id] = std::move(resource);
+        runs_.push_back(Run::fromImage({id, width, height, {}, std::nullopt}, effectiveStyle()));
+        afterBreak_ = false;
     }
 
     Paragraph emptyParagraph() {
@@ -1192,6 +1360,14 @@ private:
             warn("Text after the last complete RTF table row was kept as ordinary paragraphs.");
     }
 
+    std::u16string listText_;
+    std::map<int, ListKind> listKinds_;
+    struct Picture {
+        std::string hex, format;
+        int width = 0, height = 0, goalWidth = 0, goalHeight = 0, scaleX = 100, scaleY = 100;
+    } picture_;
+    std::size_t pictureBytes_ = 0;
+    const PictureConverter &convertPicture_;
     RowDefinition row_;
     CellDefinition cellDefinition_;
     int borderSide_ = -1;
@@ -1217,6 +1393,7 @@ int exactUnits(double value, int scale, const char *reason) {
 class Writer {
 public:
     std::string write(const Document &document) {
+        document_ = &document;
         checkDocument(document);
         validateDocument(document);
         for (const auto &paragraph : document.paragraphs)
@@ -1248,17 +1425,128 @@ public:
             add(";");
         }
         add("}\n");
+        writeLists(document);
         const auto &paragraphs = document.paragraphs;
         for (std::size_t i = 0; i < paragraphs.size();) {
             if (const auto &cell = paragraphs[i].cell) {
                 const auto *table = &*std::ranges::find(document.tables, cell->tableId, &Table::id);
                 i = writeTable(document, *table, i);
             } else {
-                writeParagraph(paragraphs[i++]);
+                writeParagraph(paragraphs[i], i);
+                ++i;
             }
         }
         add("}\n");
         return std::move(output_);
+    }
+
+    // Word's list table: \ls1 is Wordforge's bullets, \ls2 its numbers, then one list per
+    // document list definition. Each paragraph's label is computed here for \listtext.
+    void writeLists(const Document &document) {
+        const auto &paragraphs = document.paragraphs;
+        if (std::ranges::none_of(paragraphs, [](const auto &p) { return p.list != ListKind::None; }))
+            return;
+        ListNumbering numbering(document.lists);
+        labels_.assign(paragraphs.size(), {});
+        for (std::size_t i = 0; i < paragraphs.size(); ++i) {
+            const auto &p = paragraphs[i];
+            const std::uint64_t container =
+                p.cell ? ((p.cell->tableId * 1009 + p.cell->row) * 16 + p.cell->column) + 1 : 0;
+            labels_[i] = numbering.next(p.list, p.listId, p.listLevel, container);
+        }
+        static constexpr int formats[]{0, 4, 3, 2, 1, 23, 255}; // NumberFormat -> \levelnfc
+        const auto writeList = [&](int id, auto levelAt) {
+            add("{\\list");
+            control("listtemplateid", id);
+            add("\\listhybrid\n");
+            for (std::size_t n = 0; n < listLevels; ++n) {
+                const ListLevel level = levelAt(n);
+                const int format = formats[static_cast<int>(level.format)];
+                add("{\\listlevel");
+                control("levelnfc", format);
+                control("levelnfcn", format);
+                add("\\leveljc0\\leveljcn0\\levelfollow0");
+                control("levelstartat", static_cast<int>(level.start));
+                add("\\levelspace0\\levelindent0{\\leveltext");
+                // The label's length, then its text with level n's number as the code n.
+                std::u16string label;
+                std::vector<int> numbers;
+                for (std::size_t k = 0; k < level.text.size(); ++k) {
+                    const auto ch = level.text[k];
+                    if (ch == u'%' && k + 1 < level.text.size() && level.text[k + 1] >= u'1' &&
+                        level.text[k + 1] <= u'9') {
+                        numbers.push_back(static_cast<int>(label.size()) + 1);
+                        label += static_cast<char16_t>(level.text[++k] - u'1');
+                    } else {
+                        label += ch;
+                    }
+                }
+                hexByte(static_cast<int>(label.size()));
+                for (const auto ch : label)
+                    if (ch < 9)
+                        hexByte(ch);
+                    else
+                        text(std::u16string_view(&ch, 1));
+                add(";}{\\levelnumbers");
+                for (const auto position : numbers)
+                    hexByte(position);
+                add(";}");
+                control("fi", -360);
+                control("li", 720 * static_cast<int>(n + 1));
+                control("lin", 720 * static_cast<int>(n + 1));
+                add("}\n");
+            }
+            control("listid", id);
+            add("}\n");
+        };
+        add("{\\*\\listtable\n");
+        writeList(1, [](std::size_t n) { return builtinListLevel(ListKind::Bullet, n); });
+        writeList(2, [](std::size_t n) { return builtinListLevel(ListKind::Decimal, n); });
+        for (std::size_t k = 0; k < document.lists.size(); ++k)
+            writeList(static_cast<int>(k + 3), [&](std::size_t n) { return document.lists[k].levels[n]; });
+        add("}\n{\\*\\listoverridetable");
+        for (std::size_t k = 0; k < document.lists.size() + 2; ++k) {
+            add("{\\listoverride");
+            control("listid", static_cast<int>(k + 1));
+            add("\\listoverridecount0");
+            control("ls", static_cast<int>(k + 1));
+            add("}");
+        }
+        add("}\n");
+        for (std::size_t k = 0; k < document.lists.size(); ++k)
+            listNumbers_[document.lists[k].id] = static_cast<int>(k + 3);
+    }
+
+    // An inline picture as Word writes one: PNG data in hexadecimal with its pixel size and
+    // its shown size in twips.
+    void writePicture(const InlineImage &image) {
+        const auto &resource = *document_->images.at(image.resourceId);
+        add("{\\*\\shppict{\\pict\\pngblip");
+        control("picw", static_cast<int>(resource.pixelWidth));
+        control("pich", static_cast<int>(resource.pixelHeight));
+        control("picwgoal", static_cast<int>(std::lround(image.width * 20)));
+        control("pichgoal", static_cast<int>(std::lround(image.height * 20)));
+        add("\n");
+        static constexpr char digits[] = "0123456789abcdef";
+        if (resource.png.size() > (maxBytes - output_.size()) / 2)
+            cannotExport("output exceeds 16 MiB");
+        std::string hex;
+        hex.reserve(resource.png.size() * 2 + resource.png.size() / 64);
+        for (std::size_t i = 0; i < resource.png.size(); ++i) {
+            const auto byte = static_cast<unsigned char>(resource.png[i]);
+            hex += digits[byte >> 4];
+            hex += digits[byte & 15];
+            if (i % 64 == 63)
+                hex += '\n';
+        }
+        add(hex);
+        add("}}");
+    }
+
+    void hexByte(int value) {
+        static constexpr char digits[] = "0123456789abcdef";
+        const char escaped[]{'\\', '\'', digits[(value >> 4) & 15], digits[value & 15]};
+        add(std::string_view(escaped, 4));
     }
 
     // A table as Word writes one: per row a definition (\trowd ... \cellx), then each cell's
@@ -1340,7 +1628,7 @@ public:
                         if (!paragraphs[index].text().empty())
                             members.push_back(index);
                 for (std::size_t k = 0; k < members.size(); ++k)
-                    writeParagraph(paragraphs[members[k]], true, k + 1 == members.size());
+                    writeParagraph(paragraphs[members[k]], members[k], true, k + 1 == members.size());
             }
             add("\\row\n");
         }
@@ -1354,8 +1642,6 @@ private:
                     return border.side == CellSide::DiagonalDown || border.side == CellSide::DiagonalUp;
                 }))
                 cannotExport("diagonal cell borders are unsupported");
-        if (!document.images.empty())
-            cannotExport("images are unsupported");
         if (!document.footnotes.empty())
             cannotExport("notes are unsupported");
         if (!document.fields.empty() || !document.bookmarks.empty() || !document.comments.empty())
@@ -1371,8 +1657,6 @@ private:
         if (document.styles != builtinStyles() ||
             std::ranges::any_of(document.paragraphs, [](const auto &p) { return p.style != "Normal"; }))
             cannotExport("named styles are unsupported");
-        if (!document.lists.empty())
-            cannotExport("lists are unsupported");
         if (document.paragraphs.size() > maxParagraphs)
             cannotExport("document exceeds 100,000 paragraphs");
 
@@ -1380,16 +1664,16 @@ private:
         for (const auto &paragraph : document.paragraphs) {
             if (paragraph.sectionBreak)
                 cannotExport("section breaks are unsupported");
-            if (paragraph.list != ListKind::None || paragraph.listId || paragraph.listLevel)
-                cannotExport("lists are unsupported");
             if (!paragraph.tabs.empty() || paragraph.contextualSpacing)
                 cannotExport("custom tab stops and contextual spacing are unsupported");
             if (paragraph.runs.size() > maxRuns - runCount)
                 cannotExport("document exceeds 200,000 runs");
             runCount += paragraph.runs.size();
             for (const auto &run : paragraph.runs) {
-                if (run.atom() || run.tracked())
-                    cannotExport("inline objects and tracked runs are unsupported");
+                if (const auto *image = run.image(); image && image->floating)
+                    cannotExport("floating pictures are unsupported");
+                if ((run.atom() && !run.image()) || run.tracked())
+                    cannotExport("notes, equations and tracked runs are unsupported");
                 if (!run.link.empty())
                     cannotExport("hyperlinks are unsupported");
                 if (!run.characterStyle.empty())
@@ -1467,13 +1751,16 @@ private:
         }
     }
 
-    void writeParagraph(const Paragraph &p, bool inTable = false, bool endsCell = false) {
+    void writeParagraph(const Paragraph &p, std::size_t index, bool inTable = false, bool endsCell = false) {
         add("\\pard\\plain");
         if (inTable)
             add("\\intbl");
         control(alignmentControls[static_cast<unsigned>(p.alignment)]);
-        control("li", exactUnits(p.indentLeft, 20, "left indent is not an exact twip value"));
-        control("fi", exactUnits(p.indentFirstLine, 20, "first-line indent is not an exact twip value"));
+        // A list paragraph's indents in Word's terms (see the import).
+        const bool listed = p.list != ListKind::None;
+        control("li", exactUnits(p.indentLeft + (listed ? 18 : 0), 20, "left indent is not an exact twip value"));
+        control("fi", exactUnits(p.indentFirstLine - (listed ? 18 : 0), 20,
+                                 "first-line indent is not an exact twip value"));
         control("ri", exactUnits(p.indentRight, 20, "right indent is not an exact twip value"));
         control("sb", exactUnits(p.spaceBefore, 20, "spacing before is not an exact twip value"));
         control("sa", exactUnits(p.spaceAfter, 20, "spacing after is not an exact twip value"));
@@ -1486,8 +1773,22 @@ private:
         if (p.keepLines)
             control("keep");
         control(p.widowControl ? "widctlpar" : "nowidctlpar");
+        if (listed) {
+            control("ls", p.listId ? listNumbers_.at(p.listId) : p.list == ListKind::Bullet ? 1 : 2);
+            control("ilvl", p.listLevel);
+            add("{\\listtext");
+            if (!p.runs.empty())
+                writeStyle(p.runs.front().style);
+            add(" ");
+            text(labels_[index]);
+            add("\\tab}");
+        }
 
         for (const auto &run : p.runs) {
+            if (const auto *image = run.image()) {
+                writePicture(*image);
+                continue;
+            }
             if (!run.text().empty())
                 add("{");
             writeStyle(run.style);
@@ -1528,17 +1829,20 @@ private:
     std::map<std::string, int> fonts_;
     std::map<std::uint32_t, int> colorIndices_;
     std::vector<std::uint32_t> palette_;
+    const Document *document_ = nullptr;
+    std::vector<std::u16string> labels_;  // list paragraphs' labels by paragraph index
+    std::map<std::uint64_t, int> listNumbers_; // ListDefinition id -> \ls
 };
 } // namespace
 
-RtfImport parseRtf(std::string_view bytes) {
+RtfImport parseRtf(std::string_view bytes, const PictureConverter &convertPicture) {
     if (bytes.size() > maxBytes)
         badRtf("input exceeds 16 MiB");
     if (bytes.starts_with("\xef\xbb\xbf"))
         bytes.remove_prefix(3);
     while (!bytes.empty() && whitespace(bytes.front()))
         bytes.remove_prefix(1);
-    return Reader(bytes).read();
+    return Reader(bytes, convertPicture).read();
 }
 
 std::string serializeRtf(const Document &document) {

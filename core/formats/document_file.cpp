@@ -64,7 +64,7 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     case DocumentFormat::Native:
         return {parseNative(bytes), {}, {}};
     case DocumentFormat::Rtf: {
-        auto imported = parseRtf(bytes);
+        auto imported = parseRtf(bytes, convertPicture);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
     case DocumentFormat::Markdown: {
