@@ -19,7 +19,8 @@ class PageRenderer {
     // Draws a recorded page; throws std::logic_error for one beyond the budget.
     void drawPage(SkCanvas &, std::size_t page) const;
     // Draws a page, recording it first if needed. `layout` must be the one last
-    // synchronized.
+    // synchronized; a page that needs recording must have no released lines (throws
+    // std::logic_error; see LayoutEngine::restore).
     void drawPage(SkCanvas &, const Layout &, std::size_t page) const;
     // Approximate bytes of the pictures kept.
     std::size_t pictureBytes() const;

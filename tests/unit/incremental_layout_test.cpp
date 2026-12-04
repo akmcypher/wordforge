@@ -2,6 +2,8 @@
 #include "core/layout/layout.hpp"
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <fstream>
 #include <map>
 #include <random>
@@ -882,4 +884,125 @@ TEST(SharedLayout, LinesOnPagesMatchAScanOfEveryLine) {
             found.push_back(&line);
         EXPECT_EQ(found, scanned) << first << '-' << last;
     }
+}
+namespace {
+// Lines equal glyph for glyph, caret stop for caret stop, as well as in geometry.
+void expectSameGlyphs(const Layout &a, const Layout &b) {
+    expectSame(a, b);
+    ASSERT_EQ(a.lines.size(), b.lines.size());
+    for (std::size_t i = 0; i < a.lines.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "line " << i);
+        const auto &x = a.lines[i], &y = b.lines[i];
+        EXPECT_EQ(x.released, y.released);
+        for (const auto &[p, q] : {std::pair{&x.shaped, &y.shaped}, std::pair{&x.marker, &y.marker}}) {
+            ASSERT_EQ(p->runs.size(), q->runs.size());
+            for (std::size_t r = 0; r < p->runs.size(); ++r) {
+                const auto &s = p->runs[r], &t = q->runs[r];
+                EXPECT_EQ(s.fontPath, t.fontPath);
+                EXPECT_EQ(s.start, t.start);
+                EXPECT_EQ(s.end, t.end);
+                EXPECT_DOUBLE_EQ(s.x, t.x);
+                EXPECT_DOUBLE_EQ(s.width, t.width);
+                ASSERT_EQ(s.glyphs.size(), t.glyphs.size());
+                for (std::size_t g = 0; g < s.glyphs.size(); ++g) {
+                    EXPECT_EQ(s.glyphs[g].id, t.glyphs[g].id);
+                    EXPECT_EQ(s.glyphs[g].cluster, t.glyphs[g].cluster);
+                    EXPECT_DOUBLE_EQ(s.glyphs[g].x, t.glyphs[g].x);
+                    EXPECT_DOUBLE_EQ(s.glyphs[g].advance, t.glyphs[g].advance);
+                }
+            }
+        }
+        ASSERT_EQ(x.caretStops.size(), y.caretStops.size());
+        for (std::size_t c = 0; c < x.caretStops.size(); ++c) {
+            EXPECT_EQ(x.caretStops[c].offset, y.caretStops[c].offset);
+            EXPECT_EQ(x.caretStops[c].x, y.caretStops[c].x);
+        }
+    }
+}
+// Lists, justified text, tabs, footnotes, a table with a repeated header, sections,
+// columns and headers: every way a line is measured and placed.
+Editor variedDocument(std::size_t paragraphs) {
+    auto e = annotatedLongDocument(paragraphs);
+    e.selection = {{10, 0}, {30, 0}};
+    e.formatParagraph([](ParagraphFormat &p) { p.list = ListKind::Decimal; });
+    e.selection = {{50, 0}, {70, 0}};
+    e.formatParagraph([](ParagraphFormat &p) { p.alignment = Alignment::Justify; });
+    caret(e, 80);
+    e.replace(u"Tab\tseparated\ttext ");
+    caret(e, paragraphs - 20);
+    auto page = e.sectionPage();
+    page.columns = 2;
+    e.setPage(page);
+    return e;
+}
+ComposeLimit keeping(std::function<bool(std::size_t, std::size_t)> keep) {
+    return {std::numeric_limits<std::size_t>::max(), {}, 0, std::move(keep)};
+}
+} // namespace
+TEST(BoundedLayout, ReleasedLinesAreRestoredExactly) {
+    const auto e = variedDocument(400);
+    LayoutEngine reference(sharedShaper()), engine(sharedShaper());
+    const auto full = reference.compose(e.document);
+    ASSERT_GT(full.pageCount, 10u);
+    auto layout = engine.compose(e.document, keeping([](std::size_t page, std::size_t) {
+                                     return page == 3;
+                                 }));
+    ASSERT_TRUE(layout.complete);
+    // Only page 3's body lines keep their glyphs; pagination is unchanged.
+    std::size_t released = 0;
+    for (const auto &line : layout.lines) {
+        EXPECT_EQ(line.released, line.page != 3);
+        EXPECT_EQ(line.released, line.shaped.runs.empty() && line.caretStops.empty());
+        released += line.released;
+    }
+    EXPECT_GT(released, layout.lines.size() * 9 / 10);
+    EXPECT_FALSE(layout.released(3, 3));
+    EXPECT_TRUE(layout.released(4, 4));
+    for (std::size_t i = 0; i < full.lines.size(); ++i) {
+        EXPECT_EQ(layout.lines[i].page, full.lines[i].page);
+        EXPECT_DOUBLE_EQ(layout.lines[i].baseline, full.lines[i].baseline);
+    }
+    // Restoring some pages, then all, gives exactly the full composition; so does
+    // releasing them again and restoring.
+    ASSERT_TRUE(engine.restore(e.document, layout, 5, 7));
+    EXPECT_FALSE(layout.released(5, 7));
+    EXPECT_TRUE(layout.released(8, 8));
+    ASSERT_TRUE(engine.restore(e.document, layout, 0, layout.pageCount - 1));
+    expectSameGlyphs(layout, full);
+    LayoutEngine::release(layout, 0, layout.pageCount - 1);
+    EXPECT_TRUE(layout.released(0, 0));
+    ASSERT_TRUE(engine.restore(e.document, layout, 0, layout.pageCount - 1));
+    expectSameGlyphs(layout, full);
+}
+TEST(BoundedLayout, EditsAndSlicesKeepReleasedLinesRestorable) {
+    auto e = variedDocument(400);
+    LayoutEngine engine(sharedShaper());
+    const auto keep = [](std::size_t page, std::size_t) { return page < 2; };
+    // Paginated in slices, each releasing what it does not keep.
+    auto layout = engine.compose(e.document, ComposeLimit{3, {}, 0, keep});
+    while (!layout.complete) {
+        int steps = 0;
+        layout = engine.compose(e.document, std::move(layout),
+                                ComposeLimit{0, [&steps] { return ++steps > 20; }, 0, keep});
+    }
+    // Edits reuse released lines from the previous composition.
+    for (const auto at : {std::size_t{5}, std::size_t{200}, std::size_t{390}}) {
+        caret(e, at);
+        e.replace(u"words that move this paragraph's lines ");
+        layout = engine.compose(e.document, std::move(layout), keeping(keep));
+    }
+    caret(e, 120);
+    e.replace(u"\n");
+    layout = engine.compose(e.document, std::move(layout), keeping(keep));
+    EXPECT_TRUE(layout.released(10, 10));
+    ASSERT_TRUE(engine.restore(e.document, layout, 0, layout.pageCount - 1));
+    LayoutEngine reference(sharedShaper());
+    expectSameGlyphs(layout, reference.compose(e.document));
+    // A layout restored against another document is refused, not corrupted.
+    LayoutEngine::release(layout, 0, layout.pageCount - 1);
+    auto other = e;
+    caret(other, 0);
+    other.replace(u"a different first paragraph that wraps onto more lines than before, and "
+                  u"then some more words so that it certainly does ");
+    EXPECT_FALSE(engine.restore(other.document, layout, 0, 0));
 }

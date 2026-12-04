@@ -65,6 +65,13 @@ void justify(ShapedLine &line, const std::u16string &text, std::size_t end, doub
     }
     line.width += extra;
 }
+// Drops a line's glyphs and caret stops, keeping its geometry (see Line::released).
+void releaseLine(Line &line) {
+    std::vector<GlyphRun>().swap(line.shaped.runs);
+    std::vector<GlyphRun>().swap(line.marker.runs);
+    std::vector<CaretStop>().swap(line.caretStops);
+    line.released = true;
+}
 void addStop(Line &line, std::size_t offset, double x) {
     line.caretStops.push_back({static_cast<std::uint32_t>(offset), static_cast<float>(x)});
 }
@@ -226,6 +233,167 @@ Layout LayoutEngine::compose(const Document &document, const ComposeLimit &limit
 Layout LayoutEngine::compose(const Document &document, Layout &&previous,
                              const ComposeLimit &limit) {
     return paginate(document, &previous, &limit);
+}
+const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, double width,
+                                                const std::u16string &label,
+                                                std::size_t firstNote, std::size_t firstEndnote,
+                                                std::size_t from, std::size_t &measured) {
+    auto found = cache_.find(paragraph.id);
+    if (found == cache_.end() || found->second.revision != paragraph.revision ||
+        found->second.width != width || found->second.start != from || found->second.label != label ||
+        found->second.firstNote != firstNote || found->second.firstEndnote != firstEndnote) {
+        ++measured;
+        std::vector<Line> lines;
+        const auto text = paragraph.text();
+        const auto paragraphBoundaries = paragraph.boundaries();
+        std::u16string markerText;
+        ShapedLine marker;
+        if (paragraph.list != ListKind::None && !label.empty()) {
+            markerText = label;
+            Paragraph label;
+            auto style =
+                paragraph.runs.empty() ? CharacterStyle{} : paragraph.runs.front().style;
+            style.highlight = 0;
+            style.strike = false;
+            style.underline = false;
+            style.spacing = 0;
+            label.runs = {{markerText, style}};
+            marker = shaper_.shape(label, 0, markerText.size());
+        }
+        const double markerWidth = markerText.empty() ? 0 : std::max(18.0, marker.width + 4);
+        // A list's first-line indent moves its bullet or number (and the text after it);
+        // otherwise it moves the first line's text. Negative values hang.
+        const double first = paragraph.indentFirstLine;
+        const double markerLeft = paragraph.indentLeft + first;
+        const double firstLeft =
+            markerText.empty() ? paragraph.indentLeft + first
+                               : paragraph.indentLeft + std::max(0.0, first) + markerWidth;
+        const double otherLeft = paragraph.indentLeft + markerWidth;
+        const double right = width - paragraph.indentRight;
+        auto lineLeft = [&](std::size_t from) { return from == 0 ? firstLeft : otherLeft; };
+        auto shapeRange = [&](std::size_t from, std::size_t to) {
+            return shaper_.shape(paragraph, from, to, firstNote, firstEndnote, lineLeft(from));
+        };
+        auto lineWidth = [&](std::size_t from) { return right - lineLeft(from); };
+        const double textWidth = std::min(right - firstLeft, right - otherLeft);
+        for (const auto &run : paragraph.runs)
+            if (run.image() && !run.image()->floating && run.image()->width > textWidth)
+                throw std::runtime_error("Picture is wider than this paragraph's writing area");
+        // Cells can legitimately have less than half an inch after their
+        // padding and paragraph indents; Word wraps inside that remaining width.
+        if (textWidth < (paragraph.cell ? 1 : 36))
+            throw std::runtime_error("Paragraph indent leaves insufficient writing space");
+        UErrorCode error = U_ZERO_ERROR;
+        std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> breaks(
+            ubrk_open(UBRK_LINE, "und", reinterpret_cast<const UChar *>(text.data()),
+                      static_cast<int32_t>(text.size()), &error),
+            ubrk_close);
+        if (U_FAILURE(error))
+            throw std::runtime_error(u_errorName(error));
+        std::size_t start = from;
+        auto complete = shapeRange(from, text.size());
+        const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(from);
+        do {
+            const double available = lineWidth(start);
+            std::size_t fit = start;
+            // Shaping an empty range measures a space for the line height, so it is done
+            // only for a line that ends up empty, not as every line's starting value.
+            ShapedLine fitted;
+            if (singleLine) {
+                fit = text.size();
+                fitted = std::move(complete);
+            }
+            if (!singleLine) {
+                for (const auto &run : complete.runs) {
+                    if (!run.tab || run.tabAlignment == TabAlignment::Left || run.start <= start) continue;
+                    auto prefix = shapeRange(start, run.start);
+                    if (prefix.width <= available && run.start > fit) {
+                        fit = run.start; fitted = std::move(prefix);
+                    }
+                }
+            }
+            for (auto boundary =
+                     singleLine ? UBRK_DONE
+                                : ubrk_following(breaks.get(), static_cast<int32_t>(start));
+                 boundary != UBRK_DONE; boundary = ubrk_next(breaks.get())) {
+                if (!paragraph.tabs.empty() && boundary < static_cast<int32_t>(text.size()) &&
+                    text[boundary - 1] == u'\t')
+                    continue;
+                if (boundary < static_cast<int32_t>(text.size())) {
+                    const auto tab = text.rfind(u'\t', boundary - 1);
+                    const bool aligned = std::any_of(complete.runs.begin(), complete.runs.end(), [&](const auto &r) {
+                        return r.tab && r.start == tab && r.tabAlignment != TabAlignment::Left;
+                    });
+                    if (tab != std::u16string::npos && tab >= start && aligned) {
+                        const auto next = text.find(u'\t', tab + 1);
+                        if (next == std::u16string::npos || static_cast<std::size_t>(boundary) < next) continue;
+                    }
+                }
+                auto candidate = shapeRange(start, static_cast<std::size_t>(boundary));
+                if (visibleWidth(candidate, text, static_cast<std::size_t>(boundary)) > available)
+                    break;
+                if (static_cast<std::size_t>(boundary) > fit) {
+                    fit = static_cast<std::size_t>(boundary);
+                    fitted = std::move(candidate);
+                }
+            }
+            if (fit == start && start < text.size()) {
+                for (auto boundary = nextGrapheme(paragraph, start); boundary <= text.size();) {
+                    auto candidate = shapeRange(start, boundary);
+                    if (candidate.width > available && fit != start)
+                        break;
+                    fit = boundary;
+                    fitted = std::move(candidate);
+                    if (boundary == text.size() || fitted.width > available)
+                        break;
+                    boundary = nextGrapheme(paragraph, boundary);
+                }
+            }
+            if (fit == start)
+                fitted = shapeRange(start, start);
+            Line line;
+            line.start = start;
+            line.end = fit;
+            line.shaped = std::move(fitted);
+            line.height = (line.shaped.ascent + line.shaped.descent) * paragraph.lineSpacing;
+            const double remaining = std::max(0.0, available - visibleWidth(line.shaped, text, fit));
+            if (paragraph.alignment == Alignment::Justify && fit < text.size()) {
+                // The space ending the line hangs past the right edge (visibleWidth).
+                justify(line.shaped, text, fit, remaining);
+            }
+            // Word centres a display equation alone in its paragraph (left alignment is
+            // the default, which the equation's own justification overrides).
+            const bool displayEquation = paragraph.alignment == Alignment::Left &&
+                                         paragraph.runs.size() == 1 && paragraph.runs[0].equation() &&
+                                         paragraph.runs[0].equation()->display;
+            line.x = lineLeft(start) +
+                     (paragraph.alignment == Alignment::Center || displayEquation ? remaining / 2
+                      : paragraph.alignment == Alignment::Right                   ? remaining
+                                                                                  : 0);
+            if (start == 0 && !markerText.empty()) {
+                line.markerText = markerText;
+                line.marker = std::move(marker);
+                line.markerX = markerLeft + markerWidth - 4 - line.marker.width;
+            }
+            line.measuredWidth = width;
+            line.measuredFrom = from;
+            line.firstNote = firstNote;
+            line.firstEndnote = firstEndnote;
+            line.label = label;
+            stops(line, paragraphBoundaries);
+            lines.push_back(std::move(line));
+            start = fit;
+        } while (start < text.size());
+        forget(paragraph.id);
+        const auto bytes = approximateBytes(lines);
+        found = cache_.emplace(paragraph.id, Cached{paragraph.revision, width, from,
+                                                    std::move(lines), label, firstNote,
+                                                    firstEndnote, bytes})
+                    .first;
+        cacheBytes_ += bytes;
+    }
+    found->second.used = ++uses_;
+    return found->second.lines;
 }
 Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                               const ComposeLimit *limit) {
@@ -655,157 +823,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                        std::size_t firstEndnote = 1, std::size_t from = 0) -> const std::vector<Line> & {
         validateParagraphFormat(paragraph);
         liveIds.insert(paragraph.id);
-        auto found = cache_.find(paragraph.id);
-        if (found == cache_.end() || found->second.revision != paragraph.revision ||
-            found->second.width != width || found->second.start != from || found->second.label != label ||
-            found->second.firstNote != firstNote || found->second.firstEndnote != firstEndnote) {
-            ++result.measuredParagraphs;
-            std::vector<Line> lines;
-            const auto text = paragraph.text();
-            const auto paragraphBoundaries = paragraph.boundaries();
-            std::u16string markerText;
-            ShapedLine marker;
-            if (paragraph.list != ListKind::None && !label.empty()) {
-                markerText = label;
-                Paragraph label;
-                auto style =
-                    paragraph.runs.empty() ? CharacterStyle{} : paragraph.runs.front().style;
-                style.highlight = 0;
-                style.strike = false;
-                style.underline = false;
-                style.spacing = 0;
-                label.runs = {{markerText, style}};
-                marker = shaper_.shape(label, 0, markerText.size());
-            }
-            const double markerWidth = markerText.empty() ? 0 : std::max(18.0, marker.width + 4);
-            // A list's first-line indent moves its bullet or number (and the text after it);
-            // otherwise it moves the first line's text. Negative values hang.
-            const double first = paragraph.indentFirstLine;
-            const double markerLeft = paragraph.indentLeft + first;
-            const double firstLeft =
-                markerText.empty() ? paragraph.indentLeft + first
-                                   : paragraph.indentLeft + std::max(0.0, first) + markerWidth;
-            const double otherLeft = paragraph.indentLeft + markerWidth;
-            const double right = width - paragraph.indentRight;
-            auto lineLeft = [&](std::size_t from) { return from == 0 ? firstLeft : otherLeft; };
-            auto shapeRange = [&](std::size_t from, std::size_t to) {
-                return shaper_.shape(paragraph, from, to, firstNote, firstEndnote, lineLeft(from));
-            };
-            auto lineWidth = [&](std::size_t from) { return right - lineLeft(from); };
-            const double textWidth = std::min(right - firstLeft, right - otherLeft);
-            for (const auto &run : paragraph.runs)
-                if (run.image() && !run.image()->floating && run.image()->width > textWidth)
-                    throw std::runtime_error("Picture is wider than this paragraph's writing area");
-            // Cells can legitimately have less than half an inch after their
-            // padding and paragraph indents; Word wraps inside that remaining width.
-            if (textWidth < (paragraph.cell ? 1 : 36))
-                throw std::runtime_error("Paragraph indent leaves insufficient writing space");
-            UErrorCode error = U_ZERO_ERROR;
-            std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> breaks(
-                ubrk_open(UBRK_LINE, "und", reinterpret_cast<const UChar *>(text.data()),
-                          static_cast<int32_t>(text.size()), &error),
-                ubrk_close);
-            if (U_FAILURE(error))
-                throw std::runtime_error(u_errorName(error));
-            std::size_t start = from;
-            auto complete = shapeRange(from, text.size());
-            const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(from);
-            do {
-                const double available = lineWidth(start);
-                std::size_t fit = start;
-                // Shaping an empty range measures a space for the line height, so it is done
-                // only for a line that ends up empty, not as every line's starting value.
-                ShapedLine fitted;
-                if (singleLine) {
-                    fit = text.size();
-                    fitted = std::move(complete);
-                }
-                if (!singleLine) {
-                    for (const auto &run : complete.runs) {
-                        if (!run.tab || run.tabAlignment == TabAlignment::Left || run.start <= start) continue;
-                        auto prefix = shapeRange(start, run.start);
-                        if (prefix.width <= available && run.start > fit) {
-                            fit = run.start; fitted = std::move(prefix);
-                        }
-                    }
-                }
-                for (auto boundary =
-                         singleLine ? UBRK_DONE
-                                    : ubrk_following(breaks.get(), static_cast<int32_t>(start));
-                     boundary != UBRK_DONE; boundary = ubrk_next(breaks.get())) {
-                    if (!paragraph.tabs.empty() && boundary < static_cast<int32_t>(text.size()) &&
-                        text[boundary - 1] == u'\t')
-                        continue;
-                    if (boundary < static_cast<int32_t>(text.size())) {
-                        const auto tab = text.rfind(u'\t', boundary - 1);
-                        const bool aligned = std::any_of(complete.runs.begin(), complete.runs.end(), [&](const auto &r) {
-                            return r.tab && r.start == tab && r.tabAlignment != TabAlignment::Left;
-                        });
-                        if (tab != std::u16string::npos && tab >= start && aligned) {
-                            const auto next = text.find(u'\t', tab + 1);
-                            if (next == std::u16string::npos || static_cast<std::size_t>(boundary) < next) continue;
-                        }
-                    }
-                    auto candidate = shapeRange(start, static_cast<std::size_t>(boundary));
-                    if (visibleWidth(candidate, text, static_cast<std::size_t>(boundary)) > available)
-                        break;
-                    if (static_cast<std::size_t>(boundary) > fit) {
-                        fit = static_cast<std::size_t>(boundary);
-                        fitted = std::move(candidate);
-                    }
-                }
-                if (fit == start && start < text.size()) {
-                    for (auto boundary = nextGrapheme(paragraph, start); boundary <= text.size();) {
-                        auto candidate = shapeRange(start, boundary);
-                        if (candidate.width > available && fit != start)
-                            break;
-                        fit = boundary;
-                        fitted = std::move(candidate);
-                        if (boundary == text.size() || fitted.width > available)
-                            break;
-                        boundary = nextGrapheme(paragraph, boundary);
-                    }
-                }
-                if (fit == start)
-                    fitted = shapeRange(start, start);
-                Line line;
-                line.start = start;
-                line.end = fit;
-                line.shaped = std::move(fitted);
-                line.height = (line.shaped.ascent + line.shaped.descent) * paragraph.lineSpacing;
-                const double remaining = std::max(0.0, available - visibleWidth(line.shaped, text, fit));
-                if (paragraph.alignment == Alignment::Justify && fit < text.size()) {
-                    // The space ending the line hangs past the right edge (visibleWidth).
-                    justify(line.shaped, text, fit, remaining);
-                }
-                // Word centres a display equation alone in its paragraph (left alignment is
-                // the default, which the equation's own justification overrides).
-                const bool displayEquation = paragraph.alignment == Alignment::Left &&
-                                             paragraph.runs.size() == 1 && paragraph.runs[0].equation() &&
-                                             paragraph.runs[0].equation()->display;
-                line.x = lineLeft(start) +
-                         (paragraph.alignment == Alignment::Center || displayEquation ? remaining / 2
-                          : paragraph.alignment == Alignment::Right                   ? remaining
-                                                                                      : 0);
-                if (start == 0 && !markerText.empty()) {
-                    line.markerText = markerText;
-                    line.marker = std::move(marker);
-                    line.markerX = markerLeft + markerWidth - 4 - line.marker.width;
-                }
-                stops(line, paragraphBoundaries);
-                lines.push_back(std::move(line));
-                start = fit;
-            } while (start < text.size());
-            forget(paragraph.id);
-            const auto bytes = approximateBytes(lines);
-            found = cache_.emplace(paragraph.id, Cached{paragraph.revision, width, from,
-                                                        std::move(lines), label, firstNote,
-                                                        firstEndnote, bytes})
-                        .first;
-            cacheBytes_ += bytes;
-        }
-        found->second.used = ++uses_;
-        return found->second.lines;
+        return this->measure(paragraph, width, label, firstNote, firstEndnote, from,
+                             result.measuredParagraphs);
     };
     // Footnotes: numbered in reference order, laid out at the bottom of the page holding
     // their reference, below a short rule. Pagination keeps room for them.
@@ -1049,11 +1068,28 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     // in full.
     const bool stoppable = limit && !floating && (!incremental || suffixStart == count);
     std::optional<std::size_t> stoppedAt;
+    // With `keep`, the lines of each finished page that it does not keep are released as the
+    // page is finished, so a long composition never holds more than about a page of glyphs
+    // it will not keep. Lines taken over from the previous composition stay as they were.
+    const auto *keep = limit && limit->keep ? &limit->keep : nullptr;
+    std::size_t releaseFrom = result.lines.size();
+    auto releaseBefore = [&](std::size_t endPage, std::size_t to) {
+        if (!keep)
+            return;
+        for (; releaseFrom < to && result.lines[releaseFrom].page < endPage; ++releaseFrom) {
+            const auto &line = result.lines[releaseFrom];
+            if (!line.released && !(*keep)(line.page, line.paragraph))
+                releaseLine(result.lines.edit(releaseFrom));
+        }
+    };
+    std::size_t composedLines = 0; // where lines taken over on convergence start
     for (std::size_t index = resume; index < count; ++index) {
+        composedLines = result.lines.size();
         if (converge(index)) {
             converged = true;
             break;
         }
+        releaseBefore(pageIndex, result.lines.size());
         record(checkpoints[index]);
         // No measured lines are referenced between paragraphs, so the cache can shrink
         // here; it is trimmed to three quarters of its budget to do so rarely.
@@ -1705,6 +1741,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         }
         y += spaceAfter(index);
     }
+    releaseBefore(std::numeric_limits<std::size_t>::max(),
+                  converged ? composedLines : result.lines.size());
     if (!converged && !stoppedAt)
         record(checkpoints[count]);
     // Endnotes follow the text below a short rule, continuing onto new pages as needed
@@ -1887,6 +1925,52 @@ ChunkedVector<Line>::Range Layout::linesOnPages(std::size_t first, std::size_t l
     const auto end = std::upper_bound(
         begin, lines.end(), last, [](std::size_t page, const Line &line) { return page < line.page; });
     return {begin, end};
+}
+bool Layout::released(std::size_t first, std::size_t last) const {
+    for (const auto &line : linesOnPages(first, last))
+        if (line.released)
+            return true;
+    return false;
+}
+void LayoutEngine::release(Layout &layout, std::size_t first, std::size_t last) {
+    const auto range = layout.linesOnPages(first, last);
+    const auto begin = static_cast<std::size_t>(range.begin() - layout.lines.begin());
+    const auto end = static_cast<std::size_t>(range.end() - layout.lines.begin());
+    for (auto i = begin; i < end; ++i)
+        if (!layout.lines[i].released)
+            releaseLine(layout.lines.edit(i));
+}
+bool LayoutEngine::restore(const Document &document, Layout &layout, std::size_t first,
+                           std::size_t last) {
+    const auto range = layout.linesOnPages(first, last);
+    const auto begin = static_cast<std::size_t>(range.begin() - layout.lines.begin());
+    const auto end = static_cast<std::size_t>(range.end() - layout.lines.begin());
+    std::size_t measured = 0;
+    for (auto i = begin; i < end; ++i) {
+        const auto &line = layout.lines[i];
+        if (!line.released)
+            continue;
+        if (line.paragraph >= document.paragraphs.size())
+            return false;
+        // The same measurement the composition placed (cached, or measured again: equal
+        // inputs measure equal lines). Placing it moved only its x, baseline and page.
+        const auto &lines = measure(document.paragraphs[line.paragraph], line.measuredWidth,
+                                    line.label, line.firstNote, line.firstEndnote,
+                                    line.measuredFrom, measured);
+        const auto match = std::find_if(lines.begin(), lines.end(),
+                                        [&](const Line &m) { return m.start == line.start; });
+        if (match == lines.end() || match->end != line.end || match->height != line.height ||
+            match->shaped.width != line.shaped.width)
+            return false;
+        auto &restored = layout.lines.edit(i);
+        restored.shaped.runs = match->shaped.runs;
+        restored.marker.runs = match->marker.runs;
+        restored.caretStops = match->caretStops;
+        restored.released = false;
+    }
+    if (cacheBytes_ > budget_ + budget_ / 4)
+        trimCache(budget_ - budget_ / 4);
+    return true;
 }
 std::vector<Line> Layout::furniture() const {
     // Notes and bands are each in page order; on a page the notes come first.

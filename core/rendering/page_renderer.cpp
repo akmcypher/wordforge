@@ -585,11 +585,13 @@ std::size_t PageRenderer::synchronize(const Layout &layout, bool record) {
             impl_->bytes += cached.bytes;
             continue;
         }
-        // A content key is only worth making to reuse a picture now or to record one.
+        // A content key is only worth making to reuse a picture now or to record one. A page
+        // with released lines has no content to key or record until it is restored.
         const auto old = page - same;
-        const bool reusable = old < previous.size() && !taken[old] && previous[old].picture &&
-                              previous[old].key.set;
-        const bool recording = record && impl_->bytes < impl_->budget;
+        const bool restored = !layout.released(page, page);
+        const bool reusable = restored && old < previous.size() && !taken[old] &&
+                              previous[old].picture && previous[old].key.set;
+        const bool recording = restored && record && impl_->bytes < impl_->budget;
         const auto key = reusable || recording ? digest(pageKey(layout, page)) : PageDigest{};
         if (reusable && previous[old].key == key) {
             cached = std::move(previous[old]);
@@ -622,6 +624,8 @@ void PageRenderer::drawPage(SkCanvas &canvas, const Layout &layout, std::size_t 
         throw std::out_of_range("Page outside retained scene");
     auto &cached = impl_->pages[page];
     if (!cached.picture) {
+        if (layout.released(page, page))
+            throw std::logic_error("Page with released lines: restore it before drawing");
         // Its content key lets a later synchronize reuse the picture after a recomposition
         // that leaves the page as it was.
         if (!cached.key.set)

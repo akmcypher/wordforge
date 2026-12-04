@@ -20,6 +20,17 @@ struct Line {
     std::u16string markerText;
     double markerX = 0;
     std::vector<CaretStop> caretStops;
+    // What the line was measured with, so that LayoutEngine::restore can measure it again:
+    // the width, the offset measuring started from, the first footnote and endnote numbers
+    // and the list label.
+    double measuredWidth = 0;
+    std::size_t measuredFrom = 0, firstNote = 1, firstEndnote = 1;
+    std::u16string label;
+    // Composed without its glyphs (see ComposeLimit::keep): `shaped` and `marker` keep
+    // their sizes but no runs, and there are no caret stops. Its place on the page, its
+    // height and its text range are exact. Drawing, hit testing or a caret in it needs
+    // LayoutEngine::restore first.
+    bool released = false;
 };
 struct CellRectangle {
     double x, y, width, height;
@@ -82,6 +93,8 @@ struct Layout {
     // The body lines on pages [first, last], found by binary search (lines are in page
     // order).
     ChunkedVector<Line>::Range linesOnPages(std::size_t first, std::size_t last) const;
+    // Whether a body line on pages [first, last] was composed without its glyphs.
+    bool released(std::size_t first, std::size_t last) const;
     Position hitTest(double x, double y, std::size_t pageIndex) const;
     struct Caret {
         double x, y, height;
@@ -93,10 +106,15 @@ struct Layout {
 // document is paginated. The composition stops at the first paragraph boundary after at
 // least `pages` pages are complete and paragraph `through` is composed at which `stop`
 // (when given) agrees; for example a time budget.
+//
+// `keep`, when given, bounds the result's memory: body lines are composed with their
+// glyphs and caret stops only on the pages (or in the paragraphs) it keeps, and the rest are
+// released (see Line::released). Pagination is the same either way.
 struct ComposeLimit {
     std::size_t pages = 0;
     std::function<bool()> stop;
     std::size_t through = 0;
+    std::function<bool(std::size_t page, std::size_t paragraph)> keep;
 };
 class LayoutEngine {
   public:
@@ -124,6 +142,14 @@ class LayoutEngine {
     // after a local edit. Documents with floating pictures are always composed in full.
     Layout compose(const Document &, const ComposeLimit &limit);
     Layout compose(const Document &, Layout &&previous, const ComposeLimit &limit);
+    // Measures the released body lines on pages [first, last] of `layout` (this engine's
+    // latest result for `document`) again, so they equal what a composition without `keep`
+    // gives. Returns false, leaving the rest released, when a line no longer matches its
+    // paragraph (`layout` was not composed from `document`).
+    bool restore(const Document &, Layout &, std::size_t first, std::size_t last);
+    // Releases the body lines on pages [first, last] again, as a composition that does not
+    // keep them would have.
+    static void release(Layout &, std::size_t first, std::size_t last);
     void clear() {
         cache_.clear();
         cacheBytes_ = 0;
@@ -159,6 +185,11 @@ class LayoutEngine {
         std::size_t lines = 0, cells = 0, notes = 0, separators = 0; // output so far
     };
     Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
+    // A paragraph's lines at `width` from offset `from`, measured or from the cache.
+    // `measured` counts the paragraphs measured afresh.
+    const std::vector<Line> &measure(const Paragraph &, double width, const std::u16string &label,
+                                     std::size_t firstNote, std::size_t firstEndnote,
+                                     std::size_t from, std::size_t &measured);
     Shaper &shaper_;
     std::unordered_map<std::uint64_t, Cached> cache_;
     std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;
