@@ -70,10 +70,19 @@ int main(int argc, char **argv) {
         const auto open = opened.nsecsElapsed() / 1e6;
         const auto shown = view->layout().completePages;
         window.show();
-        // The rest of the document is paginated between events.
-        while (!view->layout().complete)
+        // The rest of the document is paginated while events are handled. Each pass of the
+        // event loop is timed: the longest is how long input could wait meanwhile.
+        std::vector<double> passes;
+        while (!view->layout().complete) {
+            QElapsedTimer pass;
+            pass.start();
             QApplication::processEvents();
+            passes.push_back(pass.nsecsElapsed() / 1e6);
+        }
         const auto complete = opened.nsecsElapsed() / 1e6;
+        std::sort(passes.begin(), passes.end());
+        const auto longestPass = passes.empty() ? 0.0 : passes.back();
+        const auto pass99 = passes.empty() ? 0.0 : passes[(passes.size() - 1) * 99 / 100];
         const auto pages = view->layout().pageCount;
         view->setFocus();
         QKeyEvent end(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
@@ -96,10 +105,12 @@ int main(int argc, char **argv) {
                            samples.size() * static_cast<unsigned long long>(100 - percent) / 100];
         };
         std::printf("paragraphs,pages,open_ms,keystrokes,p50_keystroke_ms,p95_keystroke_ms,"
-                    "p99_keystroke_ms,max_keystroke_ms,first_pages,paginated_ms,peak_mib\n"
-                    "%d,%zu,%.2f,%zu,%.2f,%.2f,%.2f,%.2f,%zu,%.2f,%.1f\n",
+                    "p99_keystroke_ms,max_keystroke_ms,first_pages,paginated_ms,peak_mib,"
+                    "p99_paginating_pass_ms,max_paginating_pass_ms\n"
+                    "%d,%zu,%.2f,%zu,%.2f,%.2f,%.2f,%.2f,%zu,%.2f,%.1f,%.2f,%.2f\n",
                     paragraphs, pages, open, samples.size(), percentile(50), percentile(95),
-                    percentile(99), samples.back(), shown, complete, peakMiB());
+                    percentile(99), samples.back(), shown, complete, peakMiB(), pass99,
+                    longestPass);
         return 0;
     }
     wf::MainWindow window;
