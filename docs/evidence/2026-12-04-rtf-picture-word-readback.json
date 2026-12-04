@@ -1,0 +1,15 @@
+﻿{
+    "schema":  "word-rtf-picture/1",
+    "word":  "16.0.20625",
+    "pictures":  [
+                     {
+                         "type":  3,
+                         "width":  60,
+                         "height":  30
+                     }
+                 ],
+    "paragraphs":  [
+                       "Before \u0001 after",
+                       "Closing paragraph"
+                   ]
+}

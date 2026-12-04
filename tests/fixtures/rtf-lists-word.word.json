@@ -1,0 +1,78 @@
+﻿{
+    "schema":  "word-rtf-lists/1",
+    "word":  "16.0.20625",
+    "paragraphs":  [
+                       {
+                           "text":  "Before the lists",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Apples",
+                           "label":  "",
+                           "level":  1,
+                           "type":  2,
+                           "left":  36,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "Green apples",
+                           "label":  "",
+                           "level":  1,
+                           "type":  2,
+                           "left":  54,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "Pears",
+                           "label":  "",
+                           "level":  1,
+                           "type":  2,
+                           "left":  36,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "Between the lists",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "First step",
+                           "label":  "1)",
+                           "level":  1,
+                           "type":  4,
+                           "left":  18,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "Detail of the first step",
+                           "label":  "a)",
+                           "level":  2,
+                           "type":  4,
+                           "left":  36,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "Second step",
+                           "label":  "2)",
+                           "level":  1,
+                           "type":  4,
+                           "left":  18,
+                           "first":  -18
+                       },
+                       {
+                           "text":  "After the lists",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       }
+                   ]
+}

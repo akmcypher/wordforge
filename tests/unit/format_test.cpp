@@ -117,6 +117,63 @@ TEST(HtmlExport, RefusesUnsupportedContent) {
     }
 }
 
+TEST(HtmlFormat, OpensAndSavesTablesWithMergedCellsAndHeaderRows) {
+    const auto *format = documentFormatForExtension("html");
+    ASSERT_NE(format, nullptr);
+    const auto imported = readDocumentFile(
+        format->format,
+        "<p>Before</p><table border=1>"
+        "<thead><tr><td width=\"25%\">Name</td><td width=\"75%\" colspan=1>Notes</td></tr></thead>"
+        "<tr><td rowspan=2>Tall</td><td>one<br>two</td></tr>"
+        "<tr><td>three</td></tr>"
+        "<tr><td colspan=2>Wide</td></tr></table>"
+        "<table><tr><td>Next</td></tr></table><p>After</p>"
+        "<table><tr><td>Outer<table><tr><td>Inner</td></tr></table></td></tr></table>");
+    const auto &doc = imported.document;
+    ASSERT_EQ(doc.tables.size(), 2u);
+    const auto &grid = doc.tables[0];
+    EXPECT_EQ(grid.rows, 4u);
+    EXPECT_EQ(grid.columns, 2u);
+    EXPECT_EQ(grid.headerRows, 1u);
+    EXPECT_EQ(grid.merges, (std::vector<CellMerge>{{1, 0, 2, 1}, {3, 0, 1, 2}}));
+    ASSERT_EQ(grid.widths.size(), 2u);
+    EXPECT_NEAR(grid.widths[1] / grid.widths[0], 3, 1e-6);
+    std::vector<std::u16string> texts;
+    for (const auto &p : doc.paragraphs)
+        texts.push_back(p.text());
+    // Covered cells keep one empty paragraph; nested tables keep their text as paragraphs.
+    const std::vector<std::u16string> expected{
+        u"Before", u"Name", u"Notes", u"Tall", u"one", u"two", u"", u"three", u"Wide", u"",
+        u"",       u"Next", u"After", u"Outer", u"Inner"};
+    EXPECT_EQ(texts, expected);
+    EXPECT_EQ(doc.paragraphs[5].cell, (TableCell{grid.id, 1, 1}));
+    EXPECT_EQ(doc.paragraphs[9].cell, (TableCell{grid.id, 3, 1}));
+    EXPECT_FALSE(doc.paragraphs[10].cell);
+    EXPECT_EQ(doc.paragraphs[11].cell, (TableCell{doc.tables[1].id, 0, 0}));
+    EXPECT_FALSE(doc.paragraphs[12].cell);
+    EXPECT_FALSE(doc.paragraphs[13].cell);
+
+    for (const auto *extension : {"html", "mhtml"}) {
+        const auto *target = documentFormatForExtension(extension);
+        ASSERT_NE(target, nullptr);
+        const auto bytes = writeDocumentFile(target->format, doc);
+        const auto restored = readDocumentFile(target->format, bytes).document;
+        EXPECT_EQ(restored.text(), doc.text()) << extension;
+        ASSERT_EQ(restored.tables.size(), 2u) << extension;
+        EXPECT_EQ(restored.tables[0].merges, grid.merges) << extension;
+        EXPECT_EQ(restored.tables[0].headerRows, 1u) << extension;
+        ASSERT_EQ(restored.tables[0].widths.size(), 2u) << extension;
+        EXPECT_NEAR(restored.tables[0].widths[1] / restored.tables[0].widths[0], 3, 1e-3);
+        if (const char *out = std::getenv("WORDFORGE_HTML_TABLE_EXPORT"); out && *extension == 'h') {
+            std::ofstream file(out, std::ios::binary);
+            file << bytes;
+        }
+    }
+    auto shaded = doc;
+    shaded.tables[0].shading.push_back({0, 0, 0xffeeeeee});
+    EXPECT_THROW(writeDocumentFile(format->format, shaded), std::invalid_argument);
+}
+
 TEST(NativeFormat, RoundTripsTableCellsImagesAndExactIdentifiersInV5) {
     Document document;
     const auto tableId = 9007199254740993ull;

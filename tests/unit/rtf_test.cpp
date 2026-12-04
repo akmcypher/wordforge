@@ -1,6 +1,10 @@
 #include "core/formats/rtf.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 
 namespace wf {
 namespace {
@@ -62,9 +66,12 @@ TEST(Rtf, RecoversVisibleTextAndWarnsAboutUnsupportedFeatures) {
 A{\field{\*\fldinst HYPERLINK "https://example.org"}{\fldrslt Link}}{\pict\pngblip 00}
 {\v hidden}{\footnote Footnote}\line B\par
 \trowd\cellx100\cellx200\intbl One\cell Two\cell\row})");
-    EXPECT_EQ(r.document.text(), u"ALink\nB\nOne\nTwo");
+    // The row is a table, followed by the paragraph every table needs.
+    EXPECT_EQ(r.document.text(), u"ALink\nB\nOne\nTwo\n");
+    ASSERT_EQ(r.document.tables.size(), 1u);
+    EXPECT_EQ(r.document.tables[0].columns, 2u);
     for (const auto *warning : {"header", "destination", "field", "picture", "hidden",
-                                "note", "line break", "table"})
+                                "note", "line break"})
         EXPECT_TRUE(warns(r, warning)) << warning;
 }
 
@@ -133,9 +140,6 @@ TEST(Rtf, RefusesExportWithActionableErrors) {
     document.paragraphs.edit(0).runs[0].link = "https://example.org";
     refusal(document, "hyperlink");
     document.paragraphs.edit(0).runs[0].link.clear();
-    document.paragraphs.edit(0).list = ListKind::Bullet;
-    refusal(document, "list");
-    document.paragraphs.edit(0).list = ListKind::None;
     document.paragraphs.edit(0).runs[0].style.size = 12.25;
     refusal(document, "font size");
     document.paragraphs.edit(0).runs[0].style.size = 12;
@@ -143,5 +147,246 @@ TEST(Rtf, RefusesExportWithActionableErrors) {
     refusal(document, "page setup");
     EXPECT_EQ(document.paragraphs[0].text(), u"link");
 }
+
+std::string fixture(const char *name) {
+    const auto path = std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" / name;
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// The text of the cell at (row, column), its paragraphs joined by \r.
+std::u16string cellText(const Document &document, std::size_t row, std::size_t column) {
+    std::u16string text;
+    bool first = true;
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.cell && paragraph.cell->row == row && paragraph.cell->column == column) {
+            if (!first)
+                text += u'\r';
+            text += paragraph.text();
+            first = false;
+        }
+    return text;
+}
+
+// What Word read back from tests/fixtures/rtf-tables-word.rtf (rtf-tables-word.word.json,
+// made by tools/fidelity/make-rtf-table-fixture.ps1).
+void expectWordTable(const Document &document) {
+    ASSERT_EQ(document.tables.size(), 1u);
+    const auto &table = document.tables[0];
+    EXPECT_EQ(table.rows, 4u);
+    EXPECT_EQ(table.columns, 3u);
+    ASSERT_EQ(table.widths.size(), 3u);
+    // Widths are relative (the writer scales them to the text width): 72, 144 and 216 pt in Word.
+    EXPECT_NEAR(table.widths[1] / table.widths[0], 2, 0.01);
+    EXPECT_NEAR(table.widths[2] / table.widths[0], 3, 0.01);
+    EXPECT_EQ(table.headerRows, 1u);
+    EXPECT_EQ(table.merges, (std::vector<CellMerge>{{1, 0, 2, 1}, {3, 1, 1, 2}}));
+    EXPECT_EQ(table.fillAt(0, 0), 0xffffffccu);
+    EXPECT_EQ(table.fillAt(0, 1), 0u);
+    EXPECT_EQ(table.alignmentAt(1, 1), CellVerticalAlignment::Center);
+    EXPECT_EQ(table.alignmentAt(1, 0), CellVerticalAlignment::Top);
+    ASSERT_EQ(table.rowHeights.size(), 4u);
+    EXPECT_EQ(table.rowHeights[1].rule, RowHeightRule::Exact);
+    EXPECT_DOUBLE_EQ(table.rowHeights[1].points, 36);
+    EXPECT_EQ(table.rowHeights[0].rule, RowHeightRule::Auto);
+    EXPECT_GT(table.borderAt(2, 2, CellSide::Top).width, 0);
+    const std::u16string texts[4][3]{{u"Name", u"Role", u"Notes"},
+                                     {u"Ada", u"Analyst", u"First line\rSecond line"},
+                                     {u"", u"Admiral", u"Plain"},
+                                     {u"Alan", u"Wide cell", u""}};
+    for (std::size_t r = 0; r < 4; ++r)
+        for (std::size_t c = 0; c < 3; ++c)
+            EXPECT_EQ(cellText(document, r, c), texts[r][c]) << r << "," << c;
+    // Body text around the table.
+    EXPECT_EQ(document.paragraphs.front().text(), u"Before the table");
+    EXPECT_EQ(document.paragraphs.back().text(), u"After the table");
+    EXPECT_NO_THROW(validateDocument(document));
+}
+
+TEST(Rtf, ImportsAWordTableWithItsMergesShadingAndRows) {
+    const auto imported = parseRtf(fixture("rtf-tables-word.rtf"));
+    // Word's font, style and language settings bring their own warnings; none may be about tables.
+    for (const auto &warning : imported.warnings)
+        EXPECT_EQ(warning.find("table"), std::string::npos) << warning;
+    expectWordTable(imported.document);
+    EXPECT_EQ(imported.document.tables[0].widths, (std::vector<double>{72, 144, 216}));
+}
+
+TEST(Rtf, TablesRoundTripThroughTheRtfWriter) {
+    const auto imported = parseRtf(fixture("rtf-tables-word.rtf")).document;
+    auto document = imported;
+    const auto rtf = serializeRtf(document);
+    if (const char *out = std::getenv("WORDFORGE_RTF_TABLES_EXPORT")) {
+        std::ofstream file(out, std::ios::binary);
+        file << rtf;
+    }
+    const auto again = parseRtf(rtf);
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    expectWordTable(again.document);
+    EXPECT_EQ(again.document.tables[0].border, imported.tables[0].border);
+}
+
+TEST(Rtf, LargeAndNestedTablesAreFlattenedWithAWarning) {
+    std::string wide = R"({\rtf1\ansi \trowd)";
+    for (int c = 1; c <= 12; ++c)
+        wide += "\\cellx" + std::to_string(c * 500);
+    for (int c = 1; c <= 12; ++c)
+        wide += "\\intbl c" + std::to_string(c) + "\\cell";
+    wide += "\\row}";
+    const auto flattened = parseRtf(wide);
+    EXPECT_TRUE(flattened.document.tables.empty());
+    EXPECT_TRUE(warns(flattened, "more than 10 columns"));
+    EXPECT_EQ(flattened.document.paragraphs.size(), 12u);
+
+    const auto nested = parseRtf(R"({\rtf1\ansi \trowd\cellx3000\intbl Outer\par
+\itap2 Inner\nestcell{\*\nesttableprops\trowd\cellx1000\nestrow}\itap1 \cell\row Done\par})");
+    ASSERT_EQ(nested.document.tables.size(), 1u);
+    EXPECT_EQ(cellText(nested.document, 0, 0), u"Outer\rInner\r");
+    EXPECT_TRUE(warns(nested, "Nested"));
+    EXPECT_EQ(nested.document.paragraphs.back().text(), u"Done");
+}
+
+TEST(Rtf, TablesWithDiagonalBordersAreRefusedOnExport) {
+    auto document = parseRtf(fixture("rtf-tables-word.rtf")).document;
+    auto table = document.tables[0];
+    table.cellBorders.push_back({3, 2, CellSide::DiagonalDown, TableBorder{}});
+    std::vector<Table> tables{table};
+    document.tables = tables;
+    EXPECT_THROW(serializeRtf(document), std::invalid_argument);
+}
 } // namespace
+
+// What Word read back from tests/fixtures/rtf-lists-word.rtf (rtf-lists-word.word.json, made by
+// tools/fidelity/make-rtf-list-fixture.ps1): bullets with an indented item, then numbers 1) a) 2).
+void expectWordLists(const Document &document) {
+    ASSERT_EQ(document.paragraphs.size(), 9u);
+    const ListKind kinds[]{ListKind::None,    ListKind::Bullet,  ListKind::Bullet,
+                           ListKind::Bullet,  ListKind::None,    ListKind::Decimal,
+                           ListKind::Decimal, ListKind::Decimal, ListKind::None};
+    const int levels[]{0, 0, 0, 0, 0, 0, 1, 0, 0};
+    // Word's label positions (left + first-line indent) and text positions (left), in points.
+    const double labels[]{0, 18, 36, 18, 0, 0, 18, 0, 0};
+    const double texts[]{0, 36, 54, 36, 0, 18, 36, 18, 0};
+    for (std::size_t i = 0; i < 9; ++i) {
+        const auto &p = document.paragraphs[i];
+        EXPECT_EQ(p.list, kinds[i]) << i;
+        EXPECT_EQ(p.listLevel, levels[i]) << i;
+        if (p.list == ListKind::None)
+            continue;
+        EXPECT_DOUBLE_EQ(p.indentLeft + p.indentFirstLine, labels[i]) << i;
+        EXPECT_DOUBLE_EQ(p.indentLeft + 18, texts[i]) << i;
+    }
+    EXPECT_EQ(document.paragraphs[2].text(), u"Green apples");
+    EXPECT_EQ(document.paragraphs[6].text(), u"Detail of the first step");
+}
+
+TEST(Rtf, ImportsWordListsAsEditableLists) {
+    const auto imported = parseRtf(fixture("rtf-lists-word.rtf"));
+    for (const auto &warning : imported.warnings)
+        EXPECT_EQ(warning.find("list"), std::string::npos) << warning;
+    expectWordLists(imported.document);
+}
+
+TEST(Rtf, ListsRoundTripThroughTheRtfWriter) {
+    const auto document = parseRtf(fixture("rtf-lists-word.rtf")).document;
+    const auto rtf = serializeRtf(document);
+    if (const char *out = std::getenv("WORDFORGE_RTF_LISTS_EXPORT")) {
+        std::ofstream file(out, std::ios::binary);
+        file << rtf;
+    }
+    EXPECT_NE(rtf.find(R"({\listtext)"), std::string::npos);
+    EXPECT_NE(rtf.find(R"(\ls2\ilvl1)"), std::string::npos);
+    const auto again = parseRtf(rtf);
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    expectWordLists(again.document);
+}
+
+TEST(Rtf, ListDefinitionsAreWrittenWithTheirFormats) {
+    Document document;
+    ListDefinition roman;
+    roman.id = document.allocateId();
+    for (std::size_t n = 0; n < listLevels; ++n)
+        roman.levels[n] = {NumberFormat::UpperRoman, u"(%" + std::u16string(1, char16_t(u'1' + n)) + u")", 3};
+    document.lists.push_back(roman);
+    document.paragraphs.edit(0).runs = {{u"Third", {}}};
+    document.paragraphs.edit(0).list = ListKind::Decimal;
+    document.paragraphs.edit(0).listId = roman.id;
+    document.paragraphs.edit(0).indentLeft = 18;
+    document.paragraphs.edit(0).indentFirstLine = -18;
+    adoptStyles(document);
+    const auto rtf = serializeRtf(document);
+    // Upper roman (\levelnfc1), starting at 3, labelled "(" level-1 number ")".
+    EXPECT_NE(rtf.find(R"(\levelnfc1\levelnfcn1\leveljc0\leveljcn0\levelfollow0\levelstartat3)"), std::string::npos);
+    EXPECT_NE(rtf.find(R"({\leveltext\'03(\'00);}{\levelnumbers\'02;})"), std::string::npos) << rtf;
+    EXPECT_NE(rtf.find(R"(\ls3\ilvl0{\listtext)"), std::string::npos);
+    EXPECT_NE(rtf.find(R"( (III)\tab})"), std::string::npos);
+    const auto again = parseRtf(rtf).document;
+    EXPECT_EQ(again.paragraphs[0].list, ListKind::Decimal);
+    EXPECT_DOUBLE_EQ(again.paragraphs[0].indentLeft, 18);
+    EXPECT_DOUBLE_EQ(again.paragraphs[0].indentFirstLine, -18);
+}
+// What Word read back from tests/fixtures/rtf-picture-word.rtf (rtf-picture-word.word.json, made
+// by tools/fidelity/make-rtf-picture-fixture.ps1): a 40 x 20 pixel PNG shown at 60 x 30 pt.
+const InlineImage *expectWordPicture(const Document &document) {
+    EXPECT_EQ(document.paragraphs.size(), 2u);
+    const auto &runs = document.paragraphs[0].runs;
+    const auto picture = std::ranges::find_if(runs, [](const Run &run) { return run.image() != nullptr; });
+    if (picture == runs.end()) {
+        ADD_FAILURE() << "no picture";
+        return nullptr;
+    }
+    const auto *image = picture->image();
+    EXPECT_DOUBLE_EQ(image->width, 60);
+    EXPECT_DOUBLE_EQ(image->height, 30);
+    EXPECT_FALSE(image->floating);
+    const auto &resource = *document.images.at(image->resourceId);
+    EXPECT_EQ(resource.pixelWidth, 40u);
+    EXPECT_EQ(resource.pixelHeight, 20u);
+    EXPECT_EQ(document.paragraphs[0].text(), u"Before ￼ after");
+    EXPECT_EQ(document.paragraphs[1].text(), u"Closing paragraph");
+    return image;
+}
+
+TEST(Rtf, ImportsWordsInlinePictures) {
+    const auto imported = parseRtf(fixture("rtf-picture-word.rtf"));
+    for (const auto &warning : imported.warnings)
+        EXPECT_EQ(warning.find("picture"), std::string::npos) << warning;
+    expectWordPicture(imported.document);
+}
+
+TEST(Rtf, PicturesRoundTripThroughTheRtfWriter) {
+    const auto document = parseRtf(fixture("rtf-picture-word.rtf")).document;
+    const auto rtf = serializeRtf(document);
+    if (const char *out = std::getenv("WORDFORGE_RTF_PICTURE_EXPORT")) {
+        std::ofstream file(out, std::ios::binary);
+        file << rtf;
+    }
+    EXPECT_NE(rtf.find(R"({\*\shppict{\pict\pngblip\picw40\pich20\picwgoal1200\pichgoal600)"), std::string::npos);
+    const auto again = parseRtf(rtf);
+    EXPECT_TRUE(again.warnings.empty()) << again.warnings.front();
+    const auto *before = expectWordPicture(document);
+    const auto *after = expectWordPicture(again.document);
+    ASSERT_TRUE(before && after);
+    EXPECT_EQ(again.document.images.at(after->resourceId)->png, document.images.at(before->resourceId)->png);
+}
+
+TEST(Rtf, JpegPicturesNeedTheConverterAndOtherFormatsAreOmitted) {
+    const auto document = parseRtf(fixture("rtf-picture-word.rtf")).document;
+    const auto *image = expectWordPicture(document);
+    ASSERT_TRUE(image);
+    const auto png = document.images.at(image->resourceId)->png;
+    const std::string jpeg = R"({\rtf1\ansi {\pict\jpegblip\picwgoal300\pichgoal150 ffd8ffe0}\par})";
+    std::string seen;
+    const auto converted = parseRtf(jpeg, [&](const std::string &bytes) -> std::optional<std::string> {
+        seen = bytes;
+        return png;
+    });
+    EXPECT_EQ(seen, std::string("\xff\xd8\xff\xe0", 4));
+    ASSERT_EQ(converted.document.images.size(), 1u);
+    EXPECT_DOUBLE_EQ(converted.document.paragraphs[0].runs[0].image()->width, 15);
+    const auto unconverted = parseRtf(jpeg);
+    EXPECT_TRUE(unconverted.document.images.empty());
+    EXPECT_TRUE(warns(unconverted, "PNG and JPEG"));
+    EXPECT_TRUE(warns(parseRtf(R"({\rtf1\ansi {\pict\wmetafile8 0102}\par})"), "PNG and JPEG"));
+}
 } // namespace wf

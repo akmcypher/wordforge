@@ -1,0 +1,169 @@
+﻿{
+    "schema":  "word-readback/1",
+    "word":  "16.0.20625",
+    "paragraphs":  [
+                       {
+                           "text":  "Before",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Name",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Notes",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Tall",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "one",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "two",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "three",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Wide",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Next",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "After",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Outer",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       },
+                       {
+                           "text":  "Inner",
+                           "label":  "",
+                           "level":  1,
+                           "type":  0,
+                           "left":  0,
+                           "first":  0
+                       }
+                   ],
+    "pictures":  [
+
+                 ],
+    "footnotes":  [
+
+                  ],
+    "endnotes":  [
+
+                 ],
+    "tables":  [
+                   {
+                       "rows":  4,
+                       "columns":  2
+                   },
+                   {
+                       "rows":  1,
+                       "columns":  1
+                   }
+               ]
+}

@@ -110,3 +110,15 @@ export filters orphan bytes independently. Full pixel decode succeeds before UI
 publication. WFG4 is a bounded ZIP transport; prior text/bookmark XML stays readable.
 DOCX exports actual inline DrawingML and PNG media; image import still warns.
 This increment delivers inline placement/size, not floating wrap/crop or full Word.
+
+## 2026-12-04 — Microsoft Works through libwps
+
+Works documents (.wps) are read with libwps 0.4.14, the reader LibreOffice uses, rather than
+a Wordforge parser: it covers Works 2 for DOS through Works 9, and only real samples from
+Works 2 to 7 were available to check an own parser against. libwps (MPL-2.0/LGPL-2.1+) and
+librevenge are linked as shared libraries, and the build works without them (Works files then
+do not open). libwps reports to librevenge's HTML generator, whose output the HTML importer
+reads; a subclass keeps the first page's setup and counts what that route omits (tables,
+headers, footers, notes, frames, fields, equations) for the import warning. Kingsoft WPS
+Office's .wps files are Word documents and go to the DOC or DOCX reader. libwps is not in the
+format fuzzer; it is third-party code reading untrusted files.

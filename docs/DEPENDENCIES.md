@@ -19,6 +19,8 @@ emulation, while the compiler output and Wordforge executable are ARM64.
 | libzip | 1.12.1 Windows; 1.7.3 Ubuntu | BSD-3-Clause |
 | Hunspell | 1.7.5 Windows; 1.7.2 Ubuntu | MPL-1.1 / GPL-2.0+ / LGPL-2.1+ (tri-licence) |
 | English Hunspell dictionaries | hunspell-en 2026.02.25 Windows; hunspell-en-us 2020.12.07 Ubuntu | SCOWL licence (permissive) |
+| libwps (Microsoft Works import) | 0.4.14 | MPL-2.0 / LGPL-2.1+; shared library used; optional at build time |
+| librevenge (libwps's document interface) | 0.0.6 Windows; 0.0.5 Ubuntu | MPL-2.0 / LGPL-2.1+; shared libraries used |
 | GoogleTest | 1.18.0 | BSD-3-Clause |
 
 The exact installed package inventory is `dependencies-msys2.lock.txt`.
@@ -30,7 +32,7 @@ are not a permanent archive. Upgrades require a new lock/evidence run.
 Install the requested packages in a CLANGARM64 shell using:
 
 ```sh
-pacman -S --needed mingw-w64-clang-aarch64-{clang,cmake,ninja,pkgconf,qt6-base,skia,harfbuzz,freetype,icu,gtest,pugixml,libzip,hunspell,hunspell-en}
+pacman -S --needed mingw-w64-clang-aarch64-{clang,cmake,ninja,pkgconf,qt6-base,skia,harfbuzz,freetype,icu,gtest,pugixml,libzip,hunspell,hunspell-en,libwps}
 ```
 
 Linux dependencies must supply the same CMake/pkg-config interfaces, including

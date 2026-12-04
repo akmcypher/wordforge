@@ -21,6 +21,7 @@ constexpr std::size_t maxParagraphs = 20000, maxRuns = 100000, maxText = 4 * 102
 using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
 using Archive = std::unique_ptr<zip_t, decltype(&zip_discard)>;
 using Parts = std::map<std::string, std::string>;
+constexpr std::size_t maxPictures = 64 * 1024 * 1024; // all pictures together
 
 [[noreturn]] void fail(const char *message) {
     throw std::runtime_error(message);
@@ -87,8 +88,9 @@ Parts readPackage(const std::string &bytes, bool &hasOtherParts) {
         checkPath(name);
         if (!names.insert(name).second)
             fail("Duplicate OpenDocument ZIP path");
+        const bool picture = name.starts_with("Pictures/") && !name.ends_with('/');
         if (name != "mimetype" && name != "META-INF/manifest.xml" && name != "content.xml" &&
-            name != "styles.xml") {
+            name != "styles.xml" && !picture) {
             hasOtherParts |= !name.ends_with('/');
             continue;
         }
@@ -116,7 +118,10 @@ Parts readPackage(const std::string &bytes, bool &hasOtherParts) {
     return parts;
 }
 
-std::string writePackage(const std::string &content, const std::string &manifest) {
+using PackageFiles = std::vector<std::pair<std::string, const std::string *>>;
+
+std::string writePackage(const std::string &content, const std::string &manifest,
+                         const PackageFiles &pictures = {}) {
     Source source(zip_source_buffer_create(nullptr, 0, 0, nullptr), zip_source_free);
     auto *raw = source.get();
     auto archive = openZip(source, ZIP_CREATE | ZIP_TRUNCATE);
@@ -142,6 +147,8 @@ std::string writePackage(const std::string &content, const std::string &manifest
         fail("Could not store OpenDocument mimetype");
     add("content.xml", content);
     add("META-INF/manifest.xml", manifest);
+    for (const auto &[name, bytes] : pictures)
+        add(name.c_str(), *bytes);
     if (zip_close(archive.get()))
         fail("Could not finish OpenDocument ZIP package");
     archive.release();
@@ -458,8 +465,9 @@ bool listLabelPart(std::u16string_view label) {
 
 std::optional<ListLevel> readListLevel(pugi::xml_node node, unsigned level, Warnings &warnings) {
     const auto properties = child(node, "style:text-properties");
+    // Label positions come from each paragraph's own indents.
     for (auto item : node.children())
-        if (item.type() == pugi::node_element)
+        if (item.type() == pugi::node_element && !is(item, "style:list-level-properties"))
             warnings.emplace("OpenDocument list label formatting and layout are approximated.");
     if (is(node, "text:list-level-style-bullet")) {
         warnAttributes(node, {"text:level", "text:bullet-char", "text:style-name"}, warnings);
@@ -480,10 +488,25 @@ std::optional<ListLevel> readListLevel(pugi::xml_node node, unsigned level, Warn
                           "text:display-levels", "style:num-format", "style:num-prefix",
                           "style:num-suffix", "style:num-letter-sync"}, warnings);
     const std::string_view format = attribute(node, "style:num-format").value();
-    if (format != "1")
+    NumberFormat number;
+    if (format == "1")
+        number = NumberFormat::Decimal;
+    else if (format == "a")
+        number = NumberFormat::LowerLetter;
+    else if (format == "A")
+        number = NumberFormat::UpperLetter;
+    else if (format == "i")
+        number = NumberFormat::LowerRoman;
+    else if (format == "I")
+        number = NumberFormat::UpperRoman;
+    else if (format.empty())
+        number = NumberFormat::None;
+    else
         return std::nullopt;
+    // Levels shown: this one and the levels above it, joined by ".".
     const auto display = attribute(node, "text:display-levels");
-    if (display && unsignedAttribute(display) != 1)
+    const auto shown = display ? unsignedAttribute(display) : std::optional<unsigned>{1};
+    if (!shown || !*shown || *shown > level)
         return std::nullopt;
     const auto start = attribute(node, "text:start-value");
     const auto value = start ? unsignedAttribute(start) : std::optional<unsigned>{1};
@@ -497,10 +520,16 @@ std::optional<ListLevel> readListLevel(pugi::xml_node node, unsigned level, Warn
     auto after = utf16(std::string(suffix));
     if (before.size() + after.size() > 30 || !listLabelPart(before) || !listLabelPart(after))
         return std::nullopt;
-    before += u'%';
-    before += static_cast<char16_t>(u'0' + level);
+    if (number == NumberFormat::None)
+        return ListLevel{number, before + after, *value};
+    for (auto shownLevel = level + 1 - *shown; shownLevel <= level; ++shownLevel) {
+        if (shownLevel != level + 1 - *shown)
+            before += u'.';
+        before += u'%';
+        before += static_cast<char16_t>(u'0' + shownLevel);
+    }
     before += after;
-    return ListLevel{NumberFormat::Decimal, std::move(before), *value};
+    return ListLevel{number, std::move(before), *value};
 }
 
 struct Styles {
@@ -841,8 +870,9 @@ struct Importer {
     Warnings warnings;
     Styles styles{warnings};
     Document document;
-    std::size_t textUnits = 0, runs = 0, contentVisits = 0;
+    std::size_t textUnits = 0, runs = 0, contentVisits = 0, pictureBytes = 0;
     bool omittedBlock = false;
+    const Parts *parts = nullptr; // the package, for its pictures
 
     struct ListInstance {
         std::string_view style;
@@ -884,7 +914,7 @@ struct Importer {
                 fail("OpenDocument editable text exceeds 4 Mi UTF-16 units");
             import.textUnits += text.size();
             auto &out = paragraph.runs;
-            if (!out.empty() && out.back().style == format.style &&
+            if (!out.empty() && !out.back().atom() && out.back().style == format.style &&
                 out.back().link == format.link) {
                 out.back().appendText(text);
             } else {
@@ -928,6 +958,134 @@ struct Importer {
                     start = end;
                 }
             }
+        }
+
+        void atom(Run run) {
+            if (pendingSpace) {
+                append(u" ", *pendingSpace);
+                pendingSpace.reset();
+            }
+            if (++import.runs > maxRuns)
+                fail("Too many OpenDocument text runs");
+            paragraph.runs.push_back(std::move(run));
+            paragraph.runs.back().direct = AllCharacterFields;
+            seenContent = true;
+        }
+
+        // A footnote or endnote: Wordforge keeps its text as one line, so its paragraphs,
+        // tabs and line breaks become single spaces.
+        void note(pugi::xml_node node, const InlineFormat &format) {
+            const std::string_view kind = attribute(node, "text:note-class").value();
+            std::u16string text;
+            const auto collect = [&](auto &self, pugi::xml_node at) -> void {
+                for (auto item : at.children()) {
+                    import.visitContent();
+                    if (item.type() == pugi::node_pcdata || item.type() == pugi::node_cdata)
+                        text += utf16(item.value());
+                    else if (is(item, "text:s") || is(item, "text:tab") || is(item, "text:line-break"))
+                        text += u' ';
+                    else if (item.type() == pugi::node_element)
+                        self(self, item);
+                }
+            };
+            for (auto block : child(node, "text:note-body").children())
+                if (block.type() == pugi::node_element) {
+                    text += u' ';
+                    collect(collect, block);
+                }
+            std::u16string collapsed;
+            for (const auto ch : text)
+                if (!(xmlSpace(ch) || ch < 32) )
+                    collapsed += ch;
+                else if (!collapsed.empty() && collapsed.back() != u' ')
+                    collapsed += u' ';
+            while (!collapsed.empty() && collapsed.back() == u' ')
+                collapsed.pop_back();
+            text = std::move(collapsed);
+            if (text.size() > maxText - import.textUnits)
+                fail("OpenDocument editable text exceeds 4 Mi UTF-16 units");
+            try {
+                validateFootnoteText(text);
+            } catch (const std::exception &) {
+                import.warnings.emplace("An OpenDocument note that is too long was omitted.");
+                return;
+            }
+            import.textUnits += text.size();
+            const auto id = import.document.allocateId();
+            import.document.footnotes.push_back({id, std::move(text)});
+            atom(Run::fromNote({id, kind == "endnote"}, format.style));
+        }
+
+        // An inline PNG picture (draw:frame with draw:image) from the package's Pictures folder.
+        void picture(pugi::xml_node frame, const InlineFormat &format) {
+            auto &warnings = import.warnings;
+            const auto image = child(frame, "draw:image");
+            const std::string href = attribute(image, "xlink:href").value();
+            const auto found = import.parts ? import.parts->find(href) : Parts::const_iterator{};
+            if (!import.parts || found == import.parts->end()) {
+                warnings.emplace("OpenDocument pictures outside the package were omitted.");
+                return;
+            }
+            const auto &png = found->second;
+            if (png.size() < 24 || png.compare(0, 8, std::string("\x89PNG\r\n\x1a\n", 8)) != 0) {
+                warnings.emplace("OpenDocument pictures other than PNG were omitted.");
+                return;
+            }
+            const auto dimension = [&](std::size_t offset) {
+                std::uint32_t value = 0;
+                for (auto index = offset; index < offset + 4; ++index)
+                    value = (value << 8) | static_cast<unsigned char>(png[index]);
+                return value;
+            };
+            auto resource = std::make_shared<ImageResource>(ImageResource{dimension(16), dimension(20), png});
+            try {
+                validateImageResource(*resource);
+            } catch (const std::exception &) {
+                warnings.emplace("An OpenDocument picture larger than the preview limits was omitted.");
+                return;
+            }
+            if (png.size() > maxPictures - import.pictureBytes) {
+                warnings.emplace("OpenDocument pictures beyond the 64 MiB document limit were omitted.");
+                return;
+            }
+            import.pictureBytes += png.size();
+            const std::string_view anchor = attribute(frame, "text:anchor-type").value();
+            if (!anchor.empty() && anchor != "as-char")
+                warnings.emplace("Anchored OpenDocument pictures are shown inline.");
+            double width = length(attribute(frame, "svg:width").value());
+            double height = length(attribute(frame, "svg:height").value());
+            if (!(width >= 1 && height >= 1)) {
+                width = resource->pixelWidth * 0.75;
+                height = resource->pixelHeight * 0.75;
+            }
+            const auto fit = std::min({1.0, import.document.page.contentWidth() / width, 2880 / height});
+            std::string description = child(frame, "svg:desc").child_value();
+            if (description.empty())
+                description = attribute(frame, "draw:name").value();
+            if (description.size() > 4096)
+                description.resize(4096);
+            for (auto &ch : description)
+                if (static_cast<unsigned char>(ch) < 32)
+                    ch = ' ';
+            const auto id = import.document.allocateId();
+            import.document.images[id] = std::move(resource);
+            atom(Run::fromImage({id, std::max(1.0, width * fit), std::max(1.0, height * fit), description},
+                                format.style));
+        }
+
+        // An OpenDocument length in points (pt, in, cm, mm, pc, px); 0 if unreadable.
+        static double length(std::string_view value) {
+            double number = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (error != std::errc{} || !std::isfinite(number))
+                return 0;
+            const std::string_view unit(end, static_cast<std::size_t>(value.data() + value.size() - end));
+            static constexpr std::pair<std::string_view, double> units[]{
+                {"pt", 1}, {"in", 72}, {"cm", 72 / 2.54}, {"mm", 72 / 25.4}, {"pc", 12}, {"px", 0.75}};
+            for (const auto &[name, scale] : units)
+                if (unit == name)
+                    return number * scale;
+            return 0;
         }
 
         void read(pugi::xml_node node, const InlineFormat &format) {
@@ -1015,6 +1173,10 @@ struct Importer {
                     read(item, format);
                 } else if (is(item, "text:soft-page-break")) {
                     // Cached pagination is recomputed by Wordforge.
+                } else if (is(item, "text:note")) {
+                    note(item, format);
+                } else if (is(item, "draw:frame") && child(item, "draw:image")) {
+                    picture(item, format);
                 } else if (item.type() == pugi::node_element) {
                     warnings.emplace("Unsupported OpenDocument inline content is omitted, "
                                      "including objects, notes, bookmarks or change markers.");
@@ -1055,6 +1217,14 @@ struct Importer {
             overlayCharacter(character, rule->text);
         }
         applyParagraph(p, paragraph, warnings);
+        if (p.list != ListKind::None) {
+            // OpenDocument (like Word) puts the label at margin-left + text-indent and the text
+            // at margin-left; Wordforge puts the label at indentLeft + indentFirstLine and the
+            // text 18 pt after indentLeft.
+            const double labelAt = p.indentLeft + p.indentFirstLine;
+            p.indentLeft = std::max(0.0, p.indentLeft - 18);
+            p.indentFirstLine = std::max(-p.indentLeft, labelAt - p.indentLeft);
+        }
         if (cell && p.pageBreakBefore) {
             warnings.emplace("OpenDocument page breaks in table cells are omitted.");
             p.pageBreakBefore = false;
@@ -1381,11 +1551,13 @@ void writeAttributes(pugi::xml_node node, const Attributes &properties) {
 
 Attributes paragraphAttributes(const Paragraph &p) {
     constexpr std::array alignments{"left", "center", "right", "justify"};
+    // A list paragraph's label sits at margin-left + text-indent and its text at margin-left.
+    const double listed = p.list != ListKind::None ? 18 : 0;
     return {
         {"fo:text-align", alignments[static_cast<std::size_t>(p.alignment)]},
-        {"fo:margin-left", decimal(p.indentLeft) + "pt"},
+        {"fo:margin-left", decimal(p.indentLeft + listed) + "pt"},
         {"fo:margin-right", decimal(p.indentRight) + "pt"},
-        {"fo:text-indent", decimal(p.indentFirstLine) + "pt"},
+        {"fo:text-indent", decimal(p.indentFirstLine - listed) + "pt"},
         {"fo:margin-top", decimal(p.spaceBefore) + "pt"},
         {"fo:margin-bottom", decimal(p.spaceAfter) + "pt"},
         {"fo:line-height", decimal(p.lineSpacing * 100) + "%"},
@@ -1492,7 +1664,7 @@ std::string renderXml(const pugi::xml_document &xml) {
     return std::move(writer.bytes);
 }
 
-std::string manifestXml() {
+std::string manifestXml(const PackageFiles &pictures = {}) {
     pugi::xml_document xml;
     auto root = xml.append_child("manifest:manifest");
     setNamespace(root, "manifest");
@@ -1505,17 +1677,64 @@ std::string manifestXml() {
     };
     entry("/", odtMime).append_attribute("manifest:version") = "1.3";
     entry("content.xml", "text/xml");
+    for (const auto &picture : pictures)
+        entry(picture.first.c_str(), "image/png");
     return renderXml(xml);
 }
 
+// A list level in OpenDocument terms: its number format, prefix, suffix and the levels its
+// label shows ("%1.%2." at level 2 shows two levels joined by "."). Nothing if the label
+// cannot be written that way.
+struct OdtListLevel {
+    bool bullet = false;
+    std::string format, prefix, suffix;
+    std::size_t shown = 1;
+};
+std::optional<OdtListLevel> odtListLevel(const ListLevel &level, std::size_t index) {
+    OdtListLevel result;
+    if (level.format == NumberFormat::Bullet) {
+        result.bullet = true;
+        result.prefix = utf8(level.text);
+        return level.text.empty() || level.text.size() > 4 ? std::nullopt : std::optional{result};
+    }
+    static const char *formats[]{"1", "a", "A", "i", "I", "", ""};
+    result.format = formats[static_cast<int>(level.format)];
+    const auto &text = level.text;
+    std::vector<std::size_t> at; // positions of "%n"
+    for (std::size_t i = 0; i + 1 < text.size(); ++i)
+        if (text[i] == u'%' && text[i + 1] >= u'1' && text[i + 1] <= u'9')
+            at.push_back(i);
+    if (level.format == NumberFormat::None) {
+        if (!at.empty())
+            return std::nullopt;
+        result.prefix = utf8(text);
+        return result;
+    }
+    if (at.empty() || at.size() > index + 1)
+        return std::nullopt;
+    for (std::size_t k = 0; k < at.size(); ++k) {
+        // The levels shown end at this one, in order, joined by ".".
+        if (text[at[k] + 1] != static_cast<char16_t>(u'1' + index + 1 - at.size() + k))
+            return std::nullopt;
+        if (k + 1 < at.size() && (at[k + 1] != at[k] + 3 || text[at[k] + 2] != u'.'))
+            return std::nullopt;
+    }
+    result.prefix = utf8(text.substr(0, at.front()));
+    result.suffix = utf8(text.substr(at.back() + 2));
+    result.shown = at.size();
+    return result;
+}
+
 void checkExport(const Document &document) {
-    if (!document.images.empty() || !document.footnotes.empty() ||
-        !document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
+    if (!document.comments.empty() || !document.bookmarks.empty() || !document.fields.empty() ||
         !document.controls.empty() || !document.editableRegions.empty() || document.protection != Protection{} ||
-        !document.revisions.empty() || document.trackChanges || !document.lists.empty() ||
-        document.preserved || document.docxSource)
-        fail("ODT export would omit objects, annotations, links to bookmarks, fields, "
-             "revisions, lists or preserved source data");
+        !document.revisions.empty() || document.trackChanges || document.preserved || document.docxSource)
+        fail("ODT export would omit annotations, links to bookmarks, fields, revisions or "
+             "preserved source data");
+    for (const auto &definition : document.lists)
+        for (std::size_t level = 0; level < listLevels; ++level)
+            if (!odtListLevel(definition.levels[level], level))
+                fail("ODT export does not support this list label");
     if (document.page != PageStyle{})
         fail("ODT export does not support custom page geometry, columns, headers or footers");
     if (document.styles != builtinStyles())
@@ -1534,12 +1753,13 @@ void checkExport(const Document &document) {
     }
     std::size_t textUnits = 0, runs = 0;
     for (const auto &p : document.paragraphs) {
-        if (p.sectionBreak || p.list != ListKind::None || p.listId || p.listLevel ||
-            !p.tabs.empty() || p.contextualSpacing || p.widowControl ||
+        if (p.sectionBreak || !p.tabs.empty() || p.contextualSpacing || p.widowControl ||
             (p.style != "Normal" && p.style != "Heading1" && p.style != "Heading2"))
-            fail("ODT export does not support this paragraph's style, list, section or layout");
+            fail("ODT export does not support this paragraph's style, section or layout");
         for (const auto &run : p.runs) {
-            if (run.atom() || run.tracked() || !run.characterStyle.empty() ||
+            if (const auto *image = run.image(); image && image->floating)
+                fail("ODT export does not support floating pictures");
+            if ((run.atom() && !run.image() && !run.note()) || run.tracked() || !run.characterStyle.empty() ||
                 run.style.theme.index || (run.style.color >> 24) != 0xff ||
                 (run.style.highlight && (run.style.highlight >> 24) != 0xff) ||
                 run.style.family.empty() ||
@@ -1574,6 +1794,7 @@ OdtImport parseOdt(const std::string &bytes, std::optional<OdtKind> expected) {
         const auto contentXml = parseXml(content->second, "office:document-content");
         pugi::xml_document stylesXml;
         Importer importer;
+        importer.parts = &parts;
         if (hasOtherParts)
             importer.warnings.emplace("Additional OpenDocument package parts are omitted, "
                                       "including any metadata, media, scripts or settings.");
@@ -1596,12 +1817,93 @@ std::string serializeOdt(const Document &document) {
     checkExport(document);
     pugi::xml_document xml;
     auto root = xml.append_child("office:document-content");
-    for (const auto prefix : {"office", "text", "style", "fo", "xlink", "table"})
+    for (const auto prefix : {"office", "text", "style", "fo", "xlink", "table", "draw", "svg"})
         setNamespace(root, prefix);
     root.append_attribute("office:version") = "1.3";
     AutomaticStyles styles{root.append_child("office:automatic-styles"), {}};
     auto text = root.append_child("office:body").append_child("office:text");
     std::size_t tokens = 0;
+    // Pictures as Pictures/imageN.png, each resource once.
+    PackageFiles pictures;
+    std::map<std::uint64_t, std::string> pictureNames;
+    auto writePicture = [&](pugi::xml_node parent, const InlineImage &image) {
+        auto [entry, added] = pictureNames.try_emplace(image.resourceId);
+        if (added) {
+            entry->second = "Pictures/image" + std::to_string(pictureNames.size()) + ".png";
+            pictures.emplace_back(entry->second, &document.images.at(image.resourceId)->png);
+        }
+        auto frame = parent.append_child("draw:frame");
+        const auto frameName = "Picture" + std::to_string(++tokens);
+        frame.append_attribute("draw:name").set_value(frameName.c_str());
+        frame.append_attribute("text:anchor-type") = "as-char";
+        frame.append_attribute("svg:width").set_value((decimal(image.width) + "pt").c_str());
+        frame.append_attribute("svg:height").set_value((decimal(image.height) + "pt").c_str());
+        auto picture = frame.append_child("draw:image");
+        picture.append_attribute("xlink:href").set_value(entry->second.c_str());
+        picture.append_attribute("xlink:type") = "simple";
+        picture.append_attribute("xlink:show") = "embed";
+        picture.append_attribute("xlink:actuate") = "onLoad";
+        if (!image.description.empty()) {
+            checkXmlCharacters(utf16(image.description));
+            frame.append_child("svg:desc").text().set(image.description.c_str());
+        }
+    };
+    // Footnotes and endnotes numbered in document order.
+    std::size_t footnotes = 0, endnotes = 0;
+    auto writeNote = [&](pugi::xml_node parent, const NoteReference &reference) {
+        const auto found = std::ranges::find(document.footnotes, reference.id, &Footnote::id);
+        auto node = parent.append_child("text:note");
+        const auto id = "note" + std::to_string(reference.id);
+        node.append_attribute("text:id").set_value(id.c_str());
+        node.append_attribute("text:note-class") = reference.endnote ? "endnote" : "footnote";
+        const auto number = reference.endnote ? ++endnotes : ++footnotes;
+        const auto citation = reference.endnote ? utf8(formatListNumber(static_cast<std::uint32_t>(number), NumberFormat::LowerRoman))
+                                                : std::to_string(number);
+        node.append_child("text:note-citation").text().set(citation.c_str());
+        auto body = node.append_child("text:note-body");
+        const std::u16string_view text = found == document.footnotes.end() ? u"" : std::u16string_view(found->text);
+        checkXmlCharacters(std::u16string(text));
+        writeText(body.append_child("text:p"), text, tokens); // a note is one line of plain text
+    };
+    // List styles, written once each: Wordforge's bullets and numbers, and each definition.
+    std::set<std::string> listStyles;
+    auto listStyle = [&](const Paragraph &p) {
+        const auto *definition = p.listId ? &*std::ranges::find(document.lists, p.listId, &ListDefinition::id) : nullptr;
+        const auto name = definition ? "WFList" + std::to_string(p.listId)
+                                     : p.list == ListKind::Bullet ? std::string("WFBullet") : std::string("WFNumber");
+        if (!listStyles.insert(name).second)
+            return name;
+        auto style = styles.node.append_child("text:list-style");
+        style.append_attribute("style:name").set_value(name.c_str());
+        for (std::size_t level = 0; level < listLevels; ++level) {
+            const auto value = odtListLevel(definition ? definition->levels[level] : builtinListLevel(p.list, level), level);
+            auto node = style.append_child(value->bullet ? "text:list-level-style-bullet" : "text:list-level-style-number");
+            node.append_attribute("text:level") = static_cast<unsigned>(level + 1);
+            if (value->bullet) {
+                node.append_attribute("text:bullet-char").set_value(value->prefix.c_str());
+            } else {
+                if (!value->prefix.empty())
+                    node.append_attribute("style:num-prefix").set_value(value->prefix.c_str());
+                if (!value->suffix.empty())
+                    node.append_attribute("style:num-suffix").set_value(value->suffix.c_str());
+                node.append_attribute("style:num-format").set_value(value->format.c_str());
+                if (value->shown > 1)
+                    node.append_attribute("text:display-levels") = static_cast<unsigned>(value->shown);
+                const auto start = definition ? definition->levels[level].start : 1u;
+                if (start != 1)
+                    node.append_attribute("text:start-value") = start;
+            }
+            auto properties = node.append_child("style:list-level-properties");
+            properties.append_attribute("text:list-level-position-and-space-mode") = "label-alignment";
+            auto alignment = properties.append_child("style:list-level-label-alignment");
+            alignment.append_attribute("text:label-followed-by") = "listtab";
+            const auto margin = decimal(18.0 * static_cast<double>(level + 2)) + "pt";
+            alignment.append_attribute("text:list-tab-stop-position").set_value(margin.c_str());
+            alignment.append_attribute("fo:text-indent") = "-18pt";
+            alignment.append_attribute("fo:margin-left").set_value(margin.c_str());
+        }
+        return name;
+    };
     auto writeParagraph = [&](pugi::xml_node parent, const Paragraph &p) {
         const bool heading = p.style == "Heading1" || p.style == "Heading2";
         auto node = parent.append_child(heading ? "text:h" : "text:p");
@@ -1629,8 +1931,53 @@ std::string serializeOdt(const Document &document) {
                 name = styles.name({}, characterAttributes(run.style));
                 span.append_attribute("text:style-name").set_value(name.c_str());
             }
-            writeText(span, run.text(), tokens);
+            if (const auto *image = run.image())
+                writePicture(span, *image);
+            else if (const auto *note = run.note())
+                writeNote(span, *note);
+            else
+                writeText(span, run.text(), tokens);
         }
+    };
+
+    // Consecutive list paragraphs in one parent share a text:list; deeper levels nest inside
+    // the last item. A definition's later lists continue its numbering.
+    struct OpenList {
+        pugi::xml_node parent;
+        std::string style;
+        std::vector<std::pair<pugi::xml_node, pugi::xml_node>> levels; // text:list, last text:list-item
+    } open;
+    std::set<std::string> started;
+    auto writeBlock = [&](pugi::xml_node parent, const Paragraph &p) {
+        if (p.list == ListKind::None) {
+            open = {};
+            writeParagraph(parent, p);
+            return;
+        }
+        const auto style = listStyle(p);
+        if (open.parent != parent || open.style != style)
+            open = {parent, style, {}};
+        const std::size_t level = p.listLevel;
+        if (open.levels.size() > level + 1)
+            open.levels.resize(level + 1);
+        while (open.levels.size() < level + 1) {
+            pugi::xml_node list;
+            if (open.levels.empty()) {
+                list = parent.append_child("text:list");
+                list.append_attribute("text:style-name").set_value(style.c_str());
+                if (p.listId && !started.insert(style).second)
+                    list.append_attribute("text:continue-numbering") = "true";
+            } else {
+                auto &above = open.levels.back();
+                if (!above.second)
+                    above.second = above.first.append_child("text:list-item");
+                list = above.second.append_child("text:list");
+            }
+            open.levels.emplace_back(list, pugi::xml_node{});
+        }
+        auto &current = open.levels.back();
+        current.second = current.first.append_child("text:list-item");
+        writeParagraph(current.second, p);
     };
 
     std::map<std::uint64_t, const Table *> tables;
@@ -1641,9 +1988,10 @@ std::string serializeOdt(const Document &document) {
     const auto end = document.paragraphs.end();
     while (paragraph != end) {
         if (!paragraph->cell) {
-            writeParagraph(text, *paragraph++);
+            writeBlock(text, *paragraph++);
             continue;
         }
+        open = {};
 
         // validateDocument guarantees a complete, contiguous grid in row-major order.
         const auto &table = *tables.at(paragraph->cell->tableId);
@@ -1702,12 +2050,12 @@ std::string serializeOdt(const Document &document) {
                     // Word accepts a paragraph in the first column of a vertical continuation.
                     // Covered slots to its right are represented by empty elements.
                     if (!covered || column == merge->column)
-                        writeParagraph(cellNode, *paragraph);
+                        writeBlock(cellNode, *paragraph);
                     ++paragraph;
                 } while (paragraph != end && paragraph->cell == cell);
             }
         }
     }
-    return writePackage(renderXml(xml), manifestXml());
+    return writePackage(renderXml(xml), manifestXml(pictures), pictures);
 }
 } // namespace wf

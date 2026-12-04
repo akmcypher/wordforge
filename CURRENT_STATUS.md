@@ -62,6 +62,31 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
 
 ## 0.6.22 checkpoint
 
+- RTF tables: Word's RTF tables open as editable tables with merges across and
+  down, column widths, shading, borders, vertical alignment, heading rows and
+  row heights, and are saved the way Word writes them. Word 16.0.20625 read an
+  exported table back with the same cells, merges and formatting. Nested tables
+  are flattened. RTF bulleted and numbered lists (with levels) and inline PNG and
+  JPEG pictures now open and save too, and Word read them back; notes, fields
+  and floating pictures remain unsupported. See
+  `docs/evidence/2026-12-04-rtf.md`.
+- ODT: lists (with levels and Word-style indents), inline PNG pictures, and
+  footnotes and endnotes as one-line plain text now open and save. Word
+  16.0.20625 read back the labels, picture size and notes. See
+  `docs/evidence/2026-12-04-odt.md`.
+- Markdown: nested lists (mixed bullets and numbers, nine levels), inline code
+  and fenced or indented code blocks now open and save. See
+  `docs/evidence/2026-12-04-markdown.md`.
+- HTML and MHTML: tables open and save as editable tables with merged cells,
+  heading rows and column widths; nested tables are kept as text, and borders
+  and shading are not saved. Word 16.0.20625 read an exported table back. See
+  `docs/evidence/2026-12-04-html-tables.md`.
+- WPS: Microsoft Works documents (Works 2 for DOS to Works 9) open as editable
+  copies through libwps, keeping text, formatting, lists and page setup;
+  omitted parts are named in the import warning. Kingsoft `.wps` files are
+  Word documents and use the DOC or DOCX reader. Nine real Works samples were
+  checked; Works 8/9 and Kingsoft-made files were not. See
+  `docs/evidence/2026-12-04-wps.md`.
 - Form controls and editing restrictions: rich text, plain text, check box,
   drop-down list, combo box and date content controls; Word's read-only,
   comments, tracked-changes and forms protection; regions everyone may edit.

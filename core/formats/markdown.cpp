@@ -1,6 +1,7 @@
 #include "core/formats/markdown.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <set>
 #include <string_view>
@@ -25,6 +26,37 @@ View trim(View text) {
     if (first == View::npos)
         return {};
     return text.substr(first, text.find_last_not_of(" \t") - first + 1);
+}
+
+// Code (inline code and code blocks) is text in this monospaced font.
+constexpr auto codeFamily = "Courier New";
+CharacterStyle codeStyle(CharacterStyle style) {
+    style.family = codeFamily;
+    return style;
+}
+
+// Columns of leading indentation (a tab counts as 4).
+std::size_t indentation(View line) {
+    std::size_t columns = 0;
+    for (const char c : line) {
+        if (c == ' ')
+            ++columns;
+        else if (c == '\t')
+            columns += 4 - columns % 4;
+        else
+            break;
+    }
+    return columns;
+}
+
+// The line without its first `columns` columns of indentation.
+View unindent(View line, std::size_t columns) {
+    std::size_t at = 0, removed = 0;
+    while (at < line.size() && removed < columns && (line[at] == ' ' || line[at] == '\t')) {
+        removed += line[at] == '\t' ? 4 - removed % 4 : 1;
+        ++at;
+    }
+    return line.substr(at);
 }
 
 CharacterStyle linkStyle(CharacterStyle style) {
@@ -265,8 +297,9 @@ class Importer {
   private:
     void warn(const char *message) { warnings_.insert(message); }
     void append(View line, unsigned heading = 0, bool literal = false);
+    void appendCode(View line);
     bool table(std::size_t &line);
-    bool unsupported(std::size_t &line);
+    bool unsupported(std::size_t &line, bool inList);
     std::vector<View> lines_;
     MarkdownImport result_;
     std::set<std::string> warnings_;
@@ -297,20 +330,18 @@ void Importer::append(View line, unsigned heading, bool literal) {
     const auto character = paragraph.runs.front().style;
     paragraph.runs.clear();
     std::string plain;
-    auto run = [&](const std::string &text, const std::string &link = {}) {
-        if (!text.empty()) {
-            if (!paragraph.runs.empty() && paragraph.runs.back().link == link) {
-                auto &previous = paragraph.runs.back();
-                previous.appendText(utf16(text));
-            } else {
-                paragraph.runs.emplace_back(utf16(text), character);
-                auto &inserted = paragraph.runs.back();
-                inserted.link = link;
-                if (!link.empty()) {
-                    inserted.style = linkStyle(character);
-                    inserted.direct = differingFields(inserted.style, character);
-                }
-            }
+    auto run = [&](const std::string &text, const std::string &link = {}, bool code = false) {
+        if (text.empty())
+            return;
+        const auto style = !link.empty() ? linkStyle(character) : code ? codeStyle(character) : character;
+        if (!paragraph.runs.empty() && paragraph.runs.back().link == link &&
+            paragraph.runs.back().style == style) {
+            paragraph.runs.back().appendText(utf16(text));
+        } else {
+            paragraph.runs.emplace_back(utf16(text), style);
+            auto &inserted = paragraph.runs.back();
+            inserted.link = link;
+            inserted.direct = differingFields(style, character);
         }
     };
     auto addLink = [&](const std::string &label, View destination) {
@@ -368,25 +399,34 @@ void Importer::append(View line, unsigned heading, bool literal) {
             }
         }
         if (rest.starts_with(char(0x60))) {
-            // Keep inline code literal, including any apparent links inside it.
-            warn("Unsupported Markdown inline code kept as text.");
-            const auto width = rest.find_first_not_of(char(0x60));
-            std::size_t end = width;
-            while (end != View::npos && end < rest.size()) {
-                end = rest.find(char(0x60), end);
-                if (end == View::npos)
+            // Inline code: the text between matching backtick strings, in the code font and
+            // taken literally. One space just inside both ends is padding.
+            const auto width = std::min(rest.find_first_not_of(char(0x60)), rest.size());
+            std::size_t close = View::npos;
+            for (auto at = width; at < rest.size();) {
+                const auto start = rest.find(char(0x60), at);
+                if (start == View::npos)
                     break;
-                const auto next = rest.find_first_not_of(char(0x60), end);
-                const auto stop = next == View::npos ? rest.size() : next;
-                if (stop - end == width) {
-                    end = stop;
+                const auto stop = std::min(rest.find_first_not_of(char(0x60), start), rest.size());
+                if (stop - start == width) {
+                    close = start;
                     break;
                 }
-                end = next;
+                at = stop;
             }
-            const auto bytes = end == View::npos ? rest.size() : end;
-            plain += rest.substr(0, bytes);
-            i += bytes;
+            if (close == View::npos) {
+                plain += rest.substr(0, width);
+                i += width;
+                continue;
+            }
+            auto code = rest.substr(width, close - width);
+            if (code.size() >= 2 && code.front() == ' ' && code.back() == ' ' &&
+                code.find_first_not_of(' ') != View::npos)
+                code = code.substr(1, code.size() - 2);
+            run(plain);
+            plain.clear();
+            run(std::string(code), {}, true);
+            i += close + width;
             continue;
         }
         if (View("*_~[").find(line[i]) != View::npos ||
@@ -460,29 +500,60 @@ bool Importer::table(std::size_t &line) {
     return true;
 }
 
-bool Importer::unsupported(std::size_t &line) {
+// One code line: a Normal paragraph without space after, its text in the code font.
+void Importer::appendCode(View line) {
+    auto &doc = result_.document;
+    if (doc.paragraphs.size() == maxParagraphs || line.size() > maxLine)
+        throw std::invalid_argument("Markdown input exceeds the paragraph limits");
+    auto paragraph = styledParagraph(doc, doc.allocateId(), "Normal");
+    const auto character = paragraph.runs.front().style;
+    paragraph.runs = {Run(utf16(std::string(line)), codeStyle(character))};
+    paragraph.runs.front().direct = FamilyField;
+    paragraph.spaceAfter = 0;
+    paragraph.direct |= SpaceAfterField;
+    doc.paragraphs.push_back(std::move(paragraph));
+}
+
+bool Importer::unsupported(std::size_t &line, bool inList) {
     const auto raw = lines_[line];
     const auto text = trim(raw);
     const char fence = text.empty() ? 0 : text.front();
     if ((fence == 0x60 || fence == '~') && text.size() >= 3 &&
-        text[1] == fence && text[2] == fence) {
-        warn("Fenced Markdown code kept as text.");
+        text[1] == fence && text[2] == fence && indentation(raw) < 4) {
+        // A fenced code block: each line a code paragraph, indented as far as its fence less.
         const auto firstOther = text.find_first_not_of(fence);
         const auto width = firstOther == View::npos ? text.size() : firstOther;
-        append(raw, 0, true);
+        if (!trim(text.substr(width)).empty())
+            warn("Markdown code block languages were omitted.");
+        const auto indent = indentation(raw);
         ++line;
         while (line < lines_.size()) {
             const auto closing = trim(lines_[line]);
-            append(lines_[line++], 0, true);
-            if (closing.size() >= width && only(closing, fence))
+            if (closing.size() >= width && only(closing, fence) && indentation(lines_[line]) < 4) {
+                ++line;
                 break;
+            }
+            appendCode(unindent(lines_[line++], indent));
         }
         return true;
     }
+    if (!inList && indentation(raw) >= 4) {
+        // An indented code block: indented lines, with blank lines between them.
+        auto end = line;
+        for (auto next = line; next < lines_.size(); ++next) {
+            if (trim(lines_[next]).empty())
+                continue;
+            if (indentation(lines_[next]) < 4)
+                break;
+            end = next + 1;
+        }
+        while (line < end)
+            appendCode(unindent(lines_[line++], 4));
+        return true;
+    }
     if (raw.starts_with(' ') || raw.starts_with('\t')) {
-        if (raw.starts_with("    ") || raw.starts_with('\t') ||
-            listMarker(text).kind != ListKind::None) {
-            warn("Indented Markdown code, nested lists, or list continuation kept as text.");
+        if (indentation(raw) >= 4 || listMarker(text).kind != ListKind::None) {
+            warn("Indented Markdown list continuation kept as text.");
             append(raw, 0, true);
             ++line;
             return true;
@@ -508,6 +579,10 @@ MarkdownImport Importer::read() {
     };
     Marker active;
     std::uint64_t listId = 0;
+    // The indentation of each open list level's markers, and which levels of the current
+    // list definition have been given their kind.
+    std::vector<std::size_t> levels;
+    std::array<bool, listLevels> levelSet{};
     for (std::size_t line = 0; line < lines_.size();) {
         auto text = trim(lines_[line]);
         if (text.empty()) {
@@ -528,22 +603,39 @@ MarkdownImport Importer::read() {
         }
         if (block)
             flush();
-        if (unsupported(line) || (paragraph.empty() && table(line))) {
+        const auto indent = indentation(lines_[line]);
+        // A list item: at the top level, or indented under an open list (a nested item).
+        const bool item = marker.kind != ListKind::None &&
+                          (active.kind != ListKind::None ? indent < 4 * listLevels : indent < 4);
+        if ((!item && unsupported(line, active.kind != ListKind::None)) ||
+            (!item && paragraph.empty() && table(line))) {
             active = {};
+            levels.clear();
             continue;
         }
         if (marker.kind != ListKind::None) {
-            if (active.kind != marker.kind || active.delimiter != marker.delimiter) {
-                if (marker.start > 32767)
-                    throw std::invalid_argument("Markdown ordered list start exceeds 32767");
+            if (marker.start > 32767)
+                throw std::invalid_argument("Markdown ordered list start exceeds 32767");
+            while (!levels.empty() && indent < levels.back())
+                levels.pop_back();
+            if (levels.empty() || (indent >= levels.back() + 2 && levels.size() < listLevels))
+                levels.push_back(indent);
+            const auto level = levels.size() - 1;
+            if (!level && (active.kind != marker.kind || active.delimiter != marker.delimiter)) {
                 ListDefinition definition;
                 definition.id = doc.allocateId();
-                definition.levels[0] = builtinListLevel(marker.kind, 0);
-                definition.levels[0].start = marker.start;
                 doc.lists.push_back(definition);
                 listId = definition.id;
+                levelSet = {};
             }
-            active = marker;
+            auto &definition = *std::ranges::find(doc.lists, listId, &ListDefinition::id);
+            if (!levelSet[level]) {
+                levelSet[level] = true;
+                definition.levels[level] = builtinListLevel(marker.kind, level);
+                definition.levels[level].start = marker.start;
+            }
+            if (!level)
+                active = marker;
             if (marker.body.starts_with("[ ] ") || marker.body.starts_with("[x] ") ||
                 marker.body.starts_with("[X] ")) {
                 warn("Markdown task marker kept as text.");
@@ -551,14 +643,21 @@ MarkdownImport Importer::read() {
             } else {
                 append(marker.body);
             }
-            auto &item = doc.paragraphs.edit(doc.paragraphs.size() - 1);
-            item.list = marker.kind;
-            item.listId = listId;
-            item.direct |= ListField;
+            auto &entry = doc.paragraphs.edit(doc.paragraphs.size() - 1);
+            entry.list = marker.kind;
+            entry.listId = listId;
+            entry.listLevel = static_cast<std::uint8_t>(levels.size() - 1);
+            entry.direct |= ListField;
+            if (entry.listLevel) {
+                // As Increase indent does: 18 pt a level.
+                entry.indentLeft = 18.0 * entry.listLevel;
+                entry.direct |= IndentField;
+            }
         } else {
             if (active.kind != ListKind::None && line && !trim(lines_[line - 1]).empty())
                 warn("Possible Markdown list continuation kept as a separate paragraph.");
             active = {};
+            levels.clear();
             unsigned hashes = 0;
             while (hashes < text.size() && hashes < 7 && text[hashes] == '#')
                 ++hashes;
@@ -607,11 +706,12 @@ unsigned headingLevel(const std::string &style) {
     return 0;
 }
 
-std::string escapeText(const std::u16string &text) {
+// Spaces are escaped only where Markdown would drop them: at the paragraph's ends.
+std::string escapeText(const std::u16string &text, bool atStart = true, bool atEnd = true) {
     const auto bytes = utf8(text);
     std::string result;
-    const auto first = bytes.find_first_not_of(' ');
-    const auto last = bytes.find_last_not_of(' ');
+    const auto first = atStart ? bytes.find_first_not_of(' ') : 0;
+    const auto last = atEnd ? bytes.find_last_not_of(' ') : bytes.size();
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const auto ch = bytes[i];
         if (ch == '\t') {
@@ -643,19 +743,51 @@ std::string escapeDestination(View target) {
     return result;
 }
 
+// A code paragraph: Normal, without space after, all its text in the code font.
+bool codeParagraph(const Document &doc, const Paragraph &paragraph) {
+    if (paragraph.style != "Normal" || paragraph.list != ListKind::None || paragraph.cell)
+        return false;
+    auto inherited = resolveStyle(doc.styles, paragraph.style);
+    inherited.paragraph.spaceAfter = 0;
+    return static_cast<const ParagraphFormat &>(paragraph) == inherited.paragraph && !paragraph.sectionBreak &&
+           std::ranges::all_of(paragraph.runs, [&](const Run &run) {
+               return !run.atom() && !run.tracked() && run.link.empty() && run.characterStyle.empty() &&
+                      run.style == codeStyle(inherited.character);
+           });
+}
+
+// Inline code between backtick strings longer than any inside it.
+std::string inlineCode(const std::u16string &text) {
+    const auto bytes = utf8(text);
+    std::size_t longest = 0, current = 0;
+    for (const char c : bytes) {
+        current = c == char(0x60) ? current + 1 : 0;
+        longest = std::max(longest, current);
+    }
+    const std::string fence(longest + 1, char(0x60));
+    const bool pad = bytes.front() == char(0x60) || bytes.back() == char(0x60) ||
+                     (bytes.front() == ' ' && bytes.back() == ' ');
+    if (bytes.find_first_of("\t") != std::string::npos)
+        unsupportedExport("a tab in inline code");
+    return pad ? fence + " " + bytes + " " + fence : fence + bytes + fence;
+}
+
 std::string exportText(const Document &doc, const Paragraph &paragraph) {
     auto inherited = resolveStyle(doc.styles, paragraph.style);
     inherited.paragraph.list = paragraph.list;
     inherited.paragraph.listId = paragraph.listId;
-    if (paragraph.sectionBreak || paragraph.listLevel ||
+    inherited.paragraph.listLevel = paragraph.listLevel;
+    if (paragraph.list != ListKind::None)
+        inherited.paragraph.indentLeft = 18.0 * paragraph.listLevel; // as Increase indent
+    if (paragraph.sectionBreak ||
         static_cast<const ParagraphFormat &>(paragraph) != inherited.paragraph)
-        unsupportedExport("paragraph formatting, section breaks, or nested lists");
+        unsupportedExport("paragraph formatting, section breaks, or nested list indents");
     std::string result;
     std::u16string text;
     std::string target;
-    auto flush = [&] {
+    auto flush = [&](bool end = false) {
         if (target.empty())
-            result += escapeText(text);
+            result += escapeText(text, result.empty(), end);
         else if (text.empty())
             unsupportedExport("an empty hyperlink");
         else
@@ -665,6 +797,13 @@ std::string exportText(const Document &doc, const Paragraph &paragraph) {
             throw std::invalid_argument("Markdown output exceeds the line limit");
     };
     for (const auto &run : paragraph.runs) {
+        if (run.link.empty() && !run.atom() && !run.tracked() && run.characterStyle.empty() &&
+            run.style == codeStyle(inherited.character) && !run.text().empty()) {
+            flush();
+            target.clear();
+            result += inlineCode(run.text());
+            continue;
+        }
         if (run.atom() || run.tracked() || !run.characterStyle.empty() ||
             (run.style != inherited.character &&
              (run.link.empty() || run.style != linkStyle(inherited.character))))
@@ -679,7 +818,7 @@ std::string exportText(const Document &doc, const Paragraph &paragraph) {
             throw std::invalid_argument("Markdown output exceeds the line limit");
         text += run.text();
     }
-    flush();
+    flush(true);
     return result;
 }
 
@@ -762,9 +901,34 @@ std::string Exporter::write() {
     std::uint64_t previousId = 0;
     char bullet = '-';
     char ordered = '.';
-    unsigned number = 0;
+    // Per list level: the next number (-1 before the level's first item) and the width of
+    // the item's marker, which the levels below are indented by.
+    std::array<std::int64_t, listLevels> numbers{};
+    std::array<std::size_t, listLevels> widths{};
     for (std::size_t i = 0; i < doc_.paragraphs.size();) {
         const auto &p = doc_.paragraphs[i];
+        if (codeParagraph(doc_, p)) {
+            // Consecutive code paragraphs are one fenced code block.
+            auto end = i;
+            std::size_t longest = 0;
+            for (; end < doc_.paragraphs.size() && codeParagraph(doc_, doc_.paragraphs[end]); ++end) {
+                std::size_t current = 0;
+                for (const char c : utf8(doc_.paragraphs[end].text())) {
+                    current = c == char(0x60) ? current + 1 : 0;
+                    longest = std::max(longest, current);
+                }
+            }
+            if (i)
+                line("");
+            const std::string fence(std::max<std::size_t>(3, longest + 1), char(0x60));
+            line(fence);
+            for (; i < end; ++i)
+                line(utf8(doc_.paragraphs[i].text()));
+            line(fence);
+            previous = ListKind::None;
+            previousId = 0;
+            continue;
+        }
         // The model needs a normal body paragraph after each table, even at EOF
         // or between adjacent tables. Markdown needs only the block boundary.
         if (i && !p.cell && doc_.paragraphs[i - 1].cell &&
@@ -773,8 +937,11 @@ std::string Exporter::write() {
             ++i;
             continue;
         }
-        const bool sameList = p.list != ListKind::None && p.list == previous &&
-                              p.listId == previousId && !p.cell;
+        // Items of one list definition, at any level, are one Markdown list.
+        const bool sameList = p.list != ListKind::None && previous != ListKind::None && !p.cell &&
+                              p.listId == previousId && (p.listId || p.list == previous);
+        if (p.list != ListKind::None && !sameList && p.listLevel)
+            unsupportedExport("a nested list item without a list item above it");
         if (i && !sameList)
             line("");
         if (p.cell) {
@@ -789,26 +956,41 @@ std::string Exporter::write() {
         if (p.list != ListKind::None) {
             if (level)
                 unsupportedExport("a list item that is also a heading");
+            const auto *definition = p.listId ? doc_.list(p.listId) : nullptr;
             if (!sameList) {
-                auto standard = builtinListLevel(p.list, 0);
-                number = standard.start;
-                if (p.listId) {
-                    const auto &definition = *doc_.list(p.listId);
-                    ListDefinition expected;
-                    expected.id = p.listId;
-                    expected.levels[0] = standard;
-                    if (p.list == ListKind::Decimal)
-                        expected.levels[0].start = definition.levels[0].start;
-                    if (definition != expected || !usedLists.insert(p.listId).second)
+                if (definition) {
+                    // Each level Wordforge's own bullets or numbers (any start), or unused.
+                    for (std::size_t n = 0; n < listLevels; ++n) {
+                        auto level = definition->levels[n];
+                        const auto start = level.start;
+                        level.start = 1;
+                        if (level != ListLevel{} && level != builtinListLevel(ListKind::Bullet, n) &&
+                            level != builtinListLevel(ListKind::Decimal, n))
+                            unsupportedExport("custom numbering");
+                        if (level == builtinListLevel(ListKind::Bullet, n) && start != 1)
+                            unsupportedExport("custom numbering");
+                    }
+                    if (!usedLists.insert(p.listId).second)
                         unsupportedExport("custom numbering or a list that resumes after another block");
-                    number = expected.levels[0].start;
                 }
+                numbers.fill(-1);
                 bullet = previous == ListKind::Bullet && bullet == '-' ? '+' : '-';
                 ordered = previous == ListKind::Decimal && ordered == '.' ? ')' : '.';
             }
-            const auto marker = p.list == ListKind::Bullet ? std::string(1, bullet) :
-                                std::to_string(number++) + ordered;
-            line(body.empty() ? marker : marker + " " + body);
+            const std::size_t level = p.listLevel;
+            if (definition && (definition->levels[level].format == NumberFormat::Bullet) != (p.list == ListKind::Bullet))
+                unsupportedExport("a list item whose kind differs from its list level");
+            const auto start = definition ? definition->levels[level].start : 1u;
+            numbers[level] = numbers[level] < 0 ? start : numbers[level] + 1;
+            for (auto deeper = level + 1; deeper < listLevels; ++deeper)
+                numbers[deeper] = -1;
+            const auto marker = p.list == ListKind::Bullet ? std::string(1, level ? '-' : bullet)
+                                                           : std::to_string(numbers[level]) + (level ? '.' : ordered);
+            std::size_t indent = 0;
+            for (std::size_t above = 0; above < level; ++above)
+                indent += widths[above];
+            widths[level] = marker.size() + 1;
+            line(std::string(indent, ' ') + (body.empty() ? marker : marker + " " + body));
         } else if (level) {
             const std::string marker(level, '#');
             line(body.empty() ? marker : marker + " " + body);

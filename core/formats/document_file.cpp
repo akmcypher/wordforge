@@ -5,6 +5,7 @@
 #include "core/formats/native.hpp"
 #include "core/formats/odt.hpp"
 #include "core/formats/rtf.hpp"
+#include "core/formats/wps.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +31,7 @@ constexpr DocumentFormatInfo formats[]{
     {DocumentFormat::Mhtml, "mht", "MHTML archive", true, true},
     {DocumentFormat::Doc, "doc", "Word 97-2003 document", true, true},
     {DocumentFormat::Doc, "dot", "Word 97-2003 template", false, true},
+    {DocumentFormat::Wps, "wps", "Works or WPS Office document", false, true},
 };
 
 std::optional<WordMacroPackage> expectedMacroPackage(DocumentFormat format) {
@@ -62,7 +64,7 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     case DocumentFormat::Native:
         return {parseNative(bytes), {}, {}};
     case DocumentFormat::Rtf: {
-        auto imported = parseRtf(bytes);
+        auto imported = parseRtf(bytes, convertPicture);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
     case DocumentFormat::Markdown: {
@@ -71,8 +73,9 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     }
     case DocumentFormat::Html:
         return {parseHtml(bytes),
-                {"HTML imports an editable copy of supported text and formatting. Tables, images, "
-                 "local or internal links, and unsupported styles may be omitted or simplified."},
+                {"HTML imports an editable copy of supported text, formatting and tables. Images, "
+                 "nested tables, table borders, local or internal links, and unsupported styles "
+                 "may be omitted or simplified."},
                 {}};
     case DocumentFormat::Mhtml:
         return {parseMhtml(bytes),
@@ -86,6 +89,10 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     }
     case DocumentFormat::Doc: {
         auto imported = parseDoc(bytes);
+        return {std::move(imported.document), std::move(imported.warnings), {}};
+    }
+    case DocumentFormat::Wps: {
+        auto imported = parseWps(bytes);
         return {std::move(imported.document), std::move(imported.warnings), {}};
     }
     case DocumentFormat::PlainText: {
@@ -135,6 +142,7 @@ std::string writeDocumentFile(DocumentFormat format, const Document &document,
     case DocumentFormat::Doc:
         return serializeDoc(document);
     case DocumentFormat::Ott:
+    case DocumentFormat::Wps:
         throw std::invalid_argument("This format currently supports import only");
     }
     throw std::invalid_argument("Unsupported document format");

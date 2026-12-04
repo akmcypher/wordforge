@@ -53,8 +53,16 @@ add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core
                               core/formats/rtf.cpp core/formats/markdown.cpp core/formats/odt.cpp
                               core/formats/html.cpp core/formats/mhtml.cpp core/formats/mail_merge.cpp
                              core/formats/doc.cpp core/formats/doc_export.cpp
-                             core/formats/omml.cpp)
+                             core/formats/omml.cpp core/formats/wps.cpp)
 target_link_libraries(wordforge_formats PUBLIC wordforge_core PkgConfig::XML PkgConfig::ZIP PRIVATE Qt6::Gui)
+# Microsoft Works documents are read through libwps (MPL-2.0/LGPL-2.1+) when it is installed.
+pkg_check_modules(WPS IMPORTED_TARGET libwps-0.4 librevenge-0.0 librevenge-generators-0.0 librevenge-stream-0.0)
+if(WPS_FOUND)
+  target_link_libraries(wordforge_formats PRIVATE PkgConfig::WPS)
+  target_compile_definitions(wordforge_formats PRIVATE WORDFORGE_HAS_LIBWPS)
+else()
+  message(STATUS "libwps not found: Microsoft Works documents will not open")
+endif()
 # Format fuzzing: a seeded mutation driver that ctest runs briefly on every platform, and
 # with WORDFORGE_LIBFUZZER a libFuzzer target (see tools/fuzz).
 add_executable(wordforge_fuzz tools/fuzz/fuzz_driver.cpp tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
@@ -132,7 +140,7 @@ if(BUILD_TESTING)
   add_test(NAME document COMMAND core_tests)
   add_executable(format_tests tests/unit/format_test.cpp tests/unit/docx_test.cpp tests/unit/style_test.cpp tests/unit/floating_image_test.cpp
                               tests/unit/rtf_test.cpp tests/unit/markdown_test.cpp tests/unit/odt_test.cpp
-                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/forms_format_test.cpp tests/unit/malformed_input_test.cpp
+                              tests/unit/doc_test.cpp tests/unit/equation_format_test.cpp tests/unit/forms_format_test.cpp tests/unit/wps_test.cpp tests/unit/malformed_input_test.cpp
                               tools/fuzz/format_fuzzer.cpp tools/fuzz/fuzz_seeds.cpp)
   target_link_libraries(format_tests PRIVATE wordforge_formats Qt6::Gui GTest::gtest_main)
   target_compile_definitions(format_tests PRIVATE WORDFORGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
