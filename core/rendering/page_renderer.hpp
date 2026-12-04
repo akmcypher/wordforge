@@ -12,8 +12,10 @@ class PageRenderer {
   public:
     explicit PageRenderer(std::size_t pictureBudget = defaultPictureBudget);
     ~PageRenderer();
-    // Returns the number of pages recorded.
-    std::size_t synchronize(const Layout &);
+    // Returns the number of pages recorded. With `record` false, new and changed pages are
+    // left to be recorded when first drawn (as when a long document is paginated in slices
+    // and most new pages are never shown).
+    std::size_t synchronize(const Layout &, bool record = true);
     // Draws a recorded page; throws std::logic_error for one beyond the budget.
     void drawPage(SkCanvas &, std::size_t page) const;
     // Draws a page, recording it first if needed. `layout` must be the one last

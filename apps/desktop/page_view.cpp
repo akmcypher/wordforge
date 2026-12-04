@@ -4,6 +4,7 @@
 #include "apps/desktop/pictures.hpp"
 #include "apps/desktop/spelling.hpp"
 #include "core/rendering/page_export.hpp"
+#include <bit>
 #include <QApplication>
 #include <QDateTime>
 #include <QLocale>
@@ -166,12 +167,13 @@ ComposeLimit PageView::viewLimit(const Editor &editor, std::size_t pages) const 
 void PageView::continuePagination() {
     if (layout_.complete || !preedit_.isEmpty())
         return;
+    const auto before = pagesInView();
     try {
         // About one frame's work per slice; input and painting run in between.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
         auto next = engine_.compose(editor_.document, std::move(layout_),
                                     {0, [deadline] { return std::chrono::steady_clock::now() >= deadline; }});
-        renderer_.synchronize(next);
+        renderer_.synchronize(next, false);
         layout_ = std::move(next);
     } catch (const std::exception &error) {
         engine_.clear();
@@ -179,12 +181,27 @@ void PageView::continuePagination() {
         emit errorOccurred(QString::fromUtf8(error.what()));
         return;
     }
-    invalidateScene();
+    // A slice adds pages after the complete ones; the view repaints only when it shows one.
     updateScrollbars();
-    viewport()->update();
+    if (const auto after = pagesInView(); before.empty() || after != before)
+        invalidateScene();
     emit layoutChanged();
     if (!layout_.complete)
         pagination_.start();
+}
+std::vector<std::uint64_t> PageView::pagesInView() const {
+    if (!layout_.pageCount)
+        return {};
+    const auto first = pageAtY(0);
+    const auto widest = widestPage();
+    std::vector<std::uint64_t> view{first, std::bit_cast<std::uint64_t>(widest)};
+    for (auto page = first; page < layout_.pageCount && pageTop(page) < viewport()->height(); ++page) {
+        const auto stamp = page < layout_.pageStamps.size() ? layout_.pageStamps[page] : 0;
+        if (!stamp)
+            return {};
+        view.push_back(stamp);
+    }
+    return view;
 }
 void PageView::composeThroughSelection() {
     const auto &selection = editor_.selection;

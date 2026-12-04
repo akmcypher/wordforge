@@ -541,46 +541,66 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
     const auto bytes = picture->approximateBytesUsed() + textBytes;
     return {std::move(picture), bytes};
 }
-std::size_t PageRenderer::synchronize(const Layout &layout) {
+std::size_t PageRenderer::synchronize(const Layout &layout, bool record) {
     std::erase_if(impl_->images, [&](const auto &entry) {
         const auto found = layout.images.find(entry.first);
         return found == layout.images.end() || found->second != entry.second.resource;
     });
     std::size_t rebuilt = 0;
-    // Pages whose layout stamp is unchanged are reused without comparing their content,
-    // even where an edit moved them to another index; other pages compare content keys.
-    auto previous = std::move(impl_->pages);
-    // Pages whose picture was dropped keep their stamp and key, and are recorded again
-    // when drawn.
+    auto &pages = impl_->pages;
+    // Leading pages with unchanged stamps stay where they are (a long document paginated
+    // in slices only adds pages after them).
+    std::size_t same = 0;
+    while (same < layout.pageCount && same < pages.size()) {
+        const auto stamp = same < layout.pageStamps.size() ? layout.pageStamps[same] : 0;
+        if (!stamp || pages[same].stamp != stamp)
+            break;
+        ++same;
+    }
+    impl_->bytes = 0;
+    for (std::size_t page = 0; page < same; ++page)
+        impl_->bytes += pages[page].bytes;
+    // The others whose layout stamp is unchanged are reused without comparing their
+    // content, even where an edit moved them to another index; the rest compare content
+    // keys. previous[i] was page same + i.
+    std::vector<Impl::Page> previous(std::make_move_iterator(pages.begin() + static_cast<std::ptrdiff_t>(same)),
+                                     std::make_move_iterator(pages.end()));
+    // Pages whose picture was dropped (or not yet recorded) keep their stamp, and are
+    // recorded when drawn.
     std::unordered_map<std::uint64_t, std::size_t> stamped;
     for (std::size_t i = 0; i < previous.size(); ++i)
-        if (previous[i].stamp && previous[i].key.set)
+        if (previous[i].stamp)
             stamped.emplace(previous[i].stamp, i);
-    impl_->pages.assign(layout.pageCount, {});
-    impl_->bytes = 0;
-    for (std::size_t page = 0; page < layout.pageCount; ++page) {
+    std::vector<char> taken(previous.size());
+    pages.resize(same);
+    pages.resize(layout.pageCount);
+    for (std::size_t page = same; page < layout.pageCount; ++page) {
         const auto stamp = page < layout.pageStamps.size() ? layout.pageStamps[page] : 0;
-        auto &cached = impl_->pages[page];
-        // An entry already taken by a content match below has no key.
+        auto &cached = pages[page];
         if (const auto found = stamped.find(stamp);
-            stamp && found != stamped.end() && previous[found->second].key.set) {
+            stamp && found != stamped.end() && !taken[found->second]) {
             cached = std::move(previous[found->second]);
-            previous[found->second].key.set = false;
+            taken[found->second] = true;
             stamped.erase(found);
             impl_->bytes += cached.bytes;
             continue;
         }
-        const auto key = digest(pageKey(layout, page));
-        if (page < previous.size() && previous[page].key.set && previous[page].key == key) {
-            cached = std::move(previous[page]);
-            previous[page].key.set = false;
+        // A content key is only worth making to reuse a picture now or to record one.
+        const auto old = page - same;
+        const bool reusable = old < previous.size() && !taken[old] && previous[old].picture &&
+                              previous[old].key.set;
+        const bool recording = record && impl_->bytes < impl_->budget;
+        const auto key = reusable || recording ? digest(pageKey(layout, page)) : PageDigest{};
+        if (reusable && previous[old].key == key) {
+            cached = std::move(previous[old]);
+            taken[old] = true;
             cached.stamp = stamp;
             impl_->bytes += cached.bytes;
             continue;
         }
         cached = {key, nullptr, stamp};
         // Pages beyond the picture budget are recorded when first drawn.
-        if (impl_->bytes < impl_->budget) {
+        if (recording) {
             impl_->keep(cached, impl_->record(layout, page));
             ++rebuilt;
         }
@@ -602,6 +622,10 @@ void PageRenderer::drawPage(SkCanvas &canvas, const Layout &layout, std::size_t 
         throw std::out_of_range("Page outside retained scene");
     auto &cached = impl_->pages[page];
     if (!cached.picture) {
+        // Its content key lets a later synchronize reuse the picture after a recomposition
+        // that leaves the page as it was.
+        if (!cached.key.set)
+            cached.key = digest(pageKey(layout, page));
         impl_->keep(cached, impl_->record(layout, page));
         impl_->trim(page);
     }
