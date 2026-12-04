@@ -6,6 +6,11 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.23 is released (2026-12-04, tag v0.6.23, commit 9f109cf): GitHub release with
+  Windows x64/ARM64 installers, and Snap stable amd64 146 / arm64 145 (promotion run
+  47356289493). It reads WFG1–25. Remaining items carry over to 0.6.24 as listed in
+  `docs/compat/0.6.23.md`. The notes below predate the release.
+
 - Owner requested pushing the 0.6.22 checkpoint and starting 0.6.23.
   The 0.6.22 checkpoint e9b91c9 includes the ODT/OTT adapter and regression
   fixes and is the head of draft PR #87.

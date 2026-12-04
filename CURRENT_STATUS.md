@@ -26,11 +26,13 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.21 | 87a7d33 | Published 2026-12-02 with tag v0.6.21 |
-| Snap edge (amd64 122 / arm64 121) | 0.6.21-preview | 87a7d33 | Publication run 46867565133 passed |
-| Snap stable (amd64 122 / arm64 121) | 0.6.21-preview | 87a7d33 | Verified promotion run 46870715476 |
+| GitHub release (Windows x64/ARM64) | 0.6.23 | 9f109cf | Published 2026-12-04 with tag v0.6.23 (run 47354303263) |
+| Snap edge (amd64 146 / arm64 145) | 0.6.23-preview | 9f109cf | Publication run 47354293721 passed |
+| Snap stable (amd64 146 / arm64 145) | 0.6.23-preview | 9f109cf | Verified promotion run 47356289493 |
 
-Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.md`.
+Published channels read WFG1–25. Release notes are in `docs/releases/v0.6.23.md`;
+0.6.23 also carries the 0.6.22 format work, which was never released on its own.
+Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state).
 
 ## 0.6.23 engineering hardening
 
@@ -57,8 +59,7 @@ Published channels read WFG1–23. Release notes are in `docs/releases/v0.6.21.m
   groundwork for paginating on a worker thread, which is not done yet.
   Edits that leave later lines in place take them over in whole chunks.
   See `docs/evidence/2026-12-04-shareable-layout.md`.
-- The 0.6.22 checkpoint e9b91c9 was pushed to draft PR #87. Both versions
-  remain in development.
+- 0.6.23 was released on 2026-12-04 (tag v0.6.23, commit 9f109cf).
 
 ## 0.6.22 checkpoint
 
