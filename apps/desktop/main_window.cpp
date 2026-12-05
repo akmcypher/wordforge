@@ -340,24 +340,70 @@ void MainWindow::updateStatus() {
                                               : "Saved locally");
     setWindowTitle((path_.isEmpty() ? QString("Untitled") : QFileInfo(path_).fileName()) +
                    (dirty_ ? " *" : "") + (protection.isEmpty() ? "" : " (" + protection + ")") + " — Wordforge");
-    const auto total = counter_.count(view_->document()).words;
+    const auto total = documentWords();
     const auto caret = view_->layout().caret(view_->selection().focus);
     const auto selection = view_->selection();
-    const auto words = selection.anchor == selection.focus
-                           ? QString("%1 words").arg(total)
-                           : QString("%1 of %2 words")
-                                 .arg(countText(view_->selectedText().toStdU16String()).words)
-                                 .arg(total);
+    const auto selected = selection.anchor == selection.focus
+                              ? std::optional<std::size_t>{}
+                              : countText(view_->selectedText().toStdU16String()).words;
+    const auto words = !total     ? selected ? QString("%1 selected, counting words…").arg(*selected)
+                                             : QString("Counting words…")
+                       : selected ? QString("%1 of %2 words").arg(*selected).arg(*total)
+                                  : QString("%1 words").arg(*total);
     statistics_->setText(QString("Page %1 of %2    ·    %3")
                              .arg(caret.page + 1)
                              .arg(view_->layout().pageCount)
                              .arg(words));
 }
+namespace {
+// Counting more paragraphs than this (about 10 ms of ICU word breaking) on the interface
+// thread would hold up input, so the count goes to a worker instead.
+constexpr std::size_t countOnTheInterfaceThread = 5000;
+} // namespace
+std::optional<std::size_t> MainWindow::documentWords() {
+    if (counting_.joinable())
+        return std::nullopt;
+    const auto &document = view_->document();
+    if (counter_.uncounted(document) <= countOnTheInterfaceThread)
+        return counter_.count(document).words;
+    // The copy shares the paragraphs; an edit meanwhile copies what it changes.
+    counting_ = std::thread([this, run = ++countingRun_, copy = document] {
+        bool counted = true;
+        try {
+            counter_.count(copy);
+        } catch (...) {
+            counter_ = {}; // counted again from the start next time
+            counted = false;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, run, counted] {
+                if (run != countingRun_ || !counting_.joinable())
+                    return;
+                counting_.join();
+                if (counted)
+                    updateStatus();
+            },
+            Qt::QueuedConnection);
+    });
+    return std::nullopt;
+}
+void MainWindow::finishCounting() {
+    if (counting_.joinable())
+        counting_.join();
+}
+MainWindow::~MainWindow() {
+    finishCounting();
+}
 void MainWindow::showWordCount() {
     const auto selection = view_->selection();
     const bool selected = selection.anchor != selection.focus;
+    // The dialog shows an exact count, so it waits for one in progress and counts the rest
+    // here.
+    finishCounting();
     const auto count = selected ? countText(view_->selectedText().toStdU16String())
                                 : counter_.count(view_->document());
+    updateStatus();
     QDialog dialog(this);
     dialog.setObjectName("wordCountDialog");
     dialog.setWindowTitle(selected ? "Word count — selection" : "Word count");

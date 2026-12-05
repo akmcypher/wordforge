@@ -26,6 +26,7 @@
 #include <QInputDialog>
 #include <QInputMethodEvent>
 #include <QLabel>
+#include <QLocale>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QTreeWidget>
@@ -1628,6 +1629,49 @@ class DesktopTest : public QObject {
         window.findChild<QAction *>("wordCountAction")->trigger();
         QCOMPARE(words, QString("4"));
         QCOMPARE(paragraphs, QString("2"));
+    }
+    void longDocumentsAreCountedOffTheInterfaceThread() {
+        const auto document = [](int paragraphs) {
+            wf::Document d;
+            d.paragraphs.clear();
+            for (int i = 0; i < paragraphs; ++i) {
+                wf::Paragraph paragraph(d.allocateId());
+                paragraph.runs = {{u"one two three", {}}};
+                d.paragraphs.push_back(std::move(paragraph));
+            }
+            return d;
+        };
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        auto *status = window.findChild<QLabel *>("statistics");
+        QVERIFY(status);
+        // Opening does not wait for the count: the status says it is pending. (Nothing here
+        // runs the event loop, so the count cannot have been handed back yet.)
+        view->setDocument(document(20000));
+        QVERIFY2(status->text().endsWith("Counting words…"), qPrintable(status->text()));
+        // Editing meanwhile works, and the count that arrives includes the edit.
+        view->insertText("four ");
+        QTRY_VERIFY2(status->text().endsWith(" 60001 words"), qPrintable(status->text()));
+        // A selection is counted at once while the document is still being counted.
+        view->setDocument(document(30000));
+        QVERIFY(view->findNext("one"));
+        QVERIFY2(status->text().endsWith("1 selected, counting words…"),
+                 qPrintable(status->text()));
+        // The word count dialog waits for the count rather than showing a partial one.
+        view->setDocument(document(40000));
+        QString words;
+        QTimer::singleShot(0, &window, [&] {
+            if (auto *dialog = window.findChild<QDialog *>("wordCountDialog")) {
+                words = dialog->findChild<QLabel *>("countWords")->text();
+                dialog->reject();
+            }
+        });
+        window.findChild<QAction *>("wordCountAction")->trigger();
+        QCOMPARE(words, QLocale().toString(120000));
+        QVERIFY2(status->text().endsWith(" 120000 words"), qPrintable(status->text()));
+        // Closing while a count runs waits for it.
+        view->setDocument(document(20000));
     }
     void printingWritesEveryPageOrTheChosenRange() {
         wf::MainWindow window;
