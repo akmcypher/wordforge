@@ -54,6 +54,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   occasional 0.7–3.4 s pause at 10,000 pages; its handler now takes under 0.2 ms.
   Documents over the 16 MiB native limit still get no snapshot. See
   `docs/evidence/2026-12-05-recovery-off-thread.md`.
+- Documents over 16 MiB of native XML (about 2,800 pages and up) can now be saved as
+  `.wfg` and get recovery snapshots: they are written as a package, with XML up to 64 MiB.
+  Shorter documents are written exactly as before. See
+  `docs/evidence/2026-12-06-long-native-documents.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 

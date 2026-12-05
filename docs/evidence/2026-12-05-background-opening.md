@@ -84,5 +84,6 @@ Windows ARM64 Release, offscreen, three runs each.
 - **Command line:** a file named on the command line still opens before the window is
   shown. Errors then stop start-up, and `--snapshot` relies on that.
 - **Size limits:** the 16 MiB file and part limits bound how large a file can be opened.
-  A long DOCX reaches the part limit at about 25,000 short paragraphs.
+  A long DOCX reaches the part limit at about 25,000 short paragraphs. (Since raised: one
+  part may use the 64 MiB expanded limit; see `2026-12-06-long-native-documents.md`.)
 - **Recovery:** recovery files and drafts still open on the interface thread.
