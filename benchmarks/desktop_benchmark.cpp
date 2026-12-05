@@ -1,5 +1,10 @@
 #include "apps/desktop/main_window.hpp"
+#include "core/formats/document_file.hpp"
 #include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QPainter>
@@ -46,6 +51,68 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     QApplication::setFont(QFont("Segoe UI", 10));
 #endif
+    if (argc > 1 && std::strcmp(argv[1], "--open") == 0) {
+        int paragraphs = 16000;
+        const std::string_view extension = argc > 3 ? argv[3] : "docx";
+        const auto *format = wf::documentFormatForExtension(extension);
+        if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) || !format ||
+            !format->canSave) {
+            std::fputs("Usage: wordforge_desktop_benchmark --open [paragraphs] [docx|wfg|odt]\n",
+                       stderr);
+            return 2;
+        }
+        // Opening a file from disk: once with openFile, which reads, parses and
+        // validates before returning, and once in the background, timing each event-loop
+        // pass until the document is shown. The longest pass is how long input could wait.
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < paragraphs; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Long document paragraph used to measure opening time.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        QTemporaryDir directory;
+        const auto path =
+            QDir(directory.path()).filePath("long." + QString::fromLatin1(extension.data(), extension.size()));
+        {
+            const auto bytes = wf::writeDocumentFile(format->format, document);
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly) ||
+                file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
+                    static_cast<qint64>(bytes.size()))
+                return 1;
+        }
+        const auto fileMiB = QFileInfo(path).size() / (1024.0 * 1024.0);
+        wf::MainWindow window;
+        window.show();
+        QApplication::processEvents();
+        QElapsedTimer opened;
+        opened.start();
+        window.openFile(path);
+        const auto blocking = opened.nsecsElapsed() / 1e6;
+        if (window.pageView()->document().paragraphs.size() < std::size_t(paragraphs))
+            return 1;
+        window.pageView()->setDocument({});
+        QApplication::processEvents();
+        std::vector<double> passes;
+        opened.restart();
+        window.openFileInBackground(path);
+        passes.push_back(opened.nsecsElapsed() / 1e6); // the call itself
+        while (window.opening() ||
+               window.pageView()->document().paragraphs.size() < std::size_t(paragraphs)) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+            passes.push_back(pass.nsecsElapsed() / 1e6);
+        }
+        const auto shown = opened.nsecsElapsed() / 1e6;
+        std::printf("format,paragraphs,file_mib,open_file_ms,background_shown_ms,"
+                    "max_background_pass_ms\n"
+                    "%s,%d,%.2f,%.2f,%.2f,%.2f\n",
+                    format->extension.data(), paragraphs, fileMiB, blocking, shown,
+                    *std::max_element(passes.begin(), passes.end()));
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--long") == 0) {
         int paragraphs = 32000, keystrokes = 100;
         if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) ||
