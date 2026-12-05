@@ -47,6 +47,9 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   takes 263–297 ms on the interface thread instead of 846–883. Validation, first-screen
   preparation and file parsing are still linear there. See
   `docs/evidence/2026-12-05-word-count-off-thread.md`.
+- Files opened from the File menu are read, parsed and validated on a worker thread while
+  the current document stays. The longest pause opening an 80,000-paragraph native file
+  fell from 478–512 to 35–36 ms. See `docs/evidence/2026-12-05-background-opening.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 

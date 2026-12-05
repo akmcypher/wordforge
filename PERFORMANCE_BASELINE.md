@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Files open on a worker thread (2026-12-05, 0.6.24)
+
+Opening from the File menu reads, parses and validates on a worker thread. The longest
+event-loop pass while opening fell from 224–241 to 12.6–14.2 ms for an 8,000-paragraph
+DOCX, from 659–823 to 17.5–19.8 ms for 24,000 paragraphs, and from 478–512 to 35.4–36.3
+ms for an 80,000-paragraph native file. The time until the document is shown is
+unchanged. See `docs/evidence/2026-12-05-background-opening.md`.
+
 ## Word count off the interface thread (2026-12-05, 0.6.24)
 
 The status bar's first word count of a newly opened document runs on a worker thread.
