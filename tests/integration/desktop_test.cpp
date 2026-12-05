@@ -1339,6 +1339,35 @@ class DesktopTest : public QObject {
         QTest::qWait(20);
         QVERIFY(!QFile::exists(path));
     }
+    void longDocumentsAreSavedAndRecoveredNatively() {
+        // About 3,000 pages: more than 16 MiB of native XML, which could neither be saved
+        // nor kept as a recovery snapshot before 0.6.24.
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 90000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph of a long document saved natively.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(document);
+        view->insertText("Edited ");
+        auto *timer = window.findChild<QTimer *>("recoveryTimer");
+        QVERIFY(timer);
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QTRY_VERIFY_WITH_TIMEOUT(!window.savingRecovery(), 30000);
+        QCOMPARE(window.statusBar()->currentMessage(), QString("Recovery snapshot saved"));
+        const auto path = directory.filePath("long.wfg");
+        window.saveFile(path);
+        QVERIFY(QFileInfo(path).size() < 16 * 1024 * 1024);
+        wf::MainWindow reopened;
+        reopened.openFile(path);
+        QCOMPARE(reopened.pageView()->document().paragraphs.size(), std::size_t(90000));
+        QVERIFY(reopened.pageView()->document().paragraphs[0].text().starts_with(u"Edited A paragraph"));
+    }
     void recoverySnapshotsSurviveAbandonmentAndRespectLiveOwners() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
