@@ -43,6 +43,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
 - Lines away from the view keep no glyphs and are measured again when drawn, roughly
   halving peak memory (464 MiB instead of 944 at 5,334 pages). Memory is still linear in
   pages. See `docs/evidence/2026-12-04-bounded-layout.md`.
+- A newly opened document's word count runs on a worker thread, so opening 10,000 pages
+  takes 263–297 ms on the interface thread instead of 846–883. Validation, first-screen
+  preparation and file parsing are still linear there. See
+  `docs/evidence/2026-12-05-word-count-off-thread.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 

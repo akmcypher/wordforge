@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Word count off the interface thread (2026-12-05, 0.6.24)
+
+The status bar's first word count of a newly opened document runs on a worker thread.
+Time in `setDocument` fell from 99.7–102.2 to 37.2–39.5 ms at 1,067 pages, from
+451.6–475.8 to 148.3–157.0 ms at 5,334, and from 846.1–882.5 to 263.2–296.8 ms at 10,000.
+Keystrokes, pagination time and memory are unchanged. See
+`docs/evidence/2026-12-05-word-count-off-thread.md`.
+
 ## Bounded layout result (2026-12-04, 0.6.24)
 
 Lines away from the view are composed without glyphs and caret stops, and measured again
