@@ -5,6 +5,7 @@
 #include "apps/desktop/spelling.hpp"
 #include "core/formats/docx.hpp"
 #include "core/formats/document_file.hpp"
+#include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
 #include <QAction>
 #include <QTimer>
@@ -1281,6 +1282,7 @@ class DesktopTest : public QObject {
         auto *timer = window.findChild<QTimer *>("recoveryTimer");
         QVERIFY(timer);
         QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QTRY_VERIFY(!window.savingRecovery());
         auto after = recovery.entryList({"*.wfg"}, QDir::Files);
         for (const auto &name : before)
             after.removeAll(name);
@@ -1289,6 +1291,52 @@ class DesktopTest : public QObject {
         window.saveFile(directory.path() + "/export.txt");
         QVERIFY(QFile::exists(path));
         window.saveFile(directory.path() + "/saved.wfg");
+        QVERIFY(!QFile::exists(path));
+    }
+    void recoverySnapshotsAreWrittenOffTheInterfaceThread() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QDir recovery(wf::RecoveryFile::directory());
+        const auto before = recovery.entryList({"*.wfg"}, QDir::Files);
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 20000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph of a long unsaved draft.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(document);
+        view->insertText("Edited ");
+        auto *timer = window.findChild<QTimer *>("recoveryTimer");
+        QVERIFY(timer);
+        // The timer returns at once; the snapshot is written on a worker meanwhile, and
+        // editing goes on.
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QVERIFY(window.savingRecovery());
+        view->insertText("more ");
+        QTRY_VERIFY(!window.savingRecovery());
+        QCOMPARE(window.statusBar()->currentMessage(), QString("Recovery snapshot saved"));
+        auto after = recovery.entryList({"*.wfg"}, QDir::Files);
+        for (const auto &name : before)
+            after.removeAll(name);
+        QCOMPARE(after.size(), 1);
+        const auto path = recovery.filePath(after.first());
+        // The snapshot is the document as it was when the timer fired.
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto snapshot = wf::parseNative(file.readAll().toStdString());
+        file.close();
+        QCOMPARE(snapshot.paragraphs.size(), std::size_t(20000));
+        QVERIFY(snapshot.paragraphs[0].text().starts_with(u"Edited A paragraph"));
+        // Saving while a snapshot is written still removes it afterwards.
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QVERIFY(window.savingRecovery());
+        window.saveFile(directory.filePath("saved.wfg"));
+        QVERIFY(!window.savingRecovery());
+        QVERIFY(!QFile::exists(path));
+        QTest::qWait(20);
         QVERIFY(!QFile::exists(path));
     }
     void recoverySnapshotsSurviveAbandonmentAndRespectLiveOwners() {

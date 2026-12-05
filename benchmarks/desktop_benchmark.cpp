@@ -7,6 +7,8 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QKeyEvent>
+#include <QStatusBar>
+#include <QTimer>
 #include <QPainter>
 #include <algorithm>
 #include <charconv>
@@ -111,6 +113,49 @@ int main(int argc, char **argv) {
                     "%s,%d,%.2f,%.2f,%.2f,%.2f\n",
                     format->extension.data(), paragraphs, fileMiB, blocking, shown,
                     *std::max_element(passes.begin(), passes.end()));
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--recovery") == 0) {
+        int paragraphs = 32000;
+        if (argc > 3 || (argc > 2 && !positiveInt(argv[2], paragraphs))) {
+            std::fputs("Usage: wordforge_desktop_benchmark --recovery [paragraphs]\n", stderr);
+            return 2;
+        }
+        // The periodic recovery snapshot of an unsaved document: how long the timer's
+        // handler takes, and the longest event-loop pass in the next two seconds.
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < paragraphs; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Long document paragraph used to measure recovery snapshots.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(std::move(document));
+        window.show();
+        while (!view->layout().complete)
+            QApplication::processEvents();
+        auto *timer = window.findChild<QTimer *>("recoveryTimer");
+        if (!timer)
+            return 1;
+        QElapsedTimer handler;
+        handler.start();
+        QMetaObject::invokeMethod(timer, "timeout");
+        const auto handlerMs = handler.nsecsElapsed() / 1e6;
+        double longest = handlerMs;
+        QElapsedTimer window2;
+        window2.start();
+        while (window2.elapsed() < 2000) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+            longest = std::max(longest, pass.nsecsElapsed() / 1e6);
+        }
+        std::printf("paragraphs,pages,snapshot_handler_ms,longest_pass_ms,status\n"
+                    "%d,%zu,%.2f,%.2f,%s\n",
+                    paragraphs, view->layout().pageCount, handlerMs, longest,
+                    qPrintable(window.statusBar()->currentMessage()));
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--long") == 0) {

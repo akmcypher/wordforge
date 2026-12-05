@@ -122,16 +122,35 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), view_(new PageVie
     updateStatus();
 }
 void MainWindow::checkpointRecovery() {
-    if (!dirty_)
+    // Serializing a long document takes about a second at 10,000 pages, so it is done on a
+    // worker; a snapshot still being written lets this one go.
+    if (!dirty_ || checkpointing_.joinable())
         return;
-    try {
-        recovery_.write(view_->document());
-        statusBar()->showMessage("Recovery snapshot saved", 3000);
-    } catch (const std::exception &error) {
-        statusBar()->showMessage(QString("Recovery unavailable: ") + error.what());
-    }
+    checkpointing_ = std::thread([this, run = ++checkpointRun_, document = view_->document()] {
+        QString message = "Recovery snapshot saved";
+        try {
+            recovery_.write(document);
+        } catch (const std::exception &error) {
+            message = QString("Recovery unavailable: ") + error.what();
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, run, message] {
+                if (run != checkpointRun_ || !checkpointing_.joinable())
+                    return;
+                checkpointing_.join();
+                statusBar()->showMessage(message, message.startsWith("Recovery snapshot") ? 3000 : 0);
+            },
+            Qt::QueuedConnection);
+    });
+}
+void MainWindow::finishCheckpoint() {
+    if (checkpointing_.joinable())
+        checkpointing_.join();
 }
 void MainWindow::clearRecovery() {
+    // A snapshot being written would otherwise land after it was cleared.
+    finishCheckpoint();
     try {
         recovery_.clear();
     } catch (const std::exception &error) {
@@ -164,6 +183,7 @@ void MainWindow::recoverDrafts() {
             path_.clear();
             textFormat_.reset();
             dirty_ = true;
+            finishCheckpoint();
             recovery_.write(view_->document());
             abandoned.clear();
             updateStatus();
@@ -456,6 +476,7 @@ void MainWindow::finishCounting() {
 MainWindow::~MainWindow() {
     abandonOpening();
     finishCounting();
+    finishCheckpoint();
 }
 void MainWindow::showWordCount() {
     const auto selection = view_->selection();

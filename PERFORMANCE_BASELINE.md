@@ -1,5 +1,12 @@
 # Performance evidence register
 
+## Recovery snapshots off the interface thread (2026-12-05, 0.6.24)
+
+The periodic recovery snapshot is serialized and written on a worker thread. The timer's
+handler fell from 397–517 to 0.08–0.13 ms at 1,067 pages and from 724–1,228 to 0.07 ms at
+10,000 (`wordforge_desktop_benchmark --recovery N`). This was the long, intermittent pass
+seen while paginating 10,000 pages. See `docs/evidence/2026-12-05-recovery-off-thread.md`.
+
 ## Files open on a worker thread (2026-12-05, 0.6.24)
 
 Opening from the File menu reads, parses and validates on a worker thread. The longest

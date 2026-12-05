@@ -50,6 +50,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
 - Files opened from the File menu are read, parsed and validated on a worker thread while
   the current document stays. The longest pause opening an 80,000-paragraph native file
   fell from 478–512 to 35–36 ms. See `docs/evidence/2026-12-05-background-opening.md`.
+- The 30-second recovery snapshot is written on a worker thread. It caused the
+  occasional 0.7–3.4 s pause at 10,000 pages; its handler now takes under 0.2 ms.
+  Documents over the 16 MiB native limit still get no snapshot. See
+  `docs/evidence/2026-12-05-recovery-off-thread.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 
