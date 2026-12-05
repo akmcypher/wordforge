@@ -1456,11 +1456,19 @@ bool Editor::redo() {
     restore(std::move(next));
     return true;
 }
+ValidatedDocument::ValidatedDocument(Document d) : document_(std::move(d)) {
+    document_.pruneUnusedImages();
+    validateDocument(document_);
+}
 void Editor::reset(Document d) {
     if (inTransaction_)
         throw std::logic_error("Reset cannot run inside a transaction");
-    d.pruneUnusedImages();
-    validateDocument(d);
+    reset(ValidatedDocument(std::move(d)));
+}
+void Editor::reset(ValidatedDocument validated) {
+    if (inTransaction_)
+        throw std::logic_error("Reset cannot run inside a transaction");
+    auto d = std::move(validated.document_);
     const auto initialStyle = d.styleAt({0, 0});
     restore({std::move(d), {}, initialStyle}, false);
     undo_.clear();

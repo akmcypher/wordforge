@@ -839,6 +839,20 @@ struct ChangeSet {
     bool revisionsChanged = false; // the revision list or the track-changes switch
 };
 
+// A document pruned of unreferenced images, notes and revisions and then validated, so an
+// editor can adopt it without validating it again. Preparing one is linear in the document
+// and touches nothing shared, so it can run on any thread.
+class ValidatedDocument {
+  public:
+    explicit ValidatedDocument(Document);
+    const Document &document() const {
+        return document_;
+    }
+
+  private:
+    Document document_;
+    friend class Editor;
+};
 class Editor {
   public:
     Document document;
@@ -900,6 +914,7 @@ class Editor {
     bool undo();
     bool redo();
     void reset(Document);
+    void reset(ValidatedDocument);
     ChangeSet transact(const std::function<void(Editor &)> &);
     std::uint64_t addBookmark(const std::string &, Affinity = Affinity::After);
     void removeBookmark(std::uint64_t);

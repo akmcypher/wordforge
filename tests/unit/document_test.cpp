@@ -25,6 +25,35 @@ TEST(Editor, ResetUsesFormattingAtTheInitialCaretForTyping) {
     editor.reset({});
     EXPECT_EQ(editor.typingStyle, editor.document.styleAt({0, 0}));
 }
+TEST(Editor, ValidatedDocumentsAreAdoptedAsResetWouldAdoptThem) {
+    // A document prepared (pruned and validated) elsewhere, say on a worker thread, is
+    // adopted exactly as reset(Document) adopts it.
+    std::ifstream fixture(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                              "fixtures/red-blue.png",
+                          std::ios::binary);
+    ASSERT_TRUE(fixture.good());
+    const auto png = std::make_shared<const ImageResource>(
+        ImageResource{4, 2, std::string((std::istreambuf_iterator<char>(fixture)), {})});
+    Editor source;
+    source.replace(u"First\nSecond with an image ");
+    source.insertImage(png, 10, 10, "");
+    auto document = source.document;
+    // An image nothing refers to any more is pruned in both.
+    document.images.emplace(document.allocateId(), png);
+    Editor viaDocument, viaValidated;
+    viaDocument.reset(document);
+    const ValidatedDocument validated(document);
+    EXPECT_EQ(validated.document().images.size(), 1u);
+    viaValidated.reset(validated);
+    EXPECT_EQ(viaValidated.document.paragraphs, viaDocument.document.paragraphs);
+    EXPECT_EQ(viaValidated.document.images.size(), 1u);
+    EXPECT_EQ(viaValidated.typingStyle, viaDocument.typingStyle);
+    EXPECT_FALSE(viaValidated.undo());
+    // An invalid document is refused when it is prepared, before any editor sees it.
+    auto invalid = document;
+    invalid.paragraphs.edit(1).id = invalid.paragraphs[0].id;
+    EXPECT_THROW(ValidatedDocument{invalid}, std::invalid_argument);
+}
 TEST(Images, InsertResizeAndDeleteAreAtomicAndRetainImmutableResources) {
     Editor editor;
     editor.replace(u"before after");
