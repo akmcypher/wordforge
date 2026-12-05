@@ -12,7 +12,10 @@
 #include <string_view>
 namespace wf {
 namespace {
-constexpr std::size_t maxBytes = 16 * 1024 * 1024;
+// The document XML may take the package's whole expanded limit (64 MiB, about 10,000
+// pages of short paragraphs). Up to 16 MiB it may be stored as plain XML; beyond that it is
+// always written in a ZIP package, so the file stays within the 16 MiB file limit.
+constexpr std::size_t maxBytes = 64 * 1024 * 1024, maxPlainBytes = 16 * 1024 * 1024;
 std::uint64_t identifier(pugi::xml_node node, const char *name, bool allowZero = false) {
     const std::string_view text = node.attribute(name).value();
     std::uint64_t result = 0;
@@ -918,7 +921,7 @@ std::string serializeNative(const Document &document) {
     std::ostringstream output;
     xml.save(output, "  ", pugi::format_default, pugi::encoding_utf8);
     auto result = output.str();
-    if (packaged) {
+    if (packaged || result.size() > maxPlainBytes) {
         parts.emplace("document.xml", std::move(result));
         result = opc::write(parts);
     }
@@ -936,8 +939,9 @@ Document parseNative(const std::string &input) {
     }
     const auto &bytes = packaged ? parts.at("document.xml") : input;
     std::set<std::string> consumed{"document.xml"};
-    if (bytes.size() > maxBytes)
-        throw std::runtime_error("Native document exceeds 16 MiB limit");
+    if (bytes.size() > (packaged ? maxBytes : maxPlainBytes))
+        throw std::runtime_error(packaged ? "Native document exceeds 64 MiB limit"
+                                          : "Native document exceeds 16 MiB limit");
     utf16(bytes);
     if (bytes.find("<!DOCTYPE") != std::string::npos || bytes.find("<!ENTITY") != std::string::npos)
         throw std::runtime_error("DTD and entity declarations are not accepted");
@@ -983,7 +987,10 @@ Document parseNative(const std::string &input) {
     const bool v8 = version == "8" || v9;
     const bool v7 = version == "7" || v8;
     const bool v6 = version == "6" || v7;
-    if (!v6 && packaged != (version == "4" || version == "5"))
+    // Legacy versions are plain XML unless their XML is too long for that, which only
+    // writers since 0.6.24 produce.
+    if (!v6 && packaged != (version == "4" || version == "5") &&
+        !(packaged && bytes.size() > maxPlainBytes))
         throw std::runtime_error("WFG4/5 require ZIP transport; legacy versions require XML");
     if (version == "1")
         attributes(root, {"version", "width", "height", "margin"});

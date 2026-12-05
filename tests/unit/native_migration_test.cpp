@@ -19,6 +19,7 @@
 #include <memory>
 #include <regex>
 #include <string>
+#include <zip.h>
 using namespace wf;
 namespace {
 const std::filesystem::path fixtures = std::filesystem::path(WORDFORGE_FIXTURES) / "native";
@@ -242,4 +243,72 @@ TEST(NativeMigration, NewerVersionsAreRefused) {
     auto bytes = readFile(fixture(2));
     bytes.replace(bytes.find("version=\"2\""), 11, "version=\"" + std::to_string(newest + 1) + "\"");
     EXPECT_THROW(parseNative(bytes), std::runtime_error);
+}
+namespace {
+Document longDocument(std::size_t paragraphs) {
+    Document d;
+    d.paragraphs.clear();
+    for (std::size_t i = 0; i < paragraphs; ++i) {
+        Paragraph paragraph(d.allocateId());
+        paragraph.runs = {Run(u"A long document paragraph, saved natively.")};
+        d.paragraphs.push_back(std::move(paragraph));
+    }
+    return d;
+}
+} // namespace
+TEST(NativeLongDocuments, AreSavedPackagedAndOpenAgain) {
+    // About 3,000 pages: more than 16 MiB of XML, which was refused before 0.6.24.
+    const auto document = longDocument(90000);
+    const auto bytes = serializeNative(document);
+    ASSERT_TRUE(bytes.starts_with("PK"));
+    EXPECT_LT(bytes.size(), 16u * 1024 * 1024); // within the file limit
+    const auto text = xml(bytes);
+    EXPECT_GT(text.size(), 16u * 1024 * 1024);
+    EXPECT_EQ(version(bytes), 2); // still the oldest version that holds it
+    const auto reopened = parseNative(bytes);
+    ASSERT_EQ(reopened.paragraphs.size(), document.paragraphs.size());
+    EXPECT_EQ(reopened.paragraphs, document.paragraphs);
+    // The same XML as plain text is over the plain limit and refused.
+    EXPECT_THROW(parseNative(text), std::runtime_error);
+}
+// A ZIP package of one part, written with libzip directly so that it can break the limits
+// opc::write enforces.
+std::string zipOf(const char *name, const std::string &bytes) {
+    using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
+    Source source(zip_source_buffer_create(nullptr, 0, 0, nullptr), zip_source_free);
+    auto *archive = zip_open_from_source(source.get(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+    if (!archive)
+        throw std::runtime_error("ZIP open failed");
+    zip_source_keep(source.get());
+    Source entry(zip_source_buffer(archive, bytes.data(), bytes.size(), 0), zip_source_free);
+    if (!entry || zip_file_add(archive, name, entry.get(), ZIP_FL_ENC_UTF_8) < 0)
+        throw std::runtime_error("ZIP entry failed");
+    entry.release();
+    if (zip_close(archive))
+        throw std::runtime_error("ZIP close failed");
+    zip_stat_t stat;
+    zip_stat_init(&stat);
+    if (zip_source_stat(source.get(), &stat) || zip_source_open(source.get()))
+        throw std::runtime_error("ZIP source failed");
+    std::string result(static_cast<std::size_t>(stat.size), '\0');
+    if (zip_source_read(source.get(), result.data(), result.size()) !=
+        static_cast<zip_int64_t>(result.size()))
+        throw std::runtime_error("ZIP read failed");
+    zip_source_close(source.get());
+    return result;
+}
+TEST(NativeLongDocuments, LimitsStillHold) {
+    const auto wfg2 = xml(readFile(fixture(2)));
+    // XML beyond the 64 MiB expanded limit is refused, even though it compresses to almost
+    // nothing; writing it is refused too.
+    auto huge = wfg2;
+    huge.insert(huge.find("</wordforge>"), std::string(65u * 1024 * 1024, ' '));
+    const auto bomb = zipOf("document.xml", huge);
+    EXPECT_LT(bomb.size(), 1024u * 1024);
+    EXPECT_THROW(parseNative(bomb), std::runtime_error);
+    EXPECT_THROW(opc::read(bomb), std::runtime_error);
+    EXPECT_THROW(opc::write({{"document.xml", huge}}), std::runtime_error);
+    // A short WFG2 document in a package is refused as before: only XML too long to store
+    // plainly may be packaged at that version.
+    EXPECT_THROW(parseNative(zipOf("document.xml", wfg2)), std::runtime_error);
 }

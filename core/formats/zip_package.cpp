@@ -5,6 +5,9 @@
 #include <zip.h>
 namespace wf::opc {
 namespace {
+// A package is at most 16 MiB as stored and 64 MiB expanded. One part may use all of the
+// expanded limit: a long document's XML (about 10,000 pages) is larger than 16 MiB but
+// compresses far below it.
 constexpr std::size_t maxPackage = 16 * 1024 * 1024, maxExpanded = 64 * 1024 * 1024;
 using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
 using Archive = std::unique_ptr<zip_t, decltype(&zip_discard)>;
@@ -48,8 +51,7 @@ Parts read(const std::string &bytes) {
         zip_stat_t stat;
         zip_stat_init(&stat);
         if (zip_stat_index(archive.get(), index, 0, &stat) || !stat.name ||
-            !(stat.valid & ZIP_STAT_SIZE) || stat.size > maxPackage ||
-            stat.size > maxExpanded - total)
+            !(stat.valid & ZIP_STAT_SIZE) || stat.size > maxExpanded - total)
             throw std::runtime_error("DOCX ZIP expansion exceeds supported limits");
         std::string name(stat.name);
         validName(name);
@@ -88,7 +90,7 @@ std::string write(const Parts &parts) {
     std::size_t total = 0;
     for (const auto &[name, bytes] : parts) {
         validName(name);
-        if (bytes.size() > maxPackage || bytes.size() > maxExpanded - total)
+        if (bytes.size() > maxExpanded - total)
             throw std::runtime_error("OPC content exceeds supported limits");
         total += bytes.size();
         Source entry(zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0),
