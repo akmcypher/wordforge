@@ -25,6 +25,29 @@
 #endif
 
 namespace {
+// Committed private memory now and at its peak: unlike the working set, these do not
+// change when the system pages or compresses memory.
+double committedMiB() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(),
+                              reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters), sizeof(counters)))
+        return 0;
+    return counters.PrivateUsage / (1024.0 * 1024.0);
+#else
+    return 0;
+#endif
+}
+double peakCommittedMiB() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return 0;
+    return counters.PeakPagefileUsage / (1024.0 * 1024.0);
+#else
+    return 0;
+#endif
+}
 double peakMiB() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
@@ -113,6 +136,42 @@ int main(int argc, char **argv) {
                     "%s,%d,%.2f,%.2f,%.2f,%.2f\n",
                     format->extension.data(), paragraphs, fileMiB, blocking, shown,
                     *std::max_element(passes.begin(), passes.end()));
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--pdf") == 0) {
+        int paragraphs = 32000;
+        if (argc > 3 || (argc > 2 && !positiveInt(argv[2], paragraphs))) {
+            std::fputs("Usage: wordforge_desktop_benchmark --pdf [paragraphs]\n", stderr);
+            return 2;
+        }
+        // Exporting a paginated N-paragraph document to PDF: the time, and committed memory
+        // before and at its peak (which includes pagination's own peak).
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < paragraphs; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Long document paragraph used to measure PDF export.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(std::move(document));
+        window.show();
+        while (!view->layout().complete)
+            QApplication::processEvents();
+        const auto before = committedMiB(), peakBefore = peakCommittedMiB();
+        QTemporaryDir directory;
+        const auto path = QDir(directory.path()).filePath("export.pdf");
+        QElapsedTimer exported;
+        exported.start();
+        view->exportPdf(path);
+        const auto exportMs = exported.nsecsElapsed() / 1e6;
+        std::printf("paragraphs,pages,export_ms,pdf_mib,committed_before_mib,"
+                    "peak_before_mib,peak_after_mib,committed_after_mib\n"
+                    "%d,%zu,%.0f,%.2f,%.1f,%.1f,%.1f,%.1f\n",
+                    paragraphs, view->layout().pageCount, exportMs,
+                    QFileInfo(path).size() / (1024.0 * 1024.0), before, peakBefore,
+                    peakCommittedMiB(), committedMiB());
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--recovery") == 0) {
