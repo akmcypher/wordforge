@@ -512,6 +512,9 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
     }
 }
 void PageView::setDocument(Document d) {
+    setDocument(ValidatedDocument(std::move(d)));
+}
+void PageView::setDocument(ValidatedDocument d) {
     Editor candidate = editor_;
     candidate.reset(std::move(d));
     try {

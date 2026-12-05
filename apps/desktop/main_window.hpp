@@ -4,7 +4,10 @@
 #include "core/formats/plain_text.hpp"
 #include <QMainWindow>
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 class QLabel;
 namespace wf {
@@ -17,7 +20,15 @@ class MainWindow : public QMainWindow {
     PageView *pageView() const {
         return view_;
     }
+    // Opens a file before returning; reading, parsing or validation errors are thrown.
     void openFile(const QString &, std::string_view textEncoding = {});
+    // Reads, parses and validates the file on a worker thread while the window keeps
+    // responding, then adopts it. The current document stays until then, and stays if the
+    // file cannot be opened (the error is shown). Starting another open abandons this one.
+    void openFileInBackground(const QString &, const std::string &textEncoding = {});
+    bool opening() const {
+        return opening_.joinable();
+    }
     void saveFile(const QString &, const PlainTextFormat *textFormat = nullptr);
     void recoverDrafts();
 
@@ -41,6 +52,18 @@ class MainWindow : public QMainWindow {
     std::uint64_t countingRun_ = 0;
     std::optional<std::size_t> documentWords();
     void finishCounting();
+    // A file being opened: opening_ fills opened_ or openingError_, which the interface
+    // thread reads only after joining it.
+    struct OpenedFile;
+    std::thread opening_;
+    std::uint64_t openingRun_ = 0;
+    std::uint64_t openingRevision_ = 0;
+    std::unique_ptr<OpenedFile> opened_;
+    std::exception_ptr openingError_;
+    static OpenedFile readForOpening(const QString &path, std::string_view textEncoding);
+    void adopt(const QString &path, OpenedFile &&);
+    void adoptOpened(const QString &path);
+    void abandonOpening();
     RecoveryFile recovery_{RecoveryFile::newPath()};
     void checkpointRecovery();
     void clearRecovery();

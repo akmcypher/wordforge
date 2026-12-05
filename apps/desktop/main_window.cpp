@@ -189,7 +189,85 @@ bool MainWindow::confirmDiscard() {
     }
     return result == QMessageBox::Discard;
 }
+struct MainWindow::OpenedFile {
+    const DocumentFormatInfo *format;
+    ValidatedDocument document;
+    std::vector<std::string> warnings;
+    std::optional<PlainTextFormat> textFormat;
+};
 void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
+    adopt(path, readForOpening(path, textEncoding));
+}
+void MainWindow::openFileInBackground(const QString &path, const std::string &textEncoding) {
+    abandonOpening();
+    const auto run = ++openingRun_;
+    openingRevision_ = view_->document().revision;
+    statusBar()->showMessage("Opening " + QFileInfo(path).fileName() + "…");
+    opening_ = std::thread([this, run, path, textEncoding] {
+        try {
+            opened_ = std::make_unique<OpenedFile>(readForOpening(path, textEncoding));
+        } catch (...) {
+            openingError_ = std::current_exception();
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, run, path] {
+                if (run == openingRun_ && opening_.joinable()) {
+                    opening_.join();
+                    adoptOpened(path);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+void MainWindow::abandonOpening() {
+    if (opening_.joinable())
+        opening_.join();
+    opened_.reset();
+    openingError_ = nullptr;
+}
+void MainWindow::adoptOpened(const QString &path) {
+    statusBar()->clearMessage();
+    auto opened = std::move(opened_);
+    const auto error = std::exchange(openingError_, nullptr);
+    try {
+        if (error)
+            std::rethrow_exception(error);
+        // Edits made while the file was read would be lost: ask, as before opening.
+        if (view_->document().revision != openingRevision_ && !confirmDiscard())
+            return;
+        adopt(path, std::move(*opened));
+    } catch (const std::exception &failure) {
+        showError(QString::fromUtf8(failure.what()));
+    } catch (...) {
+        showError("The document could not be opened.");
+    }
+}
+void MainWindow::adopt(const QString &path, OpenedFile &&opened) {
+    if (!opened.warnings.empty()) {
+        QStringList warnings;
+        for (const auto &warning : opened.warnings)
+            warnings.push_back(QString::fromStdString(warning));
+        const auto response = QMessageBox::warning(
+            this, "Document import limitations",
+            "Wordforge has limitations with this document:\n\n" + warnings.join("\n") +
+                "\n\nOpen an editable copy? The source file stays unchanged.",
+            QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (response != QMessageBox::Open)
+            return;
+    }
+    view_->setDocument(std::move(opened.document));
+    textFormat_ = std::move(opened.textFormat);
+    const bool copy = opened.format->opensAsCopy || !opened.warnings.empty();
+    path_ = copy ? QString{} : path;
+    dirty_ = copy;
+    clearRecovery();
+    updateStatus();
+}
+// Everything opening a file does before the window adopts it. It touches nothing of the
+// window's, so it can run on a worker thread.
+MainWindow::OpenedFile MainWindow::readForOpening(const QString &path,
+                                                  std::string_view textEncoding) {
     const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
     if (!format)
         throw std::runtime_error("Unsupported document extension");
@@ -200,25 +278,8 @@ void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
         throw std::runtime_error("Document exceeds the current 16 MiB file limit");
     const auto bytes = file.readAll();
     auto imported = readDocumentFile(format->format, bytes.toStdString(), pictureToPng, textEncoding);
-    if (!imported.warnings.empty()) {
-        QStringList warnings;
-        for (const auto &warning : imported.warnings)
-            warnings.push_back(QString::fromStdString(warning));
-        const auto response = QMessageBox::warning(
-            this, "Document import limitations",
-            "Wordforge has limitations with this document:\n\n" + warnings.join("\n") +
-                "\n\nOpen an editable copy? The source file stays unchanged.",
-            QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (response != QMessageBox::Open)
-            return;
-    }
-    view_->setDocument(std::move(imported.document));
-    textFormat_ = std::move(imported.textFormat);
-    const bool copy = format->opensAsCopy || !imported.warnings.empty();
-    path_ = copy ? QString{} : path;
-    dirty_ = copy;
-    clearRecovery();
-    updateStatus();
+    return {format, ValidatedDocument(std::move(imported.document)), std::move(imported.warnings),
+            std::move(imported.textFormat)};
 }
 void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {
     const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
@@ -393,6 +454,7 @@ void MainWindow::finishCounting() {
         counting_.join();
 }
 MainWindow::~MainWindow() {
+    abandonOpening();
     finishCounting();
 }
 void MainWindow::showWordCount() {
@@ -458,7 +520,7 @@ void MainWindow::buildUi() {
             const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
             if (!format || (format->format != DocumentFormat::Dotx && format->format != DocumentFormat::Ott))
                 throw std::runtime_error("Select a Word or OpenDocument template.");
-            openFile(path);
+            openFileInBackground(path);
         } catch (const std::exception &error) {
             showError(QString::fromUtf8(error.what()));
         }
@@ -469,13 +531,8 @@ void MainWindow::buildUi() {
         if (!confirmDiscard())
             return;
         const auto path = QFileDialog::getOpenFileName(this, "Open document", {}, documentOpenFilter());
-        if (path.isEmpty())
-            return;
-        try {
-            openFile(path);
-        } catch (const std::exception &error) {
-            showError(QString::fromUtf8(error.what()));
-        }
+        if (!path.isEmpty())
+            openFileInBackground(path);
     });
     auto *openText = commands->add(named(file->addAction("Open text with encoding…"), "openEncodedText"), "File");
     connect(openText, &QAction::triggered, this, [this] {
@@ -489,11 +546,7 @@ void MainWindow::buildUi() {
                                                      textEncodings(), 0, true, &accepted);
         if (!accepted || encoding.trimmed().isEmpty())
             return;
-        try {
-            openFile(path, encoding.trimmed().toStdString());
-        } catch (const std::exception &error) {
-            showError(QString::fromUtf8(error.what()));
-        }
+        openFileInBackground(path, encoding.trimmed().toStdString());
     });
     connect(commands->add(named(file->addAction("Recover drafts…"), "recoverDrafts"), "File"),
             &QAction::triggered, this, &MainWindow::recoverDrafts);

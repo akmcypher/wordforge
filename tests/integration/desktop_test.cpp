@@ -48,6 +48,7 @@
 #include <QTextDocument>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QStatusBar>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
@@ -1672,6 +1673,98 @@ class DesktopTest : public QObject {
         QVERIFY2(status->text().endsWith(" 120000 words"), qPrintable(status->text()));
         // Closing while a count runs waits for it.
         view->setDocument(document(20000));
+    }
+    void filesOpenInTheBackgroundWithoutLosingTheCurrentDocument() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto write = [&](const QString &name, const std::string &bytes) {
+            const auto path = directory.filePath(name);
+            QFile file(path);
+            if (file.open(QIODevice::WriteOnly))
+                file.write(bytes.data(), static_cast<qint64>(bytes.size()));
+            return path;
+        };
+        const auto document = [](int paragraphs, const std::u16string &text) {
+            wf::Document d;
+            d.paragraphs.clear();
+            for (int i = 0; i < paragraphs; ++i) {
+                wf::Paragraph paragraph(d.allocateId());
+                paragraph.runs = {{text, {}}};
+                d.paragraphs.push_back(std::move(paragraph));
+            }
+            return d;
+        };
+        const auto longFile = write("long.wfg", wf::writeDocumentFile(wf::DocumentFormat::Native,
+                                                                     document(4000, u"Opened later")));
+        const auto other = write("other.docx", wf::writeDocumentFile(wf::DocumentFormat::Docx,
+                                                                    document(1, u"Other document")));
+        const auto broken = write("broken.docx", "not a package");
+
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("Current document");
+        // Message boxes are answered with `reply` as they appear.
+        auto reply = QMessageBox::Ok;
+        QStringList shown;
+        QTimer answering;
+        answering.setInterval(5);
+        connect(&answering, &QTimer::timeout, &window, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                shown << box->text();
+                box->button(reply)->click();
+            }
+        });
+        answering.start();
+
+        // The current document stays until the file is read, parsed and validated.
+        window.openFileInBackground(longFile);
+        QVERIFY(window.opening());
+        QCOMPARE(view->document().text(), u"Current document");
+        QCOMPARE(window.statusBar()->currentMessage(), QString("Opening long.wfg…"));
+        QTRY_VERIFY(!window.opening());
+        QCOMPARE(view->document().paragraphs.size(), std::size_t(4000));
+        QVERIFY2(window.windowTitle().startsWith("long.wfg — "), qPrintable(window.windowTitle()));
+        QVERIFY(window.statusBar()->currentMessage().isEmpty());
+        QVERIFY(shown.isEmpty());
+
+        // A file that cannot be opened leaves the document as it was and says why.
+        view->setDocument({});
+        view->insertText("Kept");
+        window.openFileInBackground(broken);
+        QTRY_VERIFY(!window.opening());
+        QTRY_COMPARE(shown.size(), 1);
+        QCOMPARE(view->document().text(), u"Kept");
+
+        // Edits made while a file opens are not dropped silently: Cancel keeps them...
+        shown.clear();
+        reply = QMessageBox::Cancel;
+        window.openFileInBackground(other);
+        view->insertText(" and edited");
+        QTRY_VERIFY(!window.opening());
+        QTRY_COMPARE(shown.size(), 1);
+        QCOMPARE(shown.front(), QString("Save your changes before closing this document?"));
+        QCOMPARE(view->document().text(), u"Kept and edited");
+        // ...and Discard opens the file.
+        reply = QMessageBox::Discard;
+        window.openFileInBackground(other);
+        view->insertText("!");
+        QTRY_VERIFY(!window.opening());
+        QTRY_COMPARE(view->document().text(), u"Other document");
+
+        // Starting another open abandons the first; only the second is adopted.
+        shown.clear();
+        window.openFileInBackground(other);
+        window.openFileInBackground(longFile);
+        QTRY_VERIFY(!window.opening());
+        QCOMPARE(view->document().paragraphs.size(), std::size_t(4000));
+        QTest::qWait(50);
+        QCOMPARE(view->document().paragraphs.size(), std::size_t(4000));
+        QVERIFY(shown.isEmpty());
+
+        // Closing while a file opens waits for it.
+        window.openFileInBackground(longFile);
     }
     void printingWritesEveryPageOrTheChosenRange() {
         wf::MainWindow window;

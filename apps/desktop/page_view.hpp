@@ -36,6 +36,7 @@ class PageView : public QAbstractScrollArea {
         return layout_;
     }
     void setDocument(Document);
+    void setDocument(ValidatedDocument);
     // What the document's protection allows, for the status bar; empty when unprotected.
     QString protectionSummary() const;
     void insertText(const QString &);
