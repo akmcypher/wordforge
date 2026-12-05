@@ -77,4 +77,5 @@ than during earlier measurements, so absolute times are higher for both builds.
 - **The spelling and image-decode caches** are not bounded by bytes yet.
 - **A long pass at the end of pagination.** At 10,000 pages, one event-loop pass while
   paginating takes 0.8–0.9 s. It happens in both builds, so it is not caused by this
-  change. It is not yet attributed.
+  change. It is not yet attributed. (Later attributed to the periodic recovery snapshot;
+  see `2026-12-05-recovery-off-thread.md`.)
