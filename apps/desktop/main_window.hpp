@@ -29,6 +29,10 @@ class MainWindow : public QMainWindow {
     bool opening() const {
         return opening_.joinable();
     }
+    // True while a recovery snapshot is being written on its worker thread.
+    bool savingRecovery() const {
+        return checkpointing_.joinable();
+    }
     void saveFile(const QString &, const PlainTextFormat *textFormat = nullptr);
     void recoverDrafts();
 
@@ -65,6 +69,11 @@ class MainWindow : public QMainWindow {
     void adoptOpened(const QString &path);
     void abandonOpening();
     RecoveryFile recovery_{RecoveryFile::newPath()};
+    // The periodic snapshot is serialized and written on checkpointing_ from a copy of the
+    // document. recovery_ is used on this thread only after joining it.
+    std::thread checkpointing_;
+    std::uint64_t checkpointRun_ = 0;
+    void finishCheckpoint();
     void checkpointRecovery();
     void clearRecovery();
     bool confirmDiscard();
