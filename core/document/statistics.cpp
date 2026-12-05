@@ -63,6 +63,10 @@ void add(TextCount &total, const TextCount &part, bool subtract = false) {
     apply(total.paragraphs, part.paragraphs);
 }
 } // namespace
+std::size_t DocumentCounter::uncounted(const Document &document) const {
+    const auto [prefix, suffix] = document.paragraphs.sharedSpan(previous_);
+    return document.paragraphs.size() - suffix - prefix;
+}
 const TextCount &DocumentCounter::count(const Document &document) {
     const auto &now = document.paragraphs;
     const auto [prefix, suffix] = now.sharedSpan(previous_);

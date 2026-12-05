@@ -133,7 +133,16 @@ TEST(SharedParagraphs, UndoRestoresContentEvenWhenEditsReachSharedParagraphs) {
 TEST(SharedParagraphs, DocumentCounterMatchesAFullCountAcrossEdits) {
     auto editor = longEditor();
     DocumentCounter counter;
+    EXPECT_EQ(counter.uncounted(editor.document), editor.document.paragraphs.size());
     EXPECT_EQ(counter.count(editor.document), countText(editor.document.text()));
+    EXPECT_EQ(counter.uncounted(editor.document), 0u);
+    {
+        // One edit leaves one paragraph to count again.
+        auto edited = editor;
+        edited.selection = {{5, 0}, {5, 0}};
+        edited.replace(u"x");
+        EXPECT_EQ(counter.uncounted(edited.document), 1u);
+    }
     std::uint32_t seed = 7;
     auto next = [&](std::size_t bound) {
         seed = seed * 1103515245u + 12345u;

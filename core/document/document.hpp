@@ -809,6 +809,8 @@ TextCount countText(const std::u16string &);
 class DocumentCounter {
   public:
     const TextCount &count(const Document &);
+    // How many paragraphs the next count of this document would read.
+    std::size_t uncounted(const Document &) const;
 
   private:
     ParagraphList previous_;
