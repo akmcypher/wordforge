@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <gtest/gtest.h>
 #include <include/core/SkMilestone.h>
 #include <string>
@@ -650,4 +651,50 @@ TEST(Rendering, DeferredRecordingDrawsTheSamePagesAndReusesDrawnOnes) {
     EXPECT_EQ(deferred.synchronize(layout, false), 0u);
     EXPECT_EQ(deferred.pictureBytes(), kept);
     EXPECT_EQ(pixels(deferred, 0), first);
+}
+// A PDF drawn from released lines, one page restored at a time, equals the one drawn from a
+// composition that kept every line: text, pictures of each page, links and bookmarks.
+TEST(Rendering, PdfFromReleasedLinesEqualsTheFullComposition) {
+    Editor editor;
+    std::u16string text;
+    for (int i = 0; i < 240; ++i)
+        text += u"Paragraph " + std::u16string(1, u'a' + i % 26) +
+                u" with enough words to wrap across the measure of one line at least once.\n";
+    text += u"Last";
+    editor.replace(text);
+    editor.selection = {{200, 4}, {200, 4}};
+    editor.addBookmark("LateTarget");
+    editor.selection = {{3, 0}, {3, 9}};
+    editor.setLink("#LateTarget");
+    // A web link that wraps onto the next line.
+    editor.selection = {{120, 30}, {120, 70}};
+    editor.setLink("https://example.com/released");
+    editor.selection = {{240, 4}, {240, 4}};
+    editor.insertTable(2, 2);
+    editor.replace(u"In a cell");
+    editor.addBookmark("Cell");
+
+    Shaper shaper(systemFontFiles());
+    LayoutEngine full(shaper), released(shaper);
+    const auto kept = full.compose(editor.document);
+    auto layout = released.compose(
+        editor.document, ComposeLimit{std::numeric_limits<std::size_t>::max(), {}, 0,
+                                      [](std::size_t, std::size_t) { return false; }});
+    ASSERT_GT(kept.pageCount, 4u);
+    ASSERT_EQ(layout.pageCount, kept.pageCount);
+    const auto last = layout.pageCount - 1;
+    ASSERT_TRUE(layout.released(0, last));
+
+    const auto expected = renderPdf(kept, editor.document);
+    ASSERT_NE(expected.find("https://example.com/released"), std::string::npos);
+    ASSERT_NE(expected.find("WordforgeBookmark"), std::string::npos);
+    EXPECT_EQ(renderPdf(released, editor.document, layout), expected);
+    // Every page is released again afterwards.
+    for (std::size_t page = 0; page <= last; ++page)
+        EXPECT_TRUE(layout.released(page, page)) << page;
+
+    // A layout of another document is refused rather than drawn wrongly.
+    Editor other;
+    other.replace(u"Something else entirely");
+    EXPECT_THROW(renderPdf(released, other.document, layout), std::runtime_error);
 }

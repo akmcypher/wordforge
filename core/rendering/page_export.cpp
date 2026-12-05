@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <functional>
 #include <include/codec/SkJpegDecoder.h>
 #include <include/core/SkAnnotation.h>
 #include <include/core/SkData.h>
@@ -25,14 +26,18 @@ struct PdfLinkRange {
     std::size_t start, end;
     PdfTarget target;
 };
+// Each linked paragraph's link ranges, in order.
+using PdfLinkRanges = std::unordered_map<std::size_t, std::vector<PdfLinkRange>>;
 
 struct PdfLink {
     SkRect rectangle;
     PdfTarget target;
 };
 
+// A destination at `offset` on body line `line`. Its point is found when the page is drawn,
+// since only then are a released line's caret stops restored.
 struct PdfBookmark {
-    SkPoint point;
+    std::size_t line, offset;
     sk_sp<SkData> name;
 };
 
@@ -53,8 +58,7 @@ PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
     struct AnchoredBookmark {
         Position position;
         const Bookmark *bookmark;
-        std::size_t page = noBox;
-        SkPoint point{};
+        std::size_t page = noBox, line = noBox;
     };
     const auto positions = document.bookmarkPositions();
     std::vector<AnchoredBookmark> ordered;
@@ -64,7 +68,9 @@ PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
         index += bookmark.end ? 2 : 1;
     }
     std::ranges::stable_sort(ordered, {}, &AnchoredBookmark::position);
-    for (const auto &line : layout.lines) {
+    // Placement needs only each line's range and page, which released lines keep.
+    for (std::size_t lineIndex = 0; lineIndex < layout.lines.size(); ++lineIndex) {
+        const auto &line = layout.lines[lineIndex];
         if (line.box != noBox && layout.cells[line.box].repeatedHeader)
             continue;
         const Position start{line.paragraph, line.start}, end{line.paragraph, line.end};
@@ -73,15 +79,7 @@ PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
             // At a wrap boundary, use the start of the next line, as the editor's caret does.
             if (bookmark->page != noBox && bookmark->position != start)
                 continue;
-            const auto stop = std::ranges::find(line.caretStops, bookmark->position.offset,
-                                                &CaretStop::offset);
-            const auto x = line.x + (stop == line.caretStops.end() ? 0 : stop->x);
-            auto y = line.baseline - line.shaped.ascent;
-            if (line.box != noBox && layout.cells[line.box].clipContent) {
-                const auto &cell = layout.cells[line.box];
-                y = std::clamp(y, cell.y, cell.y + cell.height);
-            }
-            bookmark->point = SkPoint::Make(x, y);
+            bookmark->line = lineIndex;
             bookmark->page = line.page;
         }
     }
@@ -93,11 +91,25 @@ PdfBookmarks pdfBookmarks(const Layout &layout, const Document &document) {
         const auto key = "WordforgeBookmark" + std::to_string(bookmark.bookmark->id);
         auto name = SkData::MakeWithCString(key.c_str());
         result.byName.emplace(bookmark.bookmark->name, name);
-        result.pages[bookmark.page].push_back({bookmark.point, std::move(name)});
+        result.pages[bookmark.page].push_back(
+            {bookmark.line, bookmark.position.offset, std::move(name)});
         if (!bookmark.bookmark->name.starts_with('_'))
             result.outline.push_back({bookmark.bookmark->name, key});
     }
     return result;
+}
+
+// A bookmark's destination point; its line must have its caret stops (not released).
+SkPoint bookmarkPoint(const Layout &layout, const PdfBookmark &bookmark) {
+    const auto &line = layout.lines[bookmark.line];
+    const auto stop = std::ranges::find(line.caretStops, bookmark.offset, &CaretStop::offset);
+    const auto x = line.x + (stop == line.caretStops.end() ? 0 : stop->x);
+    auto y = line.baseline - line.shaped.ascent;
+    if (line.box != noBox && layout.cells[line.box].clipContent) {
+        const auto &cell = layout.cells[line.box];
+        y = std::clamp(y, cell.y, cell.y + cell.height);
+    }
+    return SkPoint::Make(x, y);
 }
 
 std::size_t readPdfNumber(std::string_view &input, std::string_view prefix = {}) {
@@ -217,9 +229,8 @@ std::string escapedPdfUrl(std::string_view url) {
     return escaped;
 }
 
-std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document &document,
-                                           const PdfBookmarks &bookmarks) {
-    std::unordered_map<std::size_t, std::vector<PdfLinkRange>> ranges;
+PdfLinkRanges pdfLinkRanges(const Document &document, const PdfBookmarks &bookmarks) {
+    PdfLinkRanges ranges;
     for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
         std::size_t start = 0;
         for (const auto &run : document.paragraphs[i].runs) {
@@ -247,11 +258,15 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
             start = end;
         }
     }
-
-    std::vector<std::vector<PdfLink>> pages(layout.pageCount);
+    return ranges;
+}
+// The link rectangles on one page; its lines must have their caret stops (not released).
+std::vector<PdfLink> pdfLinks(const Layout &layout, std::size_t pageIndex,
+                              const PdfLinkRanges &ranges) {
+    std::vector<PdfLink> page;
     if (ranges.empty())
-        return pages;
-    for (const auto &line : layout.lines) {
+        return page;
+    for (const auto &line : layout.linesOnPages(pageIndex, pageIndex)) {
         const auto found = ranges.find(line.paragraph);
         if (found == ranges.end())
             continue;
@@ -263,7 +278,6 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
             if (!bounds.intersect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height)))
                 continue;
         }
-        auto &page = pages[line.page];
         for (std::size_t i = 1; i < line.caretStops.size(); ++i) {
             const auto [a, x1] = line.caretStops[i - 1];
             const auto [b, x2] = line.caretStops[i];
@@ -288,15 +302,19 @@ std::vector<std::vector<PdfLink>> pdfLinks(const Layout &layout, const Document 
             page.push_back({box, target->target});
         }
     }
-    return pages;
+    return page;
 }
 
-std::string renderPdf(const Layout &layout, const Document *document, const std::string &creator) {
-    PageRenderer renderer;
-    renderer.synchronize(layout);
+// `restore`, when given, prepares a page with released lines before it is drawn, and
+// `release` releases it again afterwards.
+std::string renderPdf(const Layout &layout, const Document *document, const std::string &creator,
+                      const std::function<void(std::size_t)> &restore = {},
+                      const std::function<void(std::size_t)> &release = {}) {
+    // Each page is drawn once, so its picture need not be kept after the next is drawn.
+    PageRenderer renderer(restore ? 0 : defaultPictureBudget);
+    renderer.synchronize(layout, !restore);
     const auto bookmarks = document ? pdfBookmarks(layout, *document) : PdfBookmarks{};
-    const auto links = document ? pdfLinks(layout, *document, bookmarks)
-                                : std::vector<std::vector<PdfLink>>{};
+    const auto links = document ? pdfLinkRanges(*document, bookmarks) : PdfLinkRanges{};
     SkDynamicMemoryWStream stream;
     SkPDF::Metadata metadata;
     metadata.fCreator = SkString(creator.c_str());
@@ -314,12 +332,16 @@ std::string renderPdf(const Layout &layout, const Document *document, const std:
     for (std::size_t page = 0; page < layout.pageCount; ++page) {
         auto *canvas = pdf->beginPage(static_cast<float>(layout.pageStyle(page).width),
                                       static_cast<float>(layout.pageStyle(page).height));
+        const bool released = restore && layout.released(page, page);
+        if (released)
+            restore(page);
         renderer.drawPage(*canvas, layout, page);
         if (!bookmarks.pages.empty())
             for (const auto &bookmark : bookmarks.pages[page])
-                SkAnnotateNamedDestination(canvas, bookmark.point, bookmark.name.get());
+                SkAnnotateNamedDestination(canvas, bookmarkPoint(layout, bookmark),
+                                           bookmark.name.get());
         if (!links.empty()) {
-            for (const auto &link : links[page]) {
+            for (const auto &link : pdfLinks(layout, page, links)) {
                 if (link.target.named)
                     SkAnnotateLinkToDestination(canvas, link.rectangle, link.target.data.get());
                 else
@@ -327,6 +349,8 @@ std::string renderPdf(const Layout &layout, const Document *document, const std:
             }
         }
         pdf->endPage();
+        if (released)
+            release(page);
     }
     pdf->close();
     const auto bytes = stream.detachAsData();
@@ -342,6 +366,17 @@ std::string renderPdf(const Layout &layout, const std::string &creator) {
 
 std::string renderPdf(const Layout &layout, const Document &document, const std::string &creator) {
     return renderPdf(layout, &document, creator);
+}
+
+std::string renderPdf(LayoutEngine &engine, const Document &document, Layout &layout,
+                      const std::string &creator) {
+    return renderPdf(
+        layout, &document, creator,
+        [&](std::size_t page) {
+            if (!engine.restore(document, layout, page, page))
+                throw std::runtime_error("The layout is not the document's: compose it again");
+        },
+        [&](std::size_t page) { LayoutEngine::release(layout, page, page); });
 }
 
 std::string renderPagePng(const Layout &layout, std::size_t page, double dpi) {
