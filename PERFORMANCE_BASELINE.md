@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## Printing and PDF export without every page's glyphs (2026-12-06, 0.6.24)
+
+Export and print restore one page at a time from the shown layout instead of composing
+the document again with every glyph. Committed memory during export peaked at 205–209
+instead of 329–330 MiB at 1,067 pages and 429–443 instead of 1,063 MiB at 5,334; at 10,000
+pages 675–686 instead of 1,290–1,765 MiB stays committed afterwards. Export time is
+unchanged (`wordforge_desktop_benchmark --pdf N`). See
+`docs/evidence/2026-12-06-released-print-and-export.md`.
+
 ## Recovery snapshots off the interface thread (2026-12-05, 0.6.24)
 
 The periodic recovery snapshot is serialized and written on a worker thread. The timer's

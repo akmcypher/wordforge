@@ -58,6 +58,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   `.wfg` and get recovery snapshots: they are written as a package, with XML up to 64 MiB.
   Shorter documents are written exactly as before. See
   `docs/evidence/2026-12-06-long-native-documents.md`.
+- Printing and PDF export restore and release one page at a time from the shown layout,
+  and the table of contents composes without glyphs. Exporting 5,334 pages now peaks at
+  429–443 MiB instead of 1,063, in the same 16 s; the PDF is unchanged byte for byte. See
+  `docs/evidence/2026-12-06-released-print-and-export.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 
