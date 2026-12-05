@@ -782,10 +782,16 @@ bool PageView::insertFootnote(const std::u16string &text, bool endnote) {
     return change([&](Editor &candidate) { candidate.insertFootnote(text, endnote); });
 }
 namespace {
+// A full composition that keeps no line's glyphs (each page is restored when it is drawn),
+// for printing, exporting and finding pages.
+ComposeLimit withoutGlyphs() {
+    return {std::numeric_limits<std::size_t>::max(), {}, 0,
+            [](std::size_t, std::size_t) { return false; }};
+}
 // Each paragraph's first page (1-based), from a layout of `document`.
 Editor::PageOf pagesOf(Shaper &shaper, const Document &document) {
     LayoutEngine scratch(shaper);
-    const auto layout = scratch.compose(document);
+    const auto layout = scratch.compose(document, withoutGlyphs());
     std::vector<std::size_t> pages(document.paragraphs.size(), 0);
     for (const auto &line : layout.lines)
         if (line.paragraph < pages.size() && !pages[line.paragraph])
@@ -1630,10 +1636,19 @@ void PageView::configurePrinter(QPrinter &printer) const {
                                       landscape ? QPageLayout::Landscape : QPageLayout::Portrait,
                                       QMarginsF(0, 0, 0, 0), QPageLayout::Point));
 }
+Layout &PageView::committedLayout(Layout &composed) {
+    auto &engine = this->engine(); // stops background pagination, which may move the layout
+    if (preedit_.isEmpty() && layout_.complete)
+        return layout_;
+    composed = engine.compose(editor_.document, withoutGlyphs());
+    return composed;
+}
 void PageView::print(QPrinter &printer) {
-    const auto committed = engine().compose(editor_.document);
-    PageRenderer renderer;
-    renderer.synchronize(committed);
+    // Released pages are restored, drawn once and released again, one at a time.
+    Layout composed;
+    auto &committed = committedLayout(composed);
+    PageRenderer renderer(0);
+    renderer.synchronize(committed, false);
     const auto count = static_cast<int>(committed.pageCount);
     int first = 1, last = count;
     if (printer.printRange() == QPrinter::PageRange && printer.fromPage() > 0) {
@@ -1675,7 +1690,13 @@ void PageView::print(QPrinter &printer) {
         if (!surface)
             throw std::runtime_error("Could not prepare the page for printing");
         surface->getCanvas()->scale(static_cast<float>(dpi / 72), static_cast<float>(dpi / 72));
-        renderer.drawPage(*surface->getCanvas(), committed, static_cast<std::size_t>(page - 1));
+        const auto index = static_cast<std::size_t>(page - 1);
+        const bool released = committed.released(index, index);
+        if (released && !engine().restore(editor_.document, committed, index, index))
+            throw std::runtime_error("The page could not be prepared for printing");
+        renderer.drawPage(*surface->getCanvas(), committed, index);
+        if (released)
+            LayoutEngine::release(committed, index, index);
         painter.drawImage(target, image);
     }
     if (!painter.end())
@@ -1683,7 +1704,8 @@ void PageView::print(QPrinter &printer) {
 }
 void PageView::exportPdf(const QString &path) {
     // Export the committed scene; preedit text never enters persisted files.
-    const auto bytes = renderPdf(engine().compose(editor_.document), editor_.document);
+    Layout composed;
+    const auto bytes = renderPdf(engine(), editor_.document, committedLayout(composed));
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=

@@ -294,6 +294,11 @@ class PageView : public QAbstractScrollArea {
     // caret or a click uses them. Pages restored this way are released again, oldest first,
     // beyond restoredLimit (unless in view).
     void restorePages(std::size_t first, std::size_t last);
+    // The document's complete layout for printing and exporting: the shown one when it is
+    // complete and has no input-method text, otherwise a full composition into `composed`
+    // that keeps no glyphs. Either way, pages with released lines must be restored to be
+    // drawn.
+    Layout &committedLayout(Layout &composed);
     void restoreSelection();
     std::deque<std::size_t> restored_;
     static constexpr std::size_t restoredLimit = 48;

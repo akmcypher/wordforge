@@ -7,6 +7,7 @@
 #include "core/formats/document_file.hpp"
 #include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
+#include "core/rendering/page_export.hpp"
 #include <QAction>
 #include <QTimer>
 #include <QMessageBox>
@@ -1842,6 +1843,56 @@ class DesktopTest : public QObject {
 
         // Closing while a file opens waits for it.
         window.openFileInBackground(longFile);
+    }
+    void longDocumentsArePrintedAndExportedFromTheShownLayout() {
+        // About 100 pages, most of them released once paginated. Exporting and printing
+        // restore each page in the shown layout to draw it and release it again, without
+        // composing the document again.
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 3000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph of a long document printed and exported.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(document);
+        window.show();
+        QTRY_VERIFY_WITH_TIMEOUT(view->layout().complete, 60000);
+        const auto pages = view->layout().pageCount;
+        QVERIFY(pages > 50);
+        std::vector<bool> released(pages);
+        for (std::size_t page = 0; page < pages; ++page)
+            released[page] = view->layout().released(page, page);
+        QVERIFY(released[pages - 1]);
+        const auto generation = view->layout().generation;
+
+        QTemporaryDir directory;
+        const auto path = directory.filePath("long.pdf");
+        view->exportPdf(path);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto bytes = file.readAll().toStdString();
+        wf::Shaper shaper(wf::systemFontFiles());
+        wf::LayoutEngine engine(shaper);
+        QVERIFY(bytes == wf::renderPdf(engine.compose(view->document()), view->document()));
+
+        QPrinter printer(QPrinter::HighResolution);
+        view->configurePrinter(printer);
+        printer.setOutputFormat(QPrinter::PdfFormat);
+        printer.setOutputFileName(directory.filePath("printed.pdf"));
+        printer.setPrintRange(QPrinter::PageRange);
+        printer.setFromTo(static_cast<int>(pages) - 1, static_cast<int>(pages));
+        view->print(printer);
+        QVERIFY(QFileInfo(directory.filePath("printed.pdf")).size() > 0);
+
+        // The shown layout is the same one, with the same pages released.
+        QCOMPARE(view->layout().generation, generation);
+        for (std::size_t page = 0; page < pages; ++page)
+            QCOMPARE(view->layout().released(page, page), bool(released[page]));
+        view->insertText("Still editable ");
+        QVERIFY(view->document().paragraphs[0].text().starts_with(u"Still editable A paragraph"));
     }
     void printingWritesEveryPageOrTheChosenRange() {
         wf::MainWindow window;
