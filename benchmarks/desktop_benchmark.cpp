@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         // The periodic recovery snapshot of an unsaved document: how long the timer's
-        // handler takes, and the longest event-loop pass in the next two seconds.
+        // handler takes, and how long until its result is shown.
         wf::Document document;
         document.paragraphs.clear();
         for (int i = 0; i < paragraphs; ++i) {
@@ -139,22 +139,26 @@ int main(int argc, char **argv) {
         auto *timer = window.findChild<QTimer *>("recoveryTimer");
         if (!timer)
             return 1;
+        // The timer may have fired by itself while paginating.
+        while (window.savingRecovery())
+            QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+        window.statusBar()->clearMessage();
         QElapsedTimer handler;
         handler.start();
         QMetaObject::invokeMethod(timer, "timeout");
         const auto handlerMs = handler.nsecsElapsed() / 1e6;
+        // Then every event-loop pass until the snapshot's result is shown (at most 60 s).
         double longest = handlerMs;
-        QElapsedTimer window2;
-        window2.start();
-        while (window2.elapsed() < 2000) {
+        while (window.statusBar()->currentMessage().isEmpty() && handler.elapsed() < 60000) {
             QElapsedTimer pass;
             pass.start();
             QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
             longest = std::max(longest, pass.nsecsElapsed() / 1e6);
         }
-        std::printf("paragraphs,pages,snapshot_handler_ms,longest_pass_ms,status\n"
-                    "%d,%zu,%.2f,%.2f,%s\n",
-                    paragraphs, view->layout().pageCount, handlerMs, longest,
+        const auto snapshotMs = handler.nsecsElapsed() / 1e6;
+        std::printf("paragraphs,pages,snapshot_handler_ms,longest_pass_ms,snapshot_ms,status\n"
+                    "%d,%zu,%.2f,%.2f,%.0f,%s\n",
+                    paragraphs, view->layout().pageCount, handlerMs, longest, snapshotMs,
                     qPrintable(window.statusBar()->currentMessage()));
         return 0;
     }
