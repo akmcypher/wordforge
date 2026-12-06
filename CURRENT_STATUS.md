@@ -66,6 +66,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   marker. Committed memory after paginating 5,334 pages fell from 408 to 391 MiB. The
   document model now dominates what remains. See
   `docs/evidence/2026-12-06-compact-lines.md`.
+- Spelling results are kept to 4 MiB, dropping the least recently shown paragraphs. The
+  renderer reads pictures' PNG bytes from the document instead of copying them: with 40
+  pictures, renderer memory fell from 82–87 to 32 MiB. See
+  `docs/evidence/2026-12-06-cache-bounds.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 

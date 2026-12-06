@@ -1,5 +1,12 @@
 # Performance evidence register
 
+## Spelling and picture cache bounds (2026-12-06, 0.6.24)
+
+Spelling results are kept to 4 MiB. The renderer no longer copies pictures' PNG bytes:
+with 40 distinct pictures (48 MiB of PNG), its committed memory fell from 82–87 to 32 MiB,
+which is Skia's decoded-pixel cache at its limit. See
+`docs/evidence/2026-12-06-cache-bounds.md`.
+
 ## Compact line records (2026-12-06, 0.6.24)
 
 A line record is 184 instead of 280 bytes. Committed memory after pagination fell from
