@@ -45,7 +45,18 @@ TEST(Editor, ValidatedDocumentsAreAdoptedAsResetWouldAdoptThem) {
     const ValidatedDocument validated(document);
     EXPECT_EQ(validated.document().images.size(), 1u);
     viaValidated.reset(validated);
-    EXPECT_EQ(viaValidated.document.paragraphs, viaDocument.document.paragraphs);
+    // Each validated document's paragraphs get a revision of their own, which no editor
+    // gives (layout and other caches keyed by revision never take them for others), and
+    // otherwise they are the same.
+    const auto revision = viaValidated.document.paragraphs[0].revision;
+    EXPECT_NE(revision, viaDocument.document.paragraphs[0].revision);
+    EXPECT_GT(revision, source.document.revision + 1000000);
+    auto left = viaValidated.document.paragraphs, right = viaDocument.document.paragraphs;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        EXPECT_EQ(left[i].revision, revision);
+        left.edit(i).revision = right.edit(i).revision = 0;
+    }
+    EXPECT_EQ(left, right);
     EXPECT_EQ(viaValidated.document.images.size(), 1u);
     EXPECT_EQ(viaValidated.typingStyle, viaDocument.typingStyle);
     EXPECT_FALSE(viaValidated.undo());

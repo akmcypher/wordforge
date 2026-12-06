@@ -1,4 +1,6 @@
 #include "core/document/document.hpp"
+#include <atomic>
+#include <limits>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -844,11 +846,8 @@ void Editor::restore(State state, bool preserveAllocator) {
     typingStyle = std::move(state.typingStyle);
     document.revision = ++serial_;
     // Undo and redo bring back paragraphs exactly as they were at their revisions, so those
-    // keep them (and layout reuses what is unchanged). A new document's paragraphs are
-    // stamped afresh: their revisions came from elsewhere.
-    if (!preserveAllocator)
-        for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
-            document.paragraphs.edit(i).revision = serial_;
+    // keep them (and layout reuses what is unchanged). A new document's paragraphs were
+    // stamped afresh when it was validated (see ValidatedDocument).
 }
 void Editor::replace(const std::u16string &input) {
     // Typing in a control showing its placeholder replaces the placeholder. Typed at the edge
@@ -1456,9 +1455,17 @@ bool Editor::redo() {
     restore(std::move(next));
     return true;
 }
+namespace {
+// Revisions for validated documents: process-wide, counted down from the top of the range,
+// so they never meet an editor's own (counted up from zero, one per edit).
+std::atomic<std::uint64_t> validatedRevisions{std::numeric_limits<std::uint64_t>::max()};
+} // namespace
 ValidatedDocument::ValidatedDocument(Document d) : document_(std::move(d)) {
     document_.pruneUnusedImages();
     validateDocument(document_);
+    const auto revision = validatedRevisions.fetch_sub(1);
+    for (std::size_t i = 0; i < document_.paragraphs.size(); ++i)
+        document_.paragraphs.edit(i).revision = revision;
 }
 void Editor::reset(Document d) {
     if (inTransaction_)

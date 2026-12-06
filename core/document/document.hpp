@@ -840,8 +840,11 @@ struct ChangeSet {
 };
 
 // A document pruned of unreferenced images, notes and revisions and then validated, so an
-// editor can adopt it without validating it again. Preparing one is linear in the document
-// and touches nothing shared, so it can run on any thread.
+// editor can adopt it without validating it again. Its paragraphs get one fresh revision,
+// which no editor has given and no other validated document has (their revisions came
+// from elsewhere, so layout and other caches keyed by them must not take them for
+// paragraphs they have seen). Preparing one is linear in the document and touches nothing
+// shared, so it can run on any thread.
 class ValidatedDocument {
   public:
     explicit ValidatedDocument(Document);
