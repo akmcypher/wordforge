@@ -36,7 +36,9 @@ class PageView : public QAbstractScrollArea {
         return layout_;
     }
     void setDocument(Document);
-    void setDocument(ValidatedDocument);
+    // `prepared`, when given, is LayoutEngine::prepare's result for the document, made
+    // ahead so the first screen is composed without deriving it.
+    void setDocument(ValidatedDocument, LayoutEngine::Prepared prepared = {});
     // What the document's protection allows, for the status bar; empty when unprotected.
     QString protectionSummary() const;
     void insertText(const QString &);
@@ -167,6 +169,10 @@ class PageView : public QAbstractScrollArea {
     void setSpellingBudget(std::size_t bytes) {
         spellingBudget_ = bytes;
     }
+    // Whether the latest document set took over layout inputs prepared with it.
+    bool tookPreparedLayout() const {
+        return tookPreparedLayout_;
+    }
     std::size_t spellingBytes() const {
         return spellingBytes_;
     }
@@ -271,6 +277,7 @@ class PageView : public QAbstractScrollArea {
     };
     mutable std::unordered_map<std::uint64_t, SpellingCache> spelling_;
     mutable std::size_t spellingBytes_ = 0;
+    bool tookPreparedLayout_ = false;
     mutable std::uint64_t spellingUses_ = 0;
     std::size_t spellingBudget_ = defaultSpellingBudget;
     // Drops the least recently shown misspellings, except paragraph `keep`'s, until at most

@@ -514,14 +514,17 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
 void PageView::setDocument(Document d) {
     setDocument(ValidatedDocument(std::move(d)));
 }
-void PageView::setDocument(ValidatedDocument d) {
+void PageView::setDocument(ValidatedDocument d, LayoutEngine::Prepared prepared) {
     Editor candidate = editor_;
     candidate.reset(std::move(d));
     try {
         // The first screen of pages; the rest is composed between events.
         const auto screen = static_cast<std::size_t>(
             viewport()->height() / std::max(1.0, candidate.document.page.height * scale()));
-        auto nextLayout = engine().compose(candidate.document, viewLimit(candidate, screen + 1));
+        auto &engine = this->engine();
+        engine.adopt(std::move(prepared));
+        auto nextLayout = engine.compose(candidate.document, viewLimit(candidate, screen + 1));
+        tookPreparedLayout_ = engine.tookPrepared();
         renderer_.synchronize(nextLayout);
         invalidateScene();
         editor_ = std::move(candidate);

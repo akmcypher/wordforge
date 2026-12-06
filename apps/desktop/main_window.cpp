@@ -212,6 +212,9 @@ bool MainWindow::confirmDiscard() {
 struct MainWindow::OpenedFile {
     const DocumentFormatInfo *format;
     ValidatedDocument document;
+    // What composing it derives from the document alone, prepared with it (on the worker
+    // thread when opening in the background), so the first screen is composed sooner.
+    LayoutEngine::Prepared layout;
     std::vector<std::string> warnings;
     std::optional<PlainTextFormat> textFormat;
 };
@@ -276,7 +279,7 @@ void MainWindow::adopt(const QString &path, OpenedFile &&opened) {
         if (response != QMessageBox::Open)
             return;
     }
-    view_->setDocument(std::move(opened.document));
+    view_->setDocument(std::move(opened.document), std::move(opened.layout));
     textFormat_ = std::move(opened.textFormat);
     const bool copy = opened.format->opensAsCopy || !opened.warnings.empty();
     path_ = copy ? QString{} : path;
@@ -298,7 +301,9 @@ MainWindow::OpenedFile MainWindow::readForOpening(const QString &path,
         throw std::runtime_error("Document exceeds the current 16 MiB file limit");
     const auto bytes = file.readAll();
     auto imported = readDocumentFile(format->format, bytes.toStdString(), pictureToPng, textEncoding);
-    return {format, ValidatedDocument(std::move(imported.document)), std::move(imported.warnings),
+    ValidatedDocument document(std::move(imported.document));
+    auto layout = LayoutEngine::prepare(document.document());
+    return {format, std::move(document), std::move(layout), std::move(imported.warnings),
             std::move(imported.textFormat)};
 }
 void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {

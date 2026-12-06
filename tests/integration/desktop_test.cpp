@@ -1803,12 +1803,15 @@ class DesktopTest : public QObject {
         QCOMPARE(window.statusBar()->currentMessage(), QString("Opening long.wfg…"));
         QTRY_VERIFY(!window.opening());
         QCOMPARE(view->document().paragraphs.size(), std::size_t(4000));
+        // Its first screen was composed from layout inputs prepared on the worker.
+        QVERIFY(view->tookPreparedLayout());
         QVERIFY2(window.windowTitle().startsWith("long.wfg — "), qPrintable(window.windowTitle()));
         QVERIFY(window.statusBar()->currentMessage().isEmpty());
         QVERIFY(shown.isEmpty());
 
         // A file that cannot be opened leaves the document as it was and says why.
         view->setDocument({});
+        QVERIFY(!view->tookPreparedLayout());
         view->insertText("Kept");
         window.openFileInBackground(broken);
         QTRY_VERIFY(!window.opening());
