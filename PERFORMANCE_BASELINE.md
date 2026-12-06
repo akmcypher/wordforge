@@ -1,5 +1,12 @@
 # Performance evidence register
 
+## Compact line records (2026-12-06, 0.6.24)
+
+A line record is 184 instead of 280 bytes. Committed memory after pagination fell from
+408 to 391 MiB at 5,334 pages and from 647–654 to 623 MiB at 10,000; export and pagination
+time are unchanged (`wordforge_desktop_benchmark --pdf N`). See
+`docs/evidence/2026-12-06-compact-lines.md`.
+
 ## Printing and PDF export without every page's glyphs (2026-12-06, 0.6.24)
 
 Export and print restore one page at a time from the shown layout instead of composing

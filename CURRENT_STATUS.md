@@ -62,6 +62,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   and the table of contents composes without glyphs. Exporting 5,334 pages now peaks at
   429–443 MiB instead of 1,063, in the same 16 s; the PDF is unchanged byte for byte. See
   `docs/evidence/2026-12-06-released-print-and-export.md`.
+- Line records are 184 instead of 280 bytes: a list paragraph's lines share its label and
+  marker. Committed memory after paginating 5,334 pages fell from 408 to 391 MiB. The
+  document model now dominates what remains. See
+  `docs/evidence/2026-12-06-compact-lines.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 
