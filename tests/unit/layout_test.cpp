@@ -541,14 +541,14 @@ TEST(Layout, NumberingRenumbersAfterInsertionAndMarkerDoesNotBecomeEditableText)
     e.formatParagraph([](auto &p) { p.list = ListKind::Decimal; });
     auto layout = engine.compose(e.document);
     ASSERT_EQ(layout.lines.size(), 2u);
-    EXPECT_EQ(layout.lines[0].markerText, u"1.");
-    EXPECT_EQ(layout.lines[1].markerText, u"2.");
+    EXPECT_EQ(layout.lines[0].markerText(), u"1.");
+    EXPECT_EQ(layout.lines[1].markerText(), u"2.");
     EXPECT_EQ(e.document.text(), u"one\ntwo");
     e.selection = {{0, 0}, {0, 0}};
     e.insertParagraphBreak();
     layout = engine.compose(e.document);
     ASSERT_EQ(layout.lines.size(), 3u);
-    EXPECT_EQ(layout.lines[2].markerText, u"3.");
+    EXPECT_EQ(layout.lines[2].markerText(), u"3.");
 }
 TEST(Layout, AppliesIndentSpacingAndExplicitPageBreaks) {
     Shaper shaper(systemFontFiles());
@@ -698,8 +698,8 @@ TEST(Layout, NumberedListsInsideCellsRestartAtOnePerCell) {
     auto layout = engine.compose(e.document);
     std::vector<std::u16string> markers;
     for (const auto &line : layout.lines)
-        if (!line.markerText.empty())
-            markers.push_back(line.markerText);
+        if (!line.markerText().empty())
+            markers.push_back(line.markerText());
     ASSERT_EQ(markers.size(), 3);
     EXPECT_EQ(markers[0], u"1.");
     EXPECT_EQ(markers[1], u"2.");
@@ -1353,9 +1353,9 @@ TEST(Lists, LayoutShowsEachLevelsLabel) {
     });
     auto layout = engine.compose(e.document);
     ASSERT_EQ(layout.lines.size(), 3u);
-    EXPECT_EQ(layout.lines[0].markerText, u"1.");
-    EXPECT_EQ(layout.lines[1].markerText, u"a.");
-    EXPECT_EQ(layout.lines[2].markerText, u"2.");
+    EXPECT_EQ(layout.lines[0].markerText(), u"1.");
+    EXPECT_EQ(layout.lines[1].markerText(), u"a.");
+    EXPECT_EQ(layout.lines[2].markerText(), u"2.");
     EXPECT_GT(layout.lines[1].markerX, layout.lines[0].markerX);
     ListDefinition list{e.document.allocateId(), {}};
     list.levels[0] = {NumberFormat::Decimal, u"Step %1:", 1};
@@ -1364,9 +1364,9 @@ TEST(Lists, LayoutShowsEachLevelsLabel) {
     e.selection = {{0, 0}, {2, 1}};
     e.formatParagraph([&](auto &p) { p.listId = list.id; });
     layout = engine.compose(e.document);
-    EXPECT_EQ(layout.lines[0].markerText, u"Step 1:");
-    EXPECT_EQ(layout.lines[1].markerText, u"1.1");
-    EXPECT_EQ(layout.lines[2].markerText, u"Step 2:");
+    EXPECT_EQ(layout.lines[0].markerText(), u"Step 1:");
+    EXPECT_EQ(layout.lines[1].markerText(), u"1.1");
+    EXPECT_EQ(layout.lines[2].markerText(), u"Step 2:");
 }
 TEST(CellBorders, EditingMovesThemWithTheirCellsAndTheTableBorderReplacesThem) {
     Editor e;

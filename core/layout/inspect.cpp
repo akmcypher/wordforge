@@ -111,7 +111,7 @@ void runs(Json &json, const Line &line) {
         }
         json.out << '}';
     };
-    for (const auto &run : line.marker.runs)
+    for (const auto &run : line.marker().runs)
         emit(run, line.markerX, true);
     for (const auto &run : line.shaped.runs)
         emit(run, line.x, false);
@@ -145,9 +145,9 @@ void lineFields(Json &json, const Line &line) {
     json.out << line.start << ',';
     json.key("end");
     json.out << line.end << ',';
-    if (!line.markerText.empty()) {
+    if (!line.markerText().empty()) {
         json.key("marker");
-        json.string(utf8(line.markerText));
+        json.string(utf8(line.markerText()));
         json.out << ',';
     }
     json.key("runs");

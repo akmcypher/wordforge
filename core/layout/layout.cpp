@@ -68,7 +68,8 @@ void justify(ShapedLine &line, const std::u16string &text, std::size_t end, doub
 // Drops a line's glyphs and caret stops, keeping its geometry (see Line::released).
 void releaseLine(Line &line) {
     std::vector<GlyphRun>().swap(line.shaped.runs);
-    std::vector<GlyphRun>().swap(line.marker.runs);
+    if (line.listLabel && line.listLabel->released)
+        line.listLabel = line.listLabel->released;
     std::vector<CaretStop>().swap(line.caretStops);
     line.released = true;
 }
@@ -195,9 +196,14 @@ std::size_t approximateBytes(const ShapedLine &shaped) {
 std::size_t approximateBytes(const std::vector<Line> &lines) {
     std::size_t bytes = lines.capacity() * sizeof(Line);
     for (const auto &line : lines)
-        bytes += approximateBytes(line.shaped) + approximateBytes(line.marker) +
-                 line.markerText.capacity() * sizeof(char16_t) +
+        bytes += approximateBytes(line.shaped) +
                  line.caretStops.capacity() * sizeof(line.caretStops.front());
+    // The lines of one measurement share a label.
+    if (!lines.empty() && lines.front().listLabel) {
+        const auto &label = *lines.front().listLabel;
+        bytes += 2 * sizeof(LineLabel) + 2 * label.text.capacity() * sizeof(char16_t) +
+                 approximateBytes(label.marker);
+    }
     return bytes;
 }
 } // namespace
@@ -248,6 +254,7 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
         const auto paragraphBoundaries = paragraph.boundaries();
         std::u16string markerText;
         ShapedLine marker;
+        std::shared_ptr<const LineLabel> listLabel;
         if (paragraph.list != ListKind::None && !label.empty()) {
             markerText = label;
             Paragraph label;
@@ -259,6 +266,13 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
             style.spacing = 0;
             label.runs = {{markerText, style}};
             marker = shaper_.shape(label, 0, markerText.size());
+        }
+        if (!label.empty()) {
+            auto shared = std::make_shared<LineLabel>(LineLabel{label, marker, {}});
+            if (!marker.runs.empty())
+                shared->released = std::make_shared<const LineLabel>(LineLabel{
+                    label, ShapedLine{{}, marker.width, marker.ascent, marker.descent}, {}});
+            listLabel = std::move(shared);
         }
         const double markerWidth = markerText.empty() ? 0 : std::max(18.0, marker.width + 4);
         // A list's first-line indent moves its bullet or number (and the text after it);
@@ -371,15 +385,14 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
                       : paragraph.alignment == Alignment::Right                   ? remaining
                                                                                   : 0);
             if (start == 0 && !markerText.empty()) {
-                line.markerText = markerText;
-                line.marker = std::move(marker);
-                line.markerX = markerLeft + markerWidth - 4 - line.marker.width;
+                line.marked = true;
+                line.markerX = markerLeft + markerWidth - 4 - marker.width;
             }
+            line.listLabel = listLabel;
             line.measuredWidth = width;
-            line.measuredFrom = from;
-            line.firstNote = firstNote;
-            line.firstEndnote = firstEndnote;
-            line.label = label;
+            line.measuredFrom = static_cast<std::uint32_t>(from);
+            line.firstNote = static_cast<std::uint32_t>(firstNote);
+            line.firstEndnote = static_cast<std::uint32_t>(firstEndnote);
             stops(line, paragraphBoundaries);
             lines.push_back(std::move(line));
             start = fit;
@@ -1955,7 +1968,7 @@ bool LayoutEngine::restore(const Document &document, Layout &layout, std::size_t
         // The same measurement the composition placed (cached, or measured again: equal
         // inputs measure equal lines). Placing it moved only its x, baseline and page.
         const auto &lines = measure(document.paragraphs[line.paragraph], line.measuredWidth,
-                                    line.label, line.firstNote, line.firstEndnote,
+                                    line.label(), line.firstNote, line.firstEndnote,
                                     line.measuredFrom, measured);
         const auto match = std::find_if(lines.begin(), lines.end(),
                                         [&](const Line &m) { return m.start == line.start; });
@@ -1964,13 +1977,25 @@ bool LayoutEngine::restore(const Document &document, Layout &layout, std::size_t
             return false;
         auto &restored = layout.lines.edit(i);
         restored.shaped.runs = match->shaped.runs;
-        restored.marker.runs = match->marker.runs;
+        restored.listLabel = match->listLabel;
         restored.caretStops = match->caretStops;
         restored.released = false;
     }
     if (cacheBytes_ > budget_ + budget_ / 4)
         trimCache(budget_ - budget_ / 4);
     return true;
+}
+const ShapedLine &Line::marker() const {
+    static const ShapedLine none;
+    return marked && listLabel ? listLabel->marker : none;
+}
+const std::u16string &Line::markerText() const {
+    static const std::u16string none;
+    return marked && listLabel ? listLabel->text : none;
+}
+const std::u16string &Line::label() const {
+    static const std::u16string none;
+    return listLabel ? listLabel->text : none;
 }
 std::vector<Line> Layout::furniture() const {
     // Notes and bands are each in page order; on a page the notes come first.

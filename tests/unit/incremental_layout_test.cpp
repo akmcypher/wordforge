@@ -26,7 +26,7 @@ void expectSameLine(const Line &a, const Line &b, const char *what, std::size_t 
     EXPECT_DOUBLE_EQ(a.height, b.height);
     EXPECT_DOUBLE_EQ(a.shaped.width, b.shaped.width);
     EXPECT_EQ(a.shaped.runs.size(), b.shaped.runs.size());
-    EXPECT_EQ(a.markerText, b.markerText);
+    EXPECT_EQ(a.markerText(), b.markerText());
     EXPECT_DOUBLE_EQ(a.markerX, b.markerX);
 }
 // Every observable part of two layouts matches.
@@ -425,7 +425,7 @@ TEST(IncrementalLayout, ForeignOrStaleLayoutFallsBackToFullComposition) {
 TEST(IncrementalLayout, OverlappedSpacingChangesMatchFreshComposition) {
     Session s(longDocument(60));
     s.edit([&](Editor &e) {
-        e.selection = {{0, 0}, {59, 0}};
+        e.selection = {{0, 0}, {59, 1}};
         e.formatParagraph([](auto &p) { p.spaceBefore = 12; p.spaceAfter = 8; });
     });
     for (const auto at : {0u, 10u, 30u}) {
@@ -894,7 +894,7 @@ void expectSameGlyphs(const Layout &a, const Layout &b) {
         SCOPED_TRACE(testing::Message() << "line " << i);
         const auto &x = a.lines[i], &y = b.lines[i];
         EXPECT_EQ(x.released, y.released);
-        for (const auto &[p, q] : {std::pair{&x.shaped, &y.shaped}, std::pair{&x.marker, &y.marker}}) {
+        for (const auto &[p, q] : {std::pair{&x.shaped, &y.shaped}, std::pair{&x.marker(), &y.marker()}}) {
             ASSERT_EQ(p->runs.size(), q->runs.size());
             for (std::size_t r = 0; r < p->runs.size(); ++r) {
                 const auto &s = p->runs[r], &t = q->runs[r];
@@ -1005,4 +1005,55 @@ TEST(BoundedLayout, EditsAndSlicesKeepReleasedLinesRestorable) {
     other.replace(u"a different first paragraph that wraps onto more lines than before, and "
                   u"then some more words so that it certainly does ");
     EXPECT_FALSE(engine.restore(other.document, layout, 0, 0));
+}
+// A long document has a line record per line, so lines keep only numbers inline: a list
+// paragraph's lines share one label, only the first shows its marker, and a released line's
+// marker keeps its size but no glyphs.
+TEST(BoundedLayout, LinesShareListLabelsAndReleaseMarkerGlyphs) {
+    // 184 bytes on 64-bit builds; 280 before the list label was shared.
+    EXPECT_LE(sizeof(Line), 184u);
+    Editor e;
+    std::u16string text;
+    for (int i = 0; i < 60; ++i)
+        text += u"A numbered item long enough to wrap over several lines of the page, so that "
+                u"each item has more than one line sharing the same list label and marker.\n";
+    e.replace(text + u"Plain");
+    e.selection = {{0, 0}, {59, 1}};
+    e.formatParagraph([](ParagraphFormat &p) { p.list = ListKind::Decimal; });
+    LayoutEngine reference(sharedShaper()), engine(sharedShaper());
+    const auto full = reference.compose(e.document);
+    ASSERT_GT(full.pageCount, 2u);
+    auto layout = engine.compose(e.document, keeping([](std::size_t page, std::size_t) {
+                                     return page == 0;
+                                 }));
+    std::size_t marked = 0;
+    for (std::size_t i = 0; i < full.lines.size(); ++i) {
+        SCOPED_TRACE(testing::Message() << "line " << i);
+        const auto &line = full.lines[i], &compact = layout.lines[i];
+        if (line.paragraph == 60) {
+            EXPECT_FALSE(line.listLabel);
+            EXPECT_TRUE(line.label().empty());
+            continue;
+        }
+        ASSERT_TRUE(line.listLabel);
+        const auto number = std::to_string(line.paragraph + 1) + ".";
+        EXPECT_EQ(line.label(), std::u16string(number.begin(), number.end()));
+        EXPECT_EQ(line.marked, line.start == 0);
+        EXPECT_EQ(line.markerText(), line.marked ? line.label() : std::u16string());
+        EXPECT_EQ(line.marker().runs.empty(), !line.marked);
+        marked += line.marked;
+        // The lines of a paragraph share its label rather than each holding a copy.
+        if (line.start != 0)
+            EXPECT_EQ(line.listLabel.get(), full.lines[i - 1].listLabel.get());
+        // Released, the marker keeps its text and size but not its glyphs.
+        EXPECT_EQ(compact.released, compact.page != 0);
+        EXPECT_EQ(compact.label(), line.label());
+        EXPECT_EQ(compact.markerText(), line.markerText());
+        EXPECT_EQ(compact.marker().width, line.marker().width);
+        EXPECT_EQ(compact.marker().runs.empty(), compact.released || !compact.marked);
+        EXPECT_EQ(compact.listLabel->marker.runs.empty(), compact.released);
+    }
+    EXPECT_EQ(marked, 60u);
+    ASSERT_TRUE(engine.restore(e.document, layout, 0, layout.pageCount - 1));
+    expectSameGlyphs(layout, full);
 }

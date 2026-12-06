@@ -2,6 +2,7 @@
 #include <array>
 #include "core/layout/chunked_vector.hpp"
 #include "core/typography/shaper.hpp"
+#include <memory>
 #include <unordered_map>
 namespace wf {
 constexpr std::size_t noBox = static_cast<std::size_t>(-1);
@@ -11,26 +12,41 @@ struct CaretStop {
     std::uint32_t offset = 0;
     float x = 0;
 };
+// A list paragraph's label ("1.", a bullet) and its marker as shaped. The lines of one
+// measurement share it.
+struct LineLabel {
+    std::u16string text;
+    ShapedLine marker;
+    // The same label with the marker's sizes but not its glyphs, for released lines; null
+    // when `marker` has no glyphs.
+    std::shared_ptr<const LineLabel> released;
+};
+// One laid-out line. Long documents have hundreds of thousands, so a line keeps only
+// numbers inline; a list paragraph's label is shared by its lines.
 struct Line {
     std::size_t paragraph = 0, start = 0, end = 0, page = 0;
     std::size_t box = noBox; // index into Layout::cells for table text
     double x = 0, baseline = 0, height = 0;
     ShapedLine shaped;
-    ShapedLine marker;
-    std::u16string markerText;
     double markerX = 0;
     std::vector<CaretStop> caretStops;
+    std::shared_ptr<const LineLabel> listLabel; // null outside list paragraphs
     // What the line was measured with, so that LayoutEngine::restore can measure it again:
-    // the width, the offset measuring started from, the first footnote and endnote numbers
-    // and the list label.
+    // the width, the offset measuring started from and the first footnote and endnote
+    // numbers (and listLabel's text).
     double measuredWidth = 0;
-    std::size_t measuredFrom = 0, firstNote = 1, firstEndnote = 1;
-    std::u16string label;
-    // Composed without its glyphs (see ComposeLimit::keep): `shaped` and `marker` keep
+    std::uint32_t measuredFrom = 0, firstNote = 1, firstEndnote = 1;
+    bool marked = false; // shows the list marker (a list paragraph's first line)
+    // Composed without its glyphs (see ComposeLimit::keep): `shaped` and the marker keep
     // their sizes but no runs, and there are no caret stops. Its place on the page, its
     // height and its text range are exact. Drawing, hit testing or a caret in it needs
     // LayoutEngine::restore first.
     bool released = false;
+    // The marker as shaped and its text; empty on lines that show none.
+    const ShapedLine &marker() const;
+    const std::u16string &markerText() const;
+    // The list label the line was measured with; empty outside lists.
+    const std::u16string &label() const;
 };
 struct CellRectangle {
     double x, y, width, height;

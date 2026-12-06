@@ -187,7 +187,7 @@ sk_sp<SkTextBlob> textBlob(const GlyphRun &run, const std::vector<SkGlyphID> &gl
     return builder.make();
 }
 template <class Callback> void paintRuns(const Line &line, Callback callback) {
-    for (const auto &run : line.marker.runs)
+    for (const auto &run : line.marker().runs)
         callback(run, line.markerX + run.x);
     for (const auto &run : line.shaped.runs)
         callback(run, line.x + run.x);
