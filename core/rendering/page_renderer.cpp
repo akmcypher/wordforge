@@ -354,7 +354,15 @@ struct PageRenderer::Impl {
             found != images.end() && found->second.resource == resource)
             return found->second.image;
         validateImageResource(*resource);
-        auto data = SkData::MakeWithCopy(resource->png.data(), resource->png.size());
+        // The codec reads the document's own PNG bytes, kept alive with the image, rather
+        // than a copy of them. Decoded pixels live in Skia's resource cache, which is
+        // bounded (resourceCacheBytes).
+        auto data = SkData::MakeWithProc(
+            resource->png.data(), resource->png.size(),
+            [](const void *, void *context) {
+                delete static_cast<std::shared_ptr<const ImageResource> *>(context);
+            },
+            new std::shared_ptr<const ImageResource>(resource));
         auto codec = SkPngDecoder::Decode(std::move(data), nullptr);
         if (!codec || codec->dimensions().width() != static_cast<int>(resource->pixelWidth) ||
             codec->dimensions().height() != static_cast<int>(resource->pixelHeight))

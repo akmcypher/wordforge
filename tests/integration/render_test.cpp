@@ -9,6 +9,11 @@
 #include <include/core/SkMilestone.h>
 #include <string>
 #include <include/core/SkSurface.h>
+#include <include/core/SkBitmap.h>
+#include <include/core/SkGraphics.h>
+#include <include/core/SkStream.h>
+#include <include/encode/SkPngEncoder.h>
+#include <vector>
 using namespace wf;
 // Every platform builds the tested Skia (docs/compat/skia-matrix.md); the version names it.
 TEST(Rendering, BuiltWithTheTestedSkia) {
@@ -697,4 +702,46 @@ TEST(Rendering, PdfFromReleasedLinesEqualsTheFullComposition) {
     Editor other;
     other.replace(u"Something else entirely");
     EXPECT_THROW(renderPdf(released, other.document, layout), std::runtime_error);
+}
+// Pictures are decoded when drawn into Skia's resource cache, which is bounded: drawing far
+// more decoded pixels than its limit leaves it within the limit, and the pictures are still
+// drawn with their own pixels.
+TEST(Rendering, DecodedPicturesStayWithinSkiasResourceCache) {
+    const auto limit = SkGraphics::GetResourceCacheTotalByteLimit();
+    ASSERT_GT(limit, 0u);
+    constexpr int side = 1500; // 9 MB decoded each
+    const auto pictures = static_cast<int>(limit / (side * side * 4)) + 4;
+    Editor editor;
+    std::vector<SkColor> colours;
+    for (int i = 0; i < pictures; ++i) {
+        SkBitmap bitmap;
+        ASSERT_TRUE(bitmap.tryAllocN32Pixels(side, side));
+        colours.push_back(SkColorSetRGB(static_cast<U8CPU>(20 + i * 9), 40, 200));
+        bitmap.eraseColor(colours.back());
+        SkDynamicMemoryWStream png;
+        ASSERT_TRUE(SkPngEncoder::Encode(&png, bitmap.pixmap(), {}));
+        const auto bytes = png.detachAsData();
+        editor.insertImage(std::make_shared<const ImageResource>(ImageResource{
+                               side, side, std::string(static_cast<const char *>(bytes->data()),
+                                                       bytes->size())}),
+                           300, 300, "picture");
+        editor.selection.anchor = editor.selection.focus; // after the picture, not over it
+        editor.insertPageBreak();
+    }
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(editor.document);
+    ASSERT_GE(layout.pageCount, static_cast<std::size_t>(pictures));
+    PageRenderer renderer;
+    renderer.synchronize(layout);
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(612, 792));
+    ASSERT_TRUE(surface);
+    for (int page = 0; page < pictures; ++page) {
+        surface->getCanvas()->clear(SK_ColorWHITE);
+        renderer.drawPage(*surface->getCanvas(), layout, static_cast<std::size_t>(page));
+        SkPixmap pixels;
+        ASSERT_TRUE(surface->peekPixels(&pixels));
+        EXPECT_EQ(pixels.getColor(200, 200), colours[static_cast<std::size_t>(page)]) << page;
+        EXPECT_LE(SkGraphics::GetResourceCacheTotalBytesUsed(), limit) << page;
+    }
 }
