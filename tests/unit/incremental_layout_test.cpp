@@ -1057,3 +1057,55 @@ TEST(BoundedLayout, LinesShareListLabelsAndReleaseMarkerGlyphs) {
     ASSERT_TRUE(engine.restore(e.document, layout, 0, layout.pageCount - 1));
     expectSameGlyphs(layout, full);
 }
+// Opening a long document prepares what composing it derives from the document alone on
+// the worker that reads the file; the first composition takes that over instead of deriving
+// it again, and gives exactly what it would have without it. Inputs prepared from another
+// document are dropped.
+TEST(BoundedLayout, PreparedInputsComposeTheSameLayout) {
+    const auto e = variedDocument(400);
+    LayoutEngine reference(sharedShaper());
+    const auto full = reference.compose(e.document);
+    ASSERT_GT(full.pageCount, 10u);
+    const auto inSlices = [&](LayoutEngine &engine, const Document &document) {
+        auto layout = engine.compose(document, ComposeLimit{2, {}, 0, {}});
+        EXPECT_FALSE(layout.complete);
+        while (!layout.complete) {
+            int steps = 0;
+            layout = engine.compose(document, std::move(layout),
+                                    ComposeLimit{0, [&steps] { return ++steps > 20; }, 0, {}});
+        }
+        return layout;
+    };
+    // An engine that composed something else first takes them over as a fresh one does.
+    for (const bool used : {false, true}) {
+        SCOPED_TRACE(used ? "used engine" : "fresh engine");
+        LayoutEngine engine(sharedShaper());
+        if (used)
+            engine.compose(variedDocument(600).document);
+        engine.adopt(LayoutEngine::prepare(e.document));
+        EXPECT_FALSE(engine.tookPrepared());
+        const auto layout = inSlices(engine, e.document);
+        EXPECT_TRUE(engine.tookPrepared());
+        ASSERT_EQ(layout.pageCount, full.pageCount);
+        ASSERT_EQ(layout.lines.size(), full.lines.size());
+        for (std::size_t i = 0; i < full.lines.size(); ++i) {
+            EXPECT_EQ(layout.lines[i].page, full.lines[i].page);
+            EXPECT_DOUBLE_EQ(layout.lines[i].baseline, full.lines[i].baseline);
+        }
+        expectSameGlyphs(layout, full);
+    }
+    // Prepared from a document that has since changed (a paragraph, or its page), they are
+    // dropped and the changed document is composed as without them.
+    auto edited = e;
+    caret(edited, 200);
+    edited.replace(u"an edit after the inputs were prepared ");
+    auto resized = e.document;
+    resized.page.width += 40;
+    for (const auto *changed : {&edited.document, &resized}) {
+        LayoutEngine engine(sharedShaper()), plain(sharedShaper());
+        engine.adopt(LayoutEngine::prepare(e.document));
+        const auto layout = inSlices(engine, *changed);
+        EXPECT_FALSE(engine.tookPrepared());
+        expectSameGlyphs(layout, plain.compose(*changed));
+    }
+}

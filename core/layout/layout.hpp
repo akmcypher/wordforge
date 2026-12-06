@@ -166,10 +166,38 @@ class LayoutEngine {
     // Releases the body lines on pages [first, last] again, as a composition that does not
     // keep them would have.
     static void release(Layout &, std::size_t first, std::size_t last);
+    // What a composition derives from the document alone, before laying anything out: each
+    // paragraph's pagination inputs and keys, the sections, contextual spacing and list
+    // labels, and room for the checkpoints. For a long document this is most of the work
+    // of composing its first screen, and preparing it reads only the document (no fonts or
+    // engine), so it can run on any thread, as a file is read.
+    class Prepared {
+      public:
+        Prepared();
+        Prepared(Prepared &&) noexcept;
+        Prepared &operator=(Prepared &&) noexcept;
+        ~Prepared();
+
+      private:
+        friend class LayoutEngine;
+        struct Data;
+        std::unique_ptr<Data> data_;
+    };
+    static Prepared prepare(const Document &);
+    // The next composition takes over `prepared` instead of deriving it again, if its
+    // document is still the one it was prepared from (the same paragraphs, sections, tables,
+    // notes, lists and pictures); otherwise it is dropped. Either way the result is the
+    // same as without it.
+    void adopt(Prepared &&prepared);
+    // Whether a composition took over the inputs last adopted.
+    bool tookPrepared() const {
+        return tookPrepared_;
+    }
     void clear() {
         cache_.clear();
         cacheBytes_ = 0;
         generation_ = 0;
+        prepared_ = Prepared{};
     }
 
   private:
@@ -251,5 +279,28 @@ class LayoutEngine {
     ParagraphList paragraphs_;
     std::vector<Local> locals_;
     std::size_t floatingLocals_ = 0; // locals_ holding a floating picture
+    Prepared prepared_; // adopted for the next composition
+    bool tookPrepared_ = false;
+    // Installs prepared_ as the latest composition's inputs if it was prepared from
+    // `document`; returns whether it did. It is dropped either way.
+    bool takePrepared(const Document &, std::vector<Checkpoint> &checkpoints);
+    // The parts of preparation shared by prepare() and paginate().
+    static Local localOf(const Paragraph &);
+    static std::uint64_t globalKeyOf(const Document &);
+    static void contextualSpacing(const std::vector<Local> &, std::vector<char> &dropBefore,
+                                  std::vector<char> &dropAfter, std::size_t from, std::size_t to);
+    static void deriveInputs(const Document &, const std::vector<Local> &,
+                             std::vector<PageStyle> &sectionPages,
+                             std::vector<std::size_t> &sectionOf, std::vector<char> &dropBefore,
+                             std::vector<char> &dropAfter, std::vector<std::u16string> &labels);
+    // Pagination keys and ids of paragraphs [from, to); `tables` adds each cell's table key
+    // (not needed when no paragraph in the range is in a table).
+    static void keysOf(const Document &, const std::vector<Local> &,
+                       const std::vector<PageStyle> &sectionPages,
+                       const std::vector<std::size_t> &sectionOf,
+                       const std::vector<char> &dropBefore, const std::vector<char> &dropAfter,
+                       const std::vector<std::u16string> &labels, std::size_t from,
+                       std::size_t to, bool tables, std::vector<std::uint64_t> &keys,
+                       std::vector<std::uint64_t> &ids);
 };
 } // namespace wf
