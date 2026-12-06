@@ -70,6 +70,10 @@ Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state)
   renderer reads pictures' PNG bytes from the document instead of copying them: with 40
   pictures, renderer memory fell from 82–87 to 32 MiB. See
   `docs/evidence/2026-12-06-cache-bounds.md`.
+- A file opened in the background also has its first screen's layout inputs prepared on
+  the worker, and its paragraph revisions stamped there. The longest pause opening
+  300,000 paragraphs fell from 154–158 to 68–81 ms, and at 80,000 from 55–62 to 23–27 ms;
+  the rest of the hand-back is still linear. See `docs/evidence/2026-12-07-first-screen.md`.
 - Every native version WFG1–25 has a frozen file checked against what it opens as, and
   builds refuse any Skia but the tested m143 build (`docs/compat/skia-matrix.md`).
 

@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## First screen prepared on the opening worker (2026-12-07, 0.6.24)
+
+Opening a file in the background prepares the first screen's layout inputs and stamps
+paragraph revisions on the worker. The longest event-loop pass fell from 154–158 to
+68–81 ms at 300,000 native paragraphs, from 55–62 to 23–27 ms at 80,000, and from 56–63
+to 19–36 ms at 80,000 DOCX paragraphs; total opening time is unchanged
+(`wordforge_desktop_benchmark --open N format`). See
+`docs/evidence/2026-12-07-first-screen.md`.
+
 ## Spelling and picture cache bounds (2026-12-06, 0.6.24)
 
 Spelling results are kept to 4 MiB. The renderer no longer copies pictures' PNG bytes:
