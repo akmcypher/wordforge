@@ -34,6 +34,12 @@ Published channels read WFG1–25. Release notes are in `docs/releases/v0.6.23.m
 0.6.23 also carries the 0.6.22 format work, which was never released on its own.
 Open items carry over to 0.6.24 (see `docs/compat/0.6.23.md`, Publication state).
 
+## 0.6.25 engineering hardening
+
+- 0.6.24 is released; its open items carry over to 0.6.25, tracked in
+  `docs/compat/0.6.25.md`. The release state table above is updated once the tag's
+  Windows installers, edge snaps and stable promotion are verified.
+
 ## 0.6.24 engineering hardening
 
 - Branch `codex/engineering-0624` starts 0.6.24, tracked in `docs/compat/0.6.24.md`.

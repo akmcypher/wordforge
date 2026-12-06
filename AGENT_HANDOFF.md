@@ -6,6 +6,11 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.24 is being released (2026-12-07) and the owner approved promoting it to Snap
+  stable. Remaining items carry over to 0.6.25 as listed in `docs/compat/0.6.25.md`.
+  Release notes: `docs/releases/v0.6.24.md`. 0.6.24 writes long native files (over 16
+  MiB of XML) that 0.6.23 cannot open.
+
 - 0.6.23 is released (2026-12-04, tag v0.6.23, commit 9f109cf): GitHub release with
   Windows x64/ARM64 installers, and Snap stable amd64 146 / arm64 145 (promotion run
   47356289493). It reads WFG1–25. Remaining items carry over to 0.6.24 as listed in
