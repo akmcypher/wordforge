@@ -161,6 +161,15 @@ class PageView : public QAbstractScrollArea {
         return spellCheck_;
     }
     const std::vector<std::pair<std::size_t, std::size_t>> &misspellings(std::size_t paragraph) const;
+    // Misspellings found are kept per paragraph up to about this many bytes; beyond it the
+    // least recently shown are dropped, and checked again if shown again.
+    static constexpr std::size_t defaultSpellingBudget = std::size_t{4} << 20;
+    void setSpellingBudget(std::size_t bytes) {
+        spellingBudget_ = bytes;
+    }
+    std::size_t spellingBytes() const {
+        return spellingBytes_;
+    }
     // Replaces [start, end) in a paragraph as one undoable edit (spelling suggestions).
     bool replaceRange(std::size_t paragraph, std::size_t start, std::size_t end, const QString &);
     std::optional<TableCell> selectedCell() const {
@@ -257,8 +266,16 @@ class PageView : public QAbstractScrollArea {
     struct SpellingCache {
         std::uint64_t revision = 0, generation = 0;
         std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        std::size_t bytes = 0;  // approximate, with the map's own node
+        std::uint64_t used = 0; // when last shown, for eviction
     };
     mutable std::unordered_map<std::uint64_t, SpellingCache> spelling_;
+    mutable std::size_t spellingBytes_ = 0;
+    mutable std::uint64_t spellingUses_ = 0;
+    std::size_t spellingBudget_ = defaultSpellingBudget;
+    // Drops the least recently shown misspellings, except paragraph `keep`'s, until at most
+    // three quarters of the budget remain.
+    void trimSpelling(std::uint64_t keep) const;
     void paintSpelling(QPainter &);
     bool sceneDirty_ = true, selectionDirty_ = true;
     QRect caretRectangle() const;

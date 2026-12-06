@@ -2666,6 +2666,40 @@ class DesktopTest : public QObject {
         QVERIFY(copy.styleAt({1, 9}).bold);
         QCOMPARE(copy.styleAt({1, 13}).color, std::uint32_t(0xffcc0000));
     }
+    void spellingResultsStayWithinTheirByteBudget() {
+        auto &checker = wf::SpellChecker::shared();
+        const auto fixtures = QFileInfo(QStringLiteral(__FILE__)).absolutePath() + "/../fixtures/spelling";
+        QVERIFY(checker.load("en_TEST", {fixtures}));
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 2000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"the quikc brown fox wrld", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(document);
+        QCOMPARE(view->spellingBytes(), std::size_t(0));
+        // Checking every paragraph once (as scrolling through the document would) keeps at
+        // most the budget, dropping the least recently shown first.
+        constexpr std::size_t budget = 16 * 1024;
+        view->setSpellingBudget(budget);
+        const std::vector<std::pair<std::size_t, std::size_t>> expected{{4, 9}, {20, 24}};
+        for (std::size_t i = 0; i < 2000; ++i) {
+            QCOMPARE(view->misspellings(i), expected);
+            QVERIFY2(view->spellingBytes() <= budget, qPrintable(QString::number(i)));
+        }
+        QVERIFY(view->spellingBytes() > budget / 2);
+        // A dropped paragraph is checked again when shown again.
+        QCOMPARE(view->misspellings(0), expected);
+        QVERIFY(view->spellingBytes() <= budget);
+        // Without the budget, every paragraph would have stayed.
+        view->setSpellingBudget(wf::PageView::defaultSpellingBudget);
+        for (std::size_t i = 0; i < 2000; ++i)
+            view->misspellings(i);
+        QVERIFY(view->spellingBytes() > budget * 4);
+    }
     void spellCheckMarksMisspelledWordsAndOffersSuggestions() {
         auto &checker = wf::SpellChecker::shared();
         const auto fixtures = QFileInfo(QStringLiteral(__FILE__)).absolutePath() + "/../fixtures/spelling";

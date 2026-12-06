@@ -1236,13 +1236,39 @@ PageView::misspellings(std::size_t index) const {
         return none;
     const auto &paragraph = editor_.document.paragraphs[index];
     auto &cached = spelling_[paragraph.id];
+    cached.used = ++spellingUses_;
     if (!cached.generation || cached.generation != checker.generation() ||
         cached.revision != paragraph.revision) {
         cached.ranges = checker.misspelled(paragraph.text());
+        cached.ranges.shrink_to_fit();
         cached.revision = paragraph.revision;
         cached.generation = checker.generation();
+        spellingBytes_ -= cached.bytes;
+        // The entry, its key and the hash node's links, and its ranges.
+        cached.bytes = sizeof(SpellingCache) + 4 * sizeof(void *) +
+                       cached.ranges.capacity() * sizeof(cached.ranges.front());
+        spellingBytes_ += cached.bytes;
+        if (spellingBytes_ > spellingBudget_)
+            trimSpelling(paragraph.id);
     }
     return cached.ranges;
+}
+void PageView::trimSpelling(std::uint64_t keep) const {
+    // Evicting in batches keeps the sort rare: a quarter of the budget is freed at a time.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> byUse; // (used, id)
+    byUse.reserve(spelling_.size());
+    for (const auto &[id, entry] : spelling_)
+        if (id != keep)
+            byUse.emplace_back(entry.used, id);
+    std::ranges::sort(byUse);
+    const auto target = spellingBudget_ - spellingBudget_ / 4;
+    for (const auto &[used, id] : byUse) {
+        if (spellingBytes_ <= target)
+            break;
+        const auto found = spelling_.find(id);
+        spellingBytes_ -= found->second.bytes;
+        spelling_.erase(found);
+    }
 }
 void PageView::paintSpelling(QPainter &painter) {
     if (!spellCheck_ || !preedit_.isEmpty() || !SpellChecker::shared().available())
