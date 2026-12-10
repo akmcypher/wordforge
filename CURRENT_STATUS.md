@@ -46,6 +46,9 @@ cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry o
   becomes the window's snapshot instead of being written again. At 80,000 paragraphs the
   window used to freeze for 1,160–1,176 ms; the longest pause is now 21–22 ms. See
   `docs/evidence/2026-12-10-draft-recovery.md`.
+- Save and Save As serialize and write on a worker; edits made meanwhile keep the
+  document unsaved. Saving 300,000 paragraphs used to freeze the window for 2.9–5.4 s; the
+  longest pause is now 44–62 ms. See `docs/evidence/2026-12-10-background-save.md`.
 
 ## 0.6.24 engineering hardening
 

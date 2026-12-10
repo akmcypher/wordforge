@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## Saving on a worker (2026-12-10, 0.6.25)
+
+Save and Save As serialize and write on a worker thread, and clearing the recovery
+snapshot no longer waits for one being written. The longest event-loop pass fell from
+2,870–5,355 to 44–62 ms at 300,000 native paragraphs, from 646–686 to 9.7–27.3 ms at
+80,000, and from 627–805 to 2.1–2.3 ms at 80,000 DOCX paragraphs; time to save is about
+the same (`wordforge_desktop_benchmark --save N format`). See
+`docs/evidence/2026-12-10-background-save.md`.
+
 ## Drafts recovered on a worker (2026-12-10, 0.6.25)
 
 Restoring an abandoned draft reads, validates and prepares it on the opening worker and
