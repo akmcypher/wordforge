@@ -12,6 +12,9 @@
 #include <thread>
 class QLabel;
 namespace wf {
+struct DocumentFormatInfo;
+}
+namespace wf {
 Document sampleDocument();
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -40,7 +43,16 @@ class MainWindow : public QMainWindow {
     bool savingRecovery() const {
         return checkpointing_.joinable();
     }
+    // Saves before returning; errors are thrown.
     void saveFile(const QString &, const PlainTextFormat *textFormat = nullptr);
+    // Serializes and writes a copy of the document on a worker thread while the window keeps
+    // responding, then marks it saved (unless it was edited meanwhile) or shows the error.
+    // Anything that needs the result first (closing, asking about unsaved changes, replacing
+    // the document, another save) waits for it.
+    void saveFileInBackground(const QString &);
+    bool saving() const {
+        return saving_.joinable();
+    }
     void recoverDrafts();
 
   protected:
@@ -82,12 +94,31 @@ class MainWindow : public QMainWindow {
     void adoptDraft(RecoveryFile &abandoned, OpenedFile &&);
     void adoptOpened();
     void abandonOpening();
+    // A save in progress: saving_ fills savedFile_, which this thread reads only after
+    // joining it (finishSaving).
+    struct SavedFile {
+        QString path;
+        bool formatted = true;
+        std::uint64_t revision = 0;
+        std::exception_ptr error;
+    };
+    std::thread saving_;
+    std::uint64_t savingRun_ = 0;
+    std::optional<SavedFile> savedFile_;
+    void finishSaving();
+    void markSaved(const QString &path, std::uint64_t revision);
+    static void writeFile(const QString &path, const DocumentFormatInfo &, const Document &,
+                          const PlainTextFormat &);
     RecoveryFile recovery_{RecoveryFile::newPath()};
     // The periodic snapshot is serialized and written on checkpointing_ from a copy of the
     // document. recovery_ is used on this thread only after joining it.
     std::thread checkpointing_;
     std::uint64_t checkpointRun_ = 0;
+    // Set when the snapshot is cleared while one is being written: it is removed once that
+    // write is done, rather than this thread waiting for it.
+    bool clearAfterCheckpoint_ = false;
     void finishCheckpoint();
+    void removeRecovery();
     void checkpointRecovery();
     void clearRecovery();
     bool confirmDiscard();

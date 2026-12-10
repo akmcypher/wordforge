@@ -1331,11 +1331,12 @@ class DesktopTest : public QObject {
         file.close();
         QCOMPARE(snapshot.paragraphs.size(), std::size_t(20000));
         QVERIFY(snapshot.paragraphs[0].text().starts_with(u"Edited A paragraph"));
-        // Saving while a snapshot is written still removes it afterwards.
+        // Saving while a snapshot is written still removes it once written (without waiting
+        // for it; see savingDoesNotWaitForARecoverySnapshotBeingWritten).
         QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
         QVERIFY(window.savingRecovery());
         window.saveFile(directory.filePath("saved.wfg"));
-        QVERIFY(!window.savingRecovery());
+        QTRY_VERIFY(!window.savingRecovery());
         QVERIFY(!QFile::exists(path));
         QTest::qWait(20);
         QVERIFY(!QFile::exists(path));
@@ -1930,6 +1931,121 @@ class DesktopTest : public QObject {
 
         // Closing while a file opens waits for it.
         window.openFileInBackground(longFile);
+    }
+    void documentsSaveInTheBackgroundWithoutLosingEdits() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 4000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph saved in the background", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        const auto paragraphsIn = [](const QString &path) {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly))
+                return std::size_t(0);
+            return wf::readDocumentFile(wf::DocumentFormat::Native, file.readAll().toStdString())
+                .document.paragraphs.size();
+        };
+        QStringList shown;
+        QTimer answering;
+        answering.setInterval(5);
+        connect(&answering, &QTimer::timeout, this, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                shown << box->text();
+                for (const auto button : {QMessageBox::Ok, QMessageBox::Discard})
+                    if (auto *answer = box->button(button)) {
+                        answer->click();
+                        break;
+                    }
+            }
+        });
+        answering.start();
+
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument(document);
+        view->insertText("Edited ");
+        QVERIFY(window.windowTitle().startsWith("Untitled *"));
+        // The document is written on the worker while the window keeps responding.
+        const auto path = directory.filePath("long.wfg");
+        window.saveFileInBackground(path);
+        QVERIFY(window.saving());
+        QCOMPARE(window.statusBar()->currentMessage(), QString("Saving long.wfg…"));
+        QVERIFY(window.windowTitle().startsWith("Untitled *"));
+        QTRY_VERIFY(!window.saving());
+        QTRY_VERIFY(window.windowTitle().startsWith("long.wfg — "));
+        QCOMPARE(window.statusBar()->currentMessage(), QString("Saved long.wfg"));
+        QCOMPARE(paragraphsIn(path), std::size_t(4000));
+
+        // Edits made while it is written are not in the file, so it stays unsaved.
+        window.saveFileInBackground(path);
+        view->insertText("more ");
+        QTRY_VERIFY(!window.saving());
+        QTRY_VERIFY(window.windowTitle().startsWith("long.wfg *"));
+        // Saving again saves them; Ctrl+S saves in the background too.
+        window.findChild<QAction *>("saveAction")->trigger();
+        QVERIFY(window.saving());
+        QTRY_VERIFY(window.windowTitle().startsWith("long.wfg — "));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto saved = wf::readDocumentFile(wf::DocumentFormat::Native,
+                                                    file.readAll().toStdString());
+            QCOMPARE(saved.document.paragraphs[0].text(), view->document().paragraphs[0].text());
+        }
+
+        // A file that cannot be written leaves the document unsaved and says why.
+        view->insertText("x");
+        window.saveFileInBackground(directory.filePath("missing/long.wfg"));
+        QTRY_VERIFY(!window.saving());
+        QTRY_COMPARE(shown.size(), 1);
+        QVERIFY(window.windowTitle().startsWith("long.wfg *"));
+
+        // Closing waits for a save in progress instead of asking about its changes.
+        shown.clear();
+        window.saveFileInBackground(path);
+        QVERIFY(window.close());
+        QVERIFY(!window.saving());
+        QVERIFY(shown.isEmpty());
+        QCOMPARE(paragraphsIn(path), std::size_t(4000));
+    }
+    void savingDoesNotWaitForARecoverySnapshotBeingWritten() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QDir recovery(wf::RecoveryFile::directory());
+        const auto before = recovery.entryList({"*.wfg"}, QDir::Files);
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 20000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph of a long unsaved draft.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        window.pageView()->setDocument(document);
+        window.pageView()->insertText("unsaved ");
+        auto *timer = window.findChild<QTimer *>("recoveryTimer");
+        QVERIFY(timer);
+        QMetaObject::invokeMethod(timer, "timeout");
+        QVERIFY(window.savingRecovery());
+        // Saving clears the snapshot, but does not wait for the one being written: it is
+        // removed once written, and its "saved" message is not shown.
+        window.saveFile(directory.filePath("saved.wfg"));
+        QVERIFY(window.savingRecovery());
+        QVERIFY(window.windowTitle().startsWith("saved.wfg — "));
+        QTRY_VERIFY(!window.savingRecovery());
+        QApplication::processEvents();
+        QCOMPARE(recovery.entryList({"*.wfg"}, QDir::Files), before);
+        QVERIFY(!window.statusBar()->currentMessage().startsWith("Recovery snapshot"));
+        // A later snapshot of new edits is written as usual.
+        window.pageView()->insertText("edited ");
+        QMetaObject::invokeMethod(timer, "timeout");
+        QTRY_VERIFY(!window.savingRecovery());
+        QCOMPARE(recovery.entryList({"*.wfg"}, QDir::Files).size(), before.size() + 1);
     }
     void filesNamedOnTheCommandLineOpenOnceTheWindowIsShown() {
         QTemporaryDir directory;

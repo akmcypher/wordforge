@@ -138,8 +138,11 @@ void MainWindow::checkpointRecovery() {
             [this, run, message] {
                 if (run != checkpointRun_ || !checkpointing_.joinable())
                     return;
-                checkpointing_.join();
-                statusBar()->showMessage(message, message.startsWith("Recovery snapshot") ? 3000 : 0);
+                const bool cleared = clearAfterCheckpoint_;
+                finishCheckpoint();
+                if (!cleared)
+                    statusBar()->showMessage(message,
+                                             message.startsWith("Recovery snapshot") ? 3000 : 0);
             },
             Qt::QueuedConnection);
     });
@@ -147,10 +150,19 @@ void MainWindow::checkpointRecovery() {
 void MainWindow::finishCheckpoint() {
     if (checkpointing_.joinable())
         checkpointing_.join();
+    if (std::exchange(clearAfterCheckpoint_, false))
+        removeRecovery();
 }
 void MainWindow::clearRecovery() {
-    // A snapshot being written would otherwise land after it was cleared.
-    finishCheckpoint();
+    // A snapshot being written would otherwise land after it was cleared, so it is removed
+    // once written. Writing one takes seconds for a long document; this thread does not wait.
+    if (checkpointing_.joinable()) {
+        clearAfterCheckpoint_ = true;
+        return;
+    }
+    removeRecovery();
+}
+void MainWindow::removeRecovery() {
     try {
         recovery_.clear();
     } catch (const std::exception &error) {
@@ -202,6 +214,7 @@ void MainWindow::recoverDrafts() {
     }
 }
 void MainWindow::adoptDraft(RecoveryFile &abandoned, OpenedFile &&opened) {
+    finishSaving();
     // Commit to the view first; failed layout must preserve the abandoned draft.
     view_->setDocument(std::move(opened.document), std::move(opened.layout));
     path_.clear();
@@ -222,6 +235,7 @@ void MainWindow::showError(const QString &error) {
     QMessageBox::critical(this, "Wordforge", error);
 }
 bool MainWindow::confirmDiscard() {
+    finishSaving();
     if (!dirty_)
         return true;
     const auto result = QMessageBox::warning(
@@ -229,6 +243,7 @@ bool MainWindow::confirmDiscard() {
         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
     if (result == QMessageBox::Save) {
         save();
+        finishSaving();
         return !dirty_;
     }
     return result == QMessageBox::Discard;
@@ -310,6 +325,7 @@ void MainWindow::adopt(const QString &path, OpenedFile &&opened) {
         if (response != QMessageBox::Open)
             return;
     }
+    finishSaving();
     view_->setDocument(std::move(opened.document), std::move(opened.layout));
     textFormat_ = std::move(opened.textFormat);
     const bool copy = opened.format->opensAsCopy || !opened.warnings.empty();
@@ -343,26 +359,85 @@ MainWindow::OpenedFile MainWindow::preparedForOpening(Document document) {
     auto layout = LayoutEngine::prepare(validated.document());
     return {nullptr, std::move(validated), std::move(layout), {}, {}};
 }
-void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {
-    const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
-    if (!format || !format->canSave)
-        throw std::runtime_error("This document extension cannot be saved");
-    const PlainTextFormat defaults;
-    const auto &options = textFormat ? *textFormat : textFormat_ ? *textFormat_ : defaults;
-    const auto bytes = writeDocumentFile(format->format, view_->document(), options);
+void MainWindow::writeFile(const QString &path, const DocumentFormatInfo &format,
+                           const Document &document, const PlainTextFormat &options) {
+    const auto bytes = writeDocumentFile(format.format, document, options);
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(bytes.data(), static_cast<qint64>(bytes.size())) !=
             static_cast<qint64>(bytes.size()) ||
         !file.commit())
         throw std::runtime_error("Could not atomically save the document");
+}
+void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {
+    finishSaving();
+    const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
+    if (!format || !format->canSave)
+        throw std::runtime_error("This document extension cannot be saved");
+    const PlainTextFormat defaults;
+    const auto &options = textFormat ? *textFormat : textFormat_ ? *textFormat_ : defaults;
+    writeFile(path, *format, view_->document(), options);
     // A text export does not become the authoritative formatted document.
-    if (format->format != DocumentFormat::PlainText) {
-        path_ = path;
-        dirty_ = false;
-        clearRecovery();
-        updateStatus();
+    if (format->format != DocumentFormat::PlainText)
+        markSaved(path, view_->document().revision);
+}
+void MainWindow::saveFileInBackground(const QString &path) {
+    finishSaving();
+    const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
+    if (!format || !format->canSave)
+        throw std::runtime_error("This document extension cannot be saved");
+    const auto run = ++savingRun_;
+    statusBar()->showMessage("Saving " + QFileInfo(path).fileName() + "…");
+    // The copy shares the document's paragraphs, so taking it is cheap; serializing it is
+    // what takes long.
+    saving_ = std::thread([this, run, path, format, document = view_->document(),
+                           options = textFormat_.value_or(PlainTextFormat{})] {
+        SavedFile saved{path, format->format != DocumentFormat::PlainText, document.revision, {}};
+        try {
+            writeFile(path, *format, document, options);
+        } catch (...) {
+            saved.error = std::current_exception();
+        }
+        savedFile_ = std::move(saved);
+        QMetaObject::invokeMethod(
+            this,
+            [this, run] {
+                if (run == savingRun_ && saving_.joinable())
+                    finishSaving();
+            },
+            Qt::QueuedConnection);
+    });
+}
+void MainWindow::finishSaving() {
+    if (saving_.joinable())
+        saving_.join();
+    auto saved = std::exchange(savedFile_, std::nullopt);
+    if (!saved)
+        return;
+    statusBar()->clearMessage();
+    if (saved->error) {
+        try {
+            std::rethrow_exception(saved->error);
+        } catch (const std::exception &error) {
+            showError(QString::fromUtf8(error.what()));
+        } catch (...) {
+            showError("The document could not be saved.");
+        }
+        return;
     }
+    if (saved->formatted) {
+        markSaved(saved->path, saved->revision);
+        statusBar()->showMessage("Saved " + QFileInfo(saved->path).fileName(), 3000);
+    }
+}
+void MainWindow::markSaved(const QString &path, std::uint64_t revision) {
+    path_ = path;
+    // Edits made while it was written are not in the file: it stays unsaved, with its
+    // recovery snapshot.
+    dirty_ = view_->document().revision != revision;
+    if (!dirty_)
+        clearRecovery();
+    updateStatus();
 }
 void MainWindow::exportText() {
     QDialog dialog(this);
@@ -451,7 +526,7 @@ void MainWindow::save(bool saveAs) {
                           : selectedFilter.mid(start + 1, selectedFilter.size() - start - 2);
     }
     try {
-        saveFile(path);
+        saveFileInBackground(path);
     } catch (const std::exception &error) {
         showError(QString::fromUtf8(error.what()));
     }
@@ -516,6 +591,8 @@ void MainWindow::finishCounting() {
         counting_.join();
 }
 MainWindow::~MainWindow() {
+    if (saving_.joinable())
+        saving_.join();
     abandonOpening();
     finishCounting();
     finishCheckpoint();
@@ -562,6 +639,7 @@ void MainWindow::buildUi() {
     auto *create = commands->add(named(file->addAction("&New", QKeySequence::New), "new"), "File");
     connect(create, &QAction::triggered, this, [this] {
         if (confirmDiscard()) {
+            finishSaving();
             view_->setDocument({});
             path_.clear();
             textFormat_.reset();
