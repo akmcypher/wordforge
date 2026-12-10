@@ -26,6 +26,12 @@ class MainWindow : public QMainWindow {
     // responding, then adopts it. The current document stays until then, and stays if the
     // file cannot be opened (the error is shown). Starting another open abandons this one.
     void openFileInBackground(const QString &, const std::string &textEncoding = {});
+    // Opens a file named on the command line. It opens in the background once the window is
+    // shown, so a long document does not hold up start-up and a file that cannot be opened
+    // shows why in the window instead of ending it. A snapshot captures the document as soon
+    // as the window is shown, so for one the file opens before this returns, and errors are
+    // thrown as from openFile.
+    void openOnStartup(const QString &path, bool forSnapshot);
     bool opening() const {
         return opening_.joinable();
     }

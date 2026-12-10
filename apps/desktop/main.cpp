@@ -52,11 +52,13 @@ int main(int argc, char **argv) {
         if (parser.isSet("self-test"))
             return wf::runSelfTest(parser.value("self-test"));
         wf::MainWindow window;
-        if (!parser.positionalArguments().isEmpty())
-            window.openFile(parser.positionalArguments().first());
-        else if (parser.isSet("sample"))
+        if (parser.isSet("sample") && parser.positionalArguments().isEmpty())
             window.pageView()->setDocument(wf::sampleDocument());
+        if (!parser.positionalArguments().isEmpty() && parser.isSet("snapshot"))
+            window.openOnStartup(parser.positionalArguments().first(), true);
         window.show();
+        if (!parser.positionalArguments().isEmpty() && !parser.isSet("snapshot"))
+            window.openOnStartup(parser.positionalArguments().first(), false);
         window.pageView()->setFocus();
         if (parser.positionalArguments().isEmpty() && !parser.isSet("sample") &&
             !parser.isSet("snapshot"))

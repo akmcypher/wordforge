@@ -221,6 +221,12 @@ struct MainWindow::OpenedFile {
 void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
     adopt(path, readForOpening(path, textEncoding));
 }
+void MainWindow::openOnStartup(const QString &path, bool forSnapshot) {
+    if (forSnapshot)
+        openFile(path);
+    else
+        openFileInBackground(path);
+}
 void MainWindow::openFileInBackground(const QString &path, const std::string &textEncoding) {
     abandonOpening();
     const auto run = ++openingRun_;

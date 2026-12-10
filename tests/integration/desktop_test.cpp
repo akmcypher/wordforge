@@ -1847,6 +1847,69 @@ class DesktopTest : public QObject {
         // Closing while a file opens waits for it.
         window.openFileInBackground(longFile);
     }
+    void filesNamedOnTheCommandLineOpenOnceTheWindowIsShown() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto write = [&](const QString &name, const std::string &bytes) {
+            const auto path = directory.filePath(name);
+            QFile file(path);
+            if (file.open(QIODevice::WriteOnly))
+                file.write(bytes.data(), static_cast<qint64>(bytes.size()));
+            return path;
+        };
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 4000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Named on the command line", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        const auto longFile =
+            write("long.wfg", wf::writeDocumentFile(wf::DocumentFormat::Native, document));
+        const auto broken = write("broken.docx", "not a package");
+        QStringList shown;
+        QTimer answering;
+        answering.setInterval(5);
+        connect(&answering, &QTimer::timeout, this, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                shown << box->text();
+                box->button(QMessageBox::Ok)->click();
+            }
+        });
+        answering.start();
+        {
+            // Start-up is not held up: the window is shown while the file opens on the worker,
+            // and its first screen uses the layout inputs prepared there.
+            wf::MainWindow window;
+            window.show();
+            window.openOnStartup(longFile, false);
+            QVERIFY(window.opening());
+            QVERIFY(window.pageView()->document().paragraphs.size() < 4000);
+            QTRY_VERIFY(!window.opening());
+            QCOMPARE(window.pageView()->document().paragraphs.size(), std::size_t(4000));
+            QVERIFY(window.pageView()->tookPreparedLayout());
+            QVERIFY(shown.isEmpty());
+        }
+        {
+            // A file that cannot be opened says why in the window, which stays open and empty.
+            wf::MainWindow window;
+            window.show();
+            window.openOnStartup(broken, false);
+            QTRY_VERIFY(!window.opening());
+            QTRY_COMPARE(shown.size(), 1);
+            QVERIFY(window.isVisible());
+            QCOMPARE(window.pageView()->document().text(), u"");
+        }
+        {
+            // A snapshot needs the document before the window is shown, so it opens first and
+            // an error stops start-up.
+            wf::MainWindow window;
+            window.openOnStartup(longFile, true);
+            QVERIFY(!window.opening());
+            QCOMPARE(window.pageView()->document().paragraphs.size(), std::size_t(4000));
+            QVERIFY_THROWS_EXCEPTION(std::exception, window.openOnStartup(broken, true));
+        }
+    }
     void longDocumentsArePrintedAndExportedFromTheShownLayout() {
         // About 100 pages, most of them released once paginated. Exporting and printing
         // restore each page in the shown layout to draw it and release it again, without
