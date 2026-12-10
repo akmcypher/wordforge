@@ -232,6 +232,62 @@ int main(int argc, char **argv) {
                     *std::max_element(passes.begin(), passes.end()));
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--save") == 0) {
+        int paragraphs = 80000;
+        const std::string_view extension = argc > 3 ? argv[3] : "wfg";
+        const auto *format = wf::documentFormatForExtension(extension);
+        if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) || !format ||
+            !format->canSave) {
+            std::fputs("Usage: wordforge_desktop_benchmark --save [paragraphs] [wfg|docx|odt]\n",
+                       stderr);
+            return 2;
+        }
+        // Saving a long document: once with saveFile, which serializes and writes before
+        // returning (what Ctrl+S did), and once in the background, timing each event-loop
+        // pass (the call itself counts as one) until the window shows it saved.
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < paragraphs; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Long document paragraph used to measure saving.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        QTemporaryDir directory;
+        const auto path = QDir(directory.path())
+                              .filePath("long." + QString::fromLatin1(extension.data(),
+                                                                      extension.size()));
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(std::move(document));
+        window.show();
+        while (!view->layout().complete)
+            QApplication::processEvents();
+        QElapsedTimer timer;
+        timer.start();
+        window.saveFile(path);
+        const auto blocking = timer.nsecsElapsed() / 1e6;
+        view->insertText("x");
+        QApplication::processEvents();
+        std::vector<double> passes;
+        timer.restart();
+        window.saveFileInBackground(path);
+        passes.push_back(timer.nsecsElapsed() / 1e6);
+        while (window.saving() || window.windowTitle().contains(" *")) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+            passes.push_back(pass.nsecsElapsed() / 1e6);
+            if (timer.elapsed() > 60000)
+                return 1;
+        }
+        const auto saved = timer.nsecsElapsed() / 1e6;
+        std::printf("format,paragraphs,file_mib,save_file_ms,background_saved_ms,"
+                    "max_background_pass_ms\n%s,%d,%.2f,%.2f,%.2f,%.2f\n",
+                    format->extension.data(), paragraphs,
+                    QFileInfo(path).size() / (1024.0 * 1024.0), blocking, saved,
+                    *std::max_element(passes.begin(), passes.end()));
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--recovery") == 0) {
         int paragraphs = 32000;
         if (argc > 3 || (argc > 2 && !positiveInt(argv[2], paragraphs))) {
