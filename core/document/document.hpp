@@ -39,6 +39,80 @@ void validateCharacterStyle(const CharacterStyle &);
 enum class Alignment { Left, Center, Right, Justify };
 enum class ListKind { None, Bullet, Decimal };
 enum class ParagraphPreset { Normal, Title, Heading1, Heading2 };
+// An optional value kept on the heap, for members that nearly every value leaves empty: it
+// takes one pointer when empty instead of the value's size. Copies copy the value; otherwise
+// it is used as std::optional is.
+template <class T> class HeapOptional {
+  public:
+    HeapOptional() = default;
+    HeapOptional(std::nullopt_t) {}
+    HeapOptional(T value) : value_(std::make_unique<T>(std::move(value))) {}
+    HeapOptional(const std::optional<T> &value)
+        : value_(value ? std::make_unique<T>(*value) : nullptr) {}
+    HeapOptional(const HeapOptional &other)
+        : value_(other.value_ ? std::make_unique<T>(*other.value_) : nullptr) {}
+    HeapOptional(HeapOptional &&) noexcept = default;
+    HeapOptional &operator=(const HeapOptional &other) {
+        if (this != &other)
+            value_ = other.value_ ? std::make_unique<T>(*other.value_) : nullptr;
+        return *this;
+    }
+    HeapOptional &operator=(HeapOptional &&) noexcept = default;
+    HeapOptional &operator=(std::nullopt_t) {
+        value_.reset();
+        return *this;
+    }
+    bool has_value() const {
+        return bool(value_);
+    }
+    explicit operator bool() const {
+        return bool(value_);
+    }
+    T &operator*() {
+        return *value_;
+    }
+    const T &operator*() const {
+        return *value_;
+    }
+    T *operator->() {
+        return value_.get();
+    }
+    const T *operator->() const {
+        return value_.get();
+    }
+    T &value() {
+        if (!value_)
+            throw std::bad_optional_access();
+        return *value_;
+    }
+    const T &value() const {
+        if (!value_)
+            throw std::bad_optional_access();
+        return *value_;
+    }
+    template <class U> T value_or(U &&fallback) const {
+        return value_ ? *value_ : static_cast<T>(std::forward<U>(fallback));
+    }
+    template <class... Args> T &emplace(Args &&...args) {
+        value_ = std::make_unique<T>(std::forward<Args>(args)...);
+        return *value_;
+    }
+    void reset() {
+        value_.reset();
+    }
+    std::optional<T> optional() const {
+        return value_ ? std::optional<T>(*value_) : std::nullopt;
+    }
+    friend bool operator==(const HeapOptional &a, const HeapOptional &b) {
+        return a.has_value() == b.has_value() && (!a.has_value() || *a == *b);
+    }
+    friend bool operator==(const HeapOptional &a, std::nullopt_t) {
+        return !a.has_value();
+    }
+
+  private:
+    std::unique_ptr<T> value_;
+};
 struct ParagraphFormat {
     std::vector<TabStop> tabs;
     Alignment alignment = Alignment::Left;
@@ -84,7 +158,9 @@ struct InlineImage {
     std::uint64_t resourceId = 0;
     double width = 0, height = 0;
     std::string description;
-    std::optional<FloatingImage> floating; // absent = inline; atom anchors to its containing paragraph
+    // Absent: inline. Floating, the atom anchors to its containing paragraph. On the heap,
+    // since nearly every picture is inline and every run's content has room for a picture.
+    HeapOptional<FloatingImage> floating;
     bool operator==(const InlineImage &) const = default;
 };
 struct TextContent {
@@ -303,7 +379,9 @@ struct Paragraph : ParagraphFormat {
     ParagraphMask direct = 0; // ParagraphFormat fields set directly, not inherited from `style`
     std::vector<Run> runs{{u"", {}}};
     std::optional<TableCell> cell;
-    std::optional<SectionBreak> sectionBreak; // never in a table cell
+    // Never in a table cell. On the heap, since nearly every paragraph has none and a long
+    // document has hundreds of thousands of paragraphs (520 bytes each inline).
+    HeapOptional<SectionBreak> sectionBreak;
     std::u16string text() const;
     std::vector<std::size_t> boundaries() const;
     bool operator==(const Paragraph &) const = default;

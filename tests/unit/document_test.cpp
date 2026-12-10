@@ -4,6 +4,42 @@
 #include <gtest/gtest.h>
 #include <limits>
 using namespace wf;
+// A long document has hundreds of thousands of paragraphs, nearly all without a section
+// break, and as many runs, nearly all without a floating picture. Those are kept on the heap
+// so that an ordinary paragraph and run stay small; they copy and compare as values.
+TEST(Document, RareParagraphAndPictureMembersAreKeptOffTheValue) {
+    // 216 bytes each on 64-bit builds; 728 and 288 when both were held inline.
+    EXPECT_LE(sizeof(Paragraph), 216u);
+    EXPECT_LE(sizeof(wf::Run), 216u);
+    Paragraph plain(1), broken(2);
+    EXPECT_FALSE(plain.sectionBreak);
+    EXPECT_TRUE(plain.sectionBreak == std::nullopt);
+    broken.sectionBreak = SectionBreak{{}, true};
+    ASSERT_TRUE(broken.sectionBreak.has_value());
+    EXPECT_TRUE(broken.sectionBreak->continuous);
+    // Copies are independent values, and compare by value.
+    auto copy = broken;
+    copy.id = 2;
+    EXPECT_EQ(copy, broken);
+    copy.sectionBreak->page.width += 10;
+    EXPECT_NE(copy.sectionBreak, broken.sectionBreak);
+    EXPECT_EQ(broken.sectionBreak->page.width, PageStyle{}.width);
+    copy.sectionBreak.reset();
+    EXPECT_NE(copy, broken);
+    EXPECT_THROW(copy.sectionBreak.value(), std::bad_optional_access);
+    EXPECT_TRUE(copy.sectionBreak.value_or(SectionBreak{}).page == PageStyle{});
+    // The same for a picture's floating placement.
+    InlineImage inlinePicture{7, 10, 10, "", {}};
+    auto floating = inlinePicture;
+    floating.floating.emplace().x = 12;
+    EXPECT_FALSE(inlinePicture.floating);
+    EXPECT_NE(floating, inlinePicture);
+    auto moved = floating;
+    EXPECT_EQ(moved, floating);
+    moved.floating->x = 13;
+    EXPECT_EQ(floating.floating->x, 12);
+    EXPECT_EQ(floating.floating.optional()->x, 12);
+}
 TEST(Editor, ResetUsesFormattingAtTheInitialCaretForTyping) {
     Editor source;
     source.replace(u"Formatted text");
