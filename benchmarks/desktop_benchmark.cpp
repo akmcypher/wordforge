@@ -1,4 +1,5 @@
 #include "apps/desktop/main_window.hpp"
+#include "apps/desktop/recovery_file.hpp"
 #include "core/formats/document_file.hpp"
 #include <QApplication>
 #include <QDir>
@@ -7,6 +8,9 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QKeyEvent>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
 #include <QPainter>
@@ -172,6 +176,60 @@ int main(int argc, char **argv) {
                     paragraphs, view->layout().pageCount, exportMs,
                     QFileInfo(path).size() / (1024.0 * 1024.0), before, peakBefore,
                     peakCommittedMiB(), committedMiB());
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--recover-draft") == 0) {
+        int paragraphs = 80000;
+        if (argc > 3 || (argc > 2 && !positiveInt(argv[2], paragraphs))) {
+            std::fputs("Usage: wordforge_desktop_benchmark --recover-draft [paragraphs]\n",
+                       stderr);
+            return 2;
+        }
+        // Restoring a draft left by an earlier session: the longest event-loop pass (the
+        // call itself counts as one) from answering Restore until the draft is shown. The
+        // recovery directory is Qt's test location, apart from the user's.
+        QStandardPaths::setTestModeEnabled(true);
+        const QDir recovery(wf::RecoveryFile::directory());
+        for (const auto &name : recovery.entryList({"*.wfg", "*.lock"}, QDir::Files))
+            QFile::remove(recovery.filePath(name));
+        {
+            wf::Document document;
+            document.paragraphs.clear();
+            for (int i = 0; i < paragraphs; ++i) {
+                wf::Paragraph paragraph(document.allocateId());
+                paragraph.runs = {{u"Long document paragraph used to measure draft recovery.", {}}};
+                document.paragraphs.push_back(std::move(paragraph));
+            }
+            wf::RecoveryFile draft(wf::RecoveryFile::newPath());
+            draft.write(document);
+        }
+        wf::MainWindow window;
+        window.show();
+        QApplication::processEvents();
+        QElapsedTimer answered;
+        QTimer answering;
+        answering.setInterval(1);
+        QObject::connect(&answering, &QTimer::timeout, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                answered.start();
+                box->button(QMessageBox::Yes)->click();
+            }
+        });
+        answering.start();
+        window.recoverDrafts();
+        std::vector<double> passes{answered.nsecsElapsed() / 1e6};
+        while (window.opening() ||
+               window.pageView()->document().paragraphs.size() < std::size_t(paragraphs)) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+            passes.push_back(pass.nsecsElapsed() / 1e6);
+            if (answered.elapsed() > 60000)
+                return 1;
+        }
+        const auto shown = answered.nsecsElapsed() / 1e6;
+        std::printf("paragraphs,shown_ms,longest_pass_ms\n%d,%.2f,%.2f\n", paragraphs, shown,
+                    *std::max_element(passes.begin(), passes.end()));
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--recovery") == 0) {
