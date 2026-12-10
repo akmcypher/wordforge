@@ -41,6 +41,14 @@ Document RecoveryFile::read() const {
         throw std::runtime_error("Could not read recovery snapshot (16 MiB limit)");
     return parseNative(file.readAll().toStdString());
 }
+void RecoveryFile::takeOver(RecoveryFile &abandoned) {
+    if (!locked() || !abandoned.locked())
+        throw std::runtime_error("Recovery storage is locked or unavailable");
+    if (QFile::exists(path_) && !QFile::remove(path_))
+        throw std::runtime_error("Could not replace recovery snapshot");
+    if (!QFile::rename(abandoned.path_, path_))
+        throw std::runtime_error("Could not keep the recovered draft as this window's snapshot");
+}
 void RecoveryFile::clear() {
     if (!locked() || (QFile::exists(path_) && !QFile::remove(path_)))
         throw std::runtime_error("Could not remove recovery snapshot");

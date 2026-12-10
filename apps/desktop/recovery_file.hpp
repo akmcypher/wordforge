@@ -16,6 +16,13 @@ class RecoveryFile {
     void write(const Document &);
     Document read() const;
     void clear();
+    // Gives up the lock without removing the file, so another RecoveryFile can take it.
+    void release() {
+        lock_.unlock();
+    }
+    // Makes `abandoned`'s snapshot this one's, by moving its file over this one's; both must
+    // be locked. `abandoned` is left without a file.
+    void takeOver(RecoveryFile &abandoned);
     static QString directory();
     static QString newPath();
 

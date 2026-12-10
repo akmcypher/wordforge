@@ -1390,6 +1390,90 @@ class DesktopTest : public QObject {
         abandoned.clear();
         QVERIFY(!QFile::exists(path));
     }
+    void draftsAreRecoveredOnTheWorkerAndKeptAsTheWindowsSnapshot() {
+        // Test mode keeps the recovery directory apart from the user's.
+        const QDir recovery(wf::RecoveryFile::directory());
+        const auto existing = recovery.entryList({"*.wfg"}, QDir::Files);
+        for (const auto &name : existing)
+            QFile::remove(recovery.filePath(name));
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < 4000; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"A paragraph of an abandoned draft", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        QString draftPath;
+        {
+            // Left by a session that ended without clearing it.
+            wf::RecoveryFile draft(wf::RecoveryFile::newPath());
+            draft.write(document);
+            draftPath = draft.path();
+        }
+        // Restores drafts, discards unsaved changes and acknowledges errors.
+        QStringList shown;
+        QTimer answering;
+        answering.setInterval(5);
+        connect(&answering, &QTimer::timeout, this, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                shown << box->text();
+                for (const auto button : {QMessageBox::Yes, QMessageBox::Discard, QMessageBox::Ok})
+                    if (auto *answer = box->button(button)) {
+                        answer->click();
+                        break;
+                    }
+            }
+        });
+        answering.start();
+        {
+            wf::MainWindow window;
+            window.show();
+            window.recoverDrafts();
+            QCOMPARE(shown.size(), 1);
+            // Read, validated and prepared on the worker; the window keeps responding.
+            QVERIFY(window.opening());
+            QCOMPARE(window.statusBar()->currentMessage(), QString("Recovering draft…"));
+            QTRY_VERIFY(!window.opening());
+            QCOMPARE(window.pageView()->document().paragraphs.size(), std::size_t(4000));
+            QCOMPARE(window.pageView()->document().paragraphs[0].text(),
+                     u"A paragraph of an abandoned draft");
+            QVERIFY(window.pageView()->tookPreparedLayout());
+            QVERIFY(window.windowTitle().contains("*"));
+            // The draft's file is now this window's snapshot: the draft is gone and one
+            // snapshot holds the document.
+            QVERIFY(!QFile::exists(draftPath));
+            const auto snapshots = recovery.entryList({"*.wfg"}, QDir::Files);
+            QCOMPARE(snapshots.size(), 1);
+            {
+                wf::RecoveryFile competing(recovery.filePath(snapshots.first()));
+                QVERIFY(!competing.locked()); // still the window's
+            }
+            QFile file(recovery.filePath(snapshots.first()));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(wf::parseNative(file.readAll().toStdString()).paragraphs.size(),
+                     std::size_t(4000));
+        }
+        // A draft that cannot be read stays for a later session, and the error is shown.
+        shown.clear();
+        for (const auto &name : recovery.entryList({"*.wfg"}, QDir::Files))
+            QFile::remove(recovery.filePath(name));
+        {
+            QFile broken(wf::RecoveryFile::newPath());
+            QVERIFY(broken.open(QIODevice::WriteOnly));
+            broken.write("not a native document");
+            draftPath = broken.fileName();
+        }
+        {
+            wf::MainWindow window;
+            window.show();
+            window.pageView()->insertText("Kept");
+                window.recoverDrafts();
+            QTRY_VERIFY(!window.opening());
+            QTRY_COMPARE(shown.size(), 3); // restore?, unsaved changes?, the error
+            QVERIFY(QFile::exists(draftPath));
+        }
+        QFile::remove(draftPath);
+    }
     void recoverySurvivesAKilledProcess() {
         const auto childPath = qEnvironmentVariable("WORDFORGE_CRASH_TEST_PATH");
         if (!childPath.isEmpty()) {

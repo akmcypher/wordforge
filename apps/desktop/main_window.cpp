@@ -157,6 +157,15 @@ void MainWindow::clearRecovery() {
         statusBar()->showMessage(QString("Recovery cleanup failed: ") + error.what());
     }
 }
+struct MainWindow::OpenedFile {
+    const DocumentFormatInfo *format;
+    ValidatedDocument document;
+    // What composing it derives from the document alone, prepared with it (on the worker
+    // thread when opening in the background), so the first screen is composed sooner.
+    LayoutEngine::Prepared layout;
+    std::vector<std::string> warnings;
+    std::optional<PlainTextFormat> textFormat;
+};
 void MainWindow::recoverDrafts() {
     const QDir directory(RecoveryFile::directory());
     for (const auto &name : directory.entryList({"*.wfg"}, QDir::Files, QDir::Time)) {
@@ -175,24 +184,39 @@ void MainWindow::recoverDrafts() {
                 abandoned.clear();
                 continue;
             }
-            auto document = abandoned.read();
             if (!confirmDiscard())
                 return;
-            // Commit to the view first; failed layout must preserve the abandoned draft.
-            view_->setDocument(std::move(document));
-            path_.clear();
-            textFormat_.reset();
-            dirty_ = true;
-            finishCheckpoint();
-            recovery_.write(view_->document());
-            abandoned.clear();
-            updateStatus();
+            // The draft is read, validated and prepared for layout on the worker. It keeps
+            // its lock until it is adopted, and stays if it cannot be.
+            abandoned.release();
+            const auto draft = std::make_shared<RecoveryFile>(abandoned.path());
+            openInBackground(
+                "Recovering draft…",
+                [draft] { return preparedForOpening(draft->read()); },
+                [this, draft](OpenedFile &&opened) { adoptDraft(*draft, std::move(opened)); });
             return;
         } catch (const std::exception &error) {
             showError(QString::fromUtf8(error.what()));
             return;
         }
     }
+}
+void MainWindow::adoptDraft(RecoveryFile &abandoned, OpenedFile &&opened) {
+    // Commit to the view first; failed layout must preserve the abandoned draft.
+    view_->setDocument(std::move(opened.document), std::move(opened.layout));
+    path_.clear();
+    textFormat_.reset();
+    dirty_ = true;
+    finishCheckpoint();
+    // The draft's file becomes this window's snapshot as it is, rather than being written
+    // again from the document here.
+    try {
+        recovery_.takeOver(abandoned);
+    } catch (const std::exception &) {
+        recovery_.write(view_->document());
+        abandoned.clear();
+    }
+    updateStatus();
 }
 void MainWindow::showError(const QString &error) {
     QMessageBox::critical(this, "Wordforge", error);
@@ -209,15 +233,6 @@ bool MainWindow::confirmDiscard() {
     }
     return result == QMessageBox::Discard;
 }
-struct MainWindow::OpenedFile {
-    const DocumentFormatInfo *format;
-    ValidatedDocument document;
-    // What composing it derives from the document alone, prepared with it (on the worker
-    // thread when opening in the background), so the first screen is composed sooner.
-    LayoutEngine::Prepared layout;
-    std::vector<std::string> warnings;
-    std::optional<PlainTextFormat> textFormat;
-};
 void MainWindow::openFile(const QString &path, std::string_view textEncoding) {
     adopt(path, readForOpening(path, textEncoding));
 }
@@ -228,22 +243,30 @@ void MainWindow::openOnStartup(const QString &path, bool forSnapshot) {
         openFileInBackground(path);
 }
 void MainWindow::openFileInBackground(const QString &path, const std::string &textEncoding) {
+    openInBackground(
+        "Opening " + QFileInfo(path).fileName() + "…",
+        [path, textEncoding] { return readForOpening(path, textEncoding); },
+        [this, path](OpenedFile &&opened) { adopt(path, std::move(opened)); });
+}
+void MainWindow::openInBackground(const QString &message, std::function<OpenedFile()> read,
+                                  std::function<void(OpenedFile &&)> adopt) {
     abandonOpening();
     const auto run = ++openingRun_;
     openingRevision_ = view_->document().revision;
-    statusBar()->showMessage("Opening " + QFileInfo(path).fileName() + "…");
-    opening_ = std::thread([this, run, path, textEncoding] {
+    adoptingOpened_ = std::move(adopt);
+    statusBar()->showMessage(message);
+    opening_ = std::thread([this, run, read = std::move(read)] {
         try {
-            opened_ = std::make_unique<OpenedFile>(readForOpening(path, textEncoding));
+            opened_ = std::make_unique<OpenedFile>(read());
         } catch (...) {
             openingError_ = std::current_exception();
         }
         QMetaObject::invokeMethod(
             this,
-            [this, run, path] {
+            [this, run] {
                 if (run == openingRun_ && opening_.joinable()) {
                     opening_.join();
-                    adoptOpened(path);
+                    adoptOpened();
                 }
             },
             Qt::QueuedConnection);
@@ -254,18 +277,20 @@ void MainWindow::abandonOpening() {
         opening_.join();
     opened_.reset();
     openingError_ = nullptr;
+    adoptingOpened_ = nullptr;
 }
-void MainWindow::adoptOpened(const QString &path) {
+void MainWindow::adoptOpened() {
     statusBar()->clearMessage();
     auto opened = std::move(opened_);
     const auto error = std::exchange(openingError_, nullptr);
+    const auto adopting = std::exchange(adoptingOpened_, nullptr);
     try {
         if (error)
             std::rethrow_exception(error);
         // Edits made while the file was read would be lost: ask, as before opening.
         if (view_->document().revision != openingRevision_ && !confirmDiscard())
             return;
-        adopt(path, std::move(*opened));
+        adopting(std::move(*opened));
     } catch (const std::exception &failure) {
         showError(QString::fromUtf8(failure.what()));
     } catch (...) {
@@ -307,10 +332,16 @@ MainWindow::OpenedFile MainWindow::readForOpening(const QString &path,
         throw std::runtime_error("Document exceeds the current 16 MiB file limit");
     const auto bytes = file.readAll();
     auto imported = readDocumentFile(format->format, bytes.toStdString(), pictureToPng, textEncoding);
-    ValidatedDocument document(std::move(imported.document));
-    auto layout = LayoutEngine::prepare(document.document());
-    return {format, std::move(document), std::move(layout), std::move(imported.warnings),
-            std::move(imported.textFormat)};
+    auto opened = preparedForOpening(std::move(imported.document));
+    opened.format = format;
+    opened.warnings = std::move(imported.warnings);
+    opened.textFormat = std::move(imported.textFormat);
+    return opened;
+}
+MainWindow::OpenedFile MainWindow::preparedForOpening(Document document) {
+    ValidatedDocument validated(std::move(document));
+    auto layout = LayoutEngine::prepare(validated.document());
+    return {nullptr, std::move(validated), std::move(layout), {}, {}};
 }
 void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat) {
     const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());

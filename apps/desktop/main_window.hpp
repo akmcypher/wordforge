@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,9 +71,16 @@ class MainWindow : public QMainWindow {
     std::uint64_t openingRevision_ = 0;
     std::unique_ptr<OpenedFile> opened_;
     std::exception_ptr openingError_;
+    // What the interface thread does with opened_ once opening_ hands it back.
+    std::function<void(OpenedFile &&)> adoptingOpened_;
     static OpenedFile readForOpening(const QString &path, std::string_view textEncoding);
+    static OpenedFile preparedForOpening(Document);
+    // Runs `read` on opening_ and then `adopt` on this thread, unless abandoned first.
+    void openInBackground(const QString &message, std::function<OpenedFile()> read,
+                          std::function<void(OpenedFile &&)> adopt);
     void adopt(const QString &path, OpenedFile &&);
-    void adoptOpened(const QString &path);
+    void adoptDraft(RecoveryFile &abandoned, OpenedFile &&);
+    void adoptOpened();
     void abandonOpening();
     RecoveryFile recovery_{RecoveryFile::newPath()};
     // The periodic snapshot is serialized and written on checkpointing_ from a copy of the
