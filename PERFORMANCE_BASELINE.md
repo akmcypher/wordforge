@@ -1,5 +1,14 @@
 # Performance evidence register
 
+## Drafts recovered on a worker (2026-12-10, 0.6.25)
+
+Restoring an abandoned draft reads, validates and prepares it on the opening worker and
+keeps its file as the window's snapshot. At 80,000 paragraphs the longest event-loop pass
+fell from 1,160–1,176 to 20.6–21.7 ms and the draft is shown in 506–527 instead of
+1,160–1,176 ms; at 40,000, 581–632 to 17.5–19.9 ms
+(`wordforge_desktop_benchmark --recover-draft N`). See
+`docs/evidence/2026-12-10-draft-recovery.md`.
+
 ## Command-line files opened after the window is shown (2026-12-10, 0.6.25)
 
 A file named on the command line opens in the background once the window is shown. At

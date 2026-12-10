@@ -42,6 +42,10 @@ cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry o
   file that cannot be opened no longer ends start-up. At 80,000 paragraphs start-up used
   to wait 479–543 ms; the longest pause is now 15–18 ms. See
   `docs/evidence/2026-12-10-command-line-opening.md`.
+- Drafts left by an earlier session are recovered on the worker, and the draft's file
+  becomes the window's snapshot instead of being written again. At 80,000 paragraphs the
+  window used to freeze for 1,160–1,176 ms; the longest pause is now 21–22 ms. See
+  `docs/evidence/2026-12-10-draft-recovery.md`.
 
 ## 0.6.24 engineering hardening
 
