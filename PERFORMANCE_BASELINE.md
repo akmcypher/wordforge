@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Command-line files opened after the window is shown (2026-12-10, 0.6.25)
+
+A file named on the command line opens in the background once the window is shown. At
+80,000 native paragraphs (15.17 MiB) start-up used to wait 479–543 ms; the longest
+event-loop pass is now 14.6–18.2 ms, and the document appears as soon as before
+(`wordforge_desktop_benchmark --open 80000 wfg`). See
+`docs/evidence/2026-12-10-command-line-opening.md`.
+
 ## First screen prepared on the opening worker (2026-12-07, 0.6.24)
 
 Opening a file in the background prepares the first screen's layout inputs and stamps

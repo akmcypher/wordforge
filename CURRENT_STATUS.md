@@ -38,6 +38,10 @@ cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry o
 
 - 0.6.24 is released; its open items carry over to 0.6.25, tracked in
   `docs/compat/0.6.25.md`.
+- A file named on the command line opens on the worker after the window is shown, and a
+  file that cannot be opened no longer ends start-up. At 80,000 paragraphs start-up used
+  to wait 479–543 ms; the longest pause is now 15–18 ms. See
+  `docs/evidence/2026-12-10-command-line-opening.md`.
 
 ## 0.6.24 engineering hardening
 
