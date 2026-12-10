@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Smaller paragraphs and runs (2026-12-10, 0.6.25)
+
+Section breaks and floating picture placements are kept on the heap (`HeapOptional`): a
+paragraph is 216 instead of 728 bytes and a run 216 instead of 288. Committed memory
+after paginating fell from 390–391 to 304 MiB at 5,334 pages and from 614–615 to 452–453
+MiB at 10,000; export time is unchanged (`wordforge_desktop_benchmark --pdf N`). See
+`docs/evidence/2026-12-10-smaller-paragraphs.md`.
+
 ## Saving on a worker (2026-12-10, 0.6.25)
 
 Save and Save As serialize and write on a worker thread, and clearing the recovery
