@@ -26,13 +26,13 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.24 | fec9c7b | Published 2026-12-07 with tag v0.6.24 (run 47693453032) |
-| Snap edge (amd64 170 / arm64 169) | 0.6.24-preview | fec9c7b | Publication run 47693448253 passed |
-| Snap stable (amd64 170 / arm64 169) | 0.6.24-preview | fec9c7b | Verified promotion run 47695575102 |
+| GitHub release (Windows x64/ARM64) | 0.6.25 | 123c3c0 | Published 2026-12-11 with tag v0.6.25 (run 48783620690) |
+| Snap edge (amd64 179 / arm64 178) | 0.6.25-preview | 123c3c0 | Publication run 48783587971 passed |
+| Snap stable (amd64 179 / arm64 178) | 0.6.25-preview | 123c3c0 | Verified promotion run 48786833085 |
 
-Published channels read WFG1–25, including native files over 16 MiB of XML that 0.6.23
-cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry over to
-0.6.25 (see `docs/compat/0.6.25.md`).
+Published channels read WFG1–25; native files are unchanged from 0.6.24. Release notes
+are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
+`docs/compat/0.6.26.md`).
 
 ## 0.6.26 engineering hardening
 

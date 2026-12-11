@@ -6,8 +6,9 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- 0.6.25 is being released (2026-12-11) and the owner approved promoting it to Snap
-  stable. Remaining items carry over to 0.6.26 as listed in `docs/compat/0.6.26.md`.
+- 0.6.25 is released (2026-12-11, tag v0.6.25, commit 123c3c0): GitHub release with
+  Windows x64/ARM64 installers (run 48783620690), and Snap stable amd64 179 / arm64 178
+  (promotion run 48786833085). Remaining items carry over to 0.6.26 as listed in `docs/compat/0.6.26.md`.
   Release notes: `docs/releases/v0.6.25.md`. Native files are unchanged from 0.6.24.
 
 - 0.6.24 is released (2026-12-07, tag v0.6.24, commit fec9c7b): GitHub release with
