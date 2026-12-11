@@ -16,14 +16,16 @@ about 1.1 KiB per short paragraph. Measuring the types showed where it went:
   takes one pointer when empty, copies and compares by value, and offers the
   `std::optional` operations the code uses.
 - **Where it is used:** `Paragraph::sectionBreak` and `InlineImage::floating`.
-- **Sizes:** a `Paragraph` is now 216 bytes and a `Run` 216 bytes, on 64-bit builds.
+- **Sizes:** a `Paragraph` is now 216 bytes and a `Run` 216 bytes with libc++ (Windows),
+  and 224 and 248 bytes with libstdc++ (Ubuntu), whose strings are larger.
 - **Formats:** file formats, native versions and results are unchanged; only the in-memory
   representation changed.
 
 ## Tests
 
 - **`Document.RareParagraphAndPictureMembersAreKeptOffTheValue`:**
-  - It bounds both sizes.
+  - An absent section break or placement costs one pointer, and both types stay under 256
+    bytes with either standard library.
   - Section breaks and floating placements copy as independent values and compare by
     value.
   - `value()` on an empty one throws, as `std::optional`'s does.

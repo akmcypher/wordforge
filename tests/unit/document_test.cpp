@@ -8,9 +8,13 @@ using namespace wf;
 // break, and as many runs, nearly all without a floating picture. Those are kept on the heap
 // so that an ordinary paragraph and run stay small; they copy and compare as values.
 TEST(Document, RareParagraphAndPictureMembersAreKeptOffTheValue) {
-    // 216 bytes each on 64-bit builds; 728 and 288 when both were held inline.
-    EXPECT_LE(sizeof(Paragraph), 216u);
-    EXPECT_LE(sizeof(wf::Run), 216u);
+    // An absent one costs a pointer. A paragraph is then 216 bytes with libc++ (Windows) and
+    // 224 with libstdc++ (Ubuntu), whose strings are larger; a run 216 and 248. Held inline
+    // they were 728 and 288 with libc++.
+    EXPECT_EQ(sizeof(HeapOptional<SectionBreak>), sizeof(void *));
+    EXPECT_EQ(sizeof(HeapOptional<FloatingImage>), sizeof(void *));
+    EXPECT_LT(sizeof(Paragraph), 256u);
+    EXPECT_LT(sizeof(wf::Run), 256u);
     Paragraph plain(1), broken(2);
     EXPECT_FALSE(plain.sectionBreak);
     EXPECT_TRUE(plain.sectionBreak == std::nullopt);
