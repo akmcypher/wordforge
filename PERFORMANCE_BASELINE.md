@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Native documents past 64 MiB (2026-12-11, 0.6.26)
+
+Native packages may expand to 256 MiB of XML. For 450,000 short paragraphs (15,000 pages,
+1.29 MiB stored), which were refused before: the recovery snapshot is written in 4.6–5.9 s
+on its worker, saving takes 4.5–4.6 s on the worker and opening shows the document after
+2.99–3.02 s; the longest interface pass is 61 ms (`wordforge_desktop_benchmark --recovery
+/ --save / --open 450000`). See `docs/evidence/2026-12-11-native-past-64-mib.md`.
+
 ## Smaller layout checkpoints (2026-12-11, 0.6.25)
 
 The engine's per-paragraph checkpoint keeps 32-bit counts and its waiting footnotes on the

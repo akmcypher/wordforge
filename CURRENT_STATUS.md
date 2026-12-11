@@ -39,6 +39,10 @@ are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
 - 0.6.25 is released; its open items carry over to 0.6.26, tracked in
   `docs/compat/0.6.26.md`. The release state table above is updated once the tag's
   Windows installers, edge snaps and stable promotion are verified.
+- Native packages may expand to 256 MiB of XML (about 44,000 pages of short paragraphs)
+  instead of 64 MiB; DOCX and ODT keep 64 MiB. 15,000 pages now save, get recovery
+  snapshots and reopen. 0.6.25 cannot open these files. See
+  `docs/evidence/2026-12-11-native-past-64-mib.md`.
 
 ## 0.6.25 engineering hardening
 
