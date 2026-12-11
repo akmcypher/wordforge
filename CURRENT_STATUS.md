@@ -34,6 +34,12 @@ Published channels read WFG1–25, including native files over 16 MiB of XML tha
 cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry over to
 0.6.25 (see `docs/compat/0.6.25.md`).
 
+## 0.6.26 engineering hardening
+
+- 0.6.25 is released; its open items carry over to 0.6.26, tracked in
+  `docs/compat/0.6.26.md`. The release state table above is updated once the tag's
+  Windows installers, edge snaps and stable promotion are verified.
+
 ## 0.6.25 engineering hardening
 
 - 0.6.24 is released; its open items carry over to 0.6.25, tracked in
