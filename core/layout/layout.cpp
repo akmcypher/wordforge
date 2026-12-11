@@ -632,6 +632,32 @@ void LayoutEngine::adopt(Prepared &&prepared) {
     prepared_ = std::move(prepared);
     tookPrepared_ = false;
 }
+LayoutEngine::SavedState::SavedState(const State &state)
+    : y(state.y), sectionTop(state.sectionTop), sectionBottom(state.sectionBottom),
+      notesHeight(state.notesHeight), pageIndex(static_cast<std::uint32_t>(state.pageIndex)),
+      column(static_cast<std::uint32_t>(state.column)),
+      notesSoFar(static_cast<std::uint32_t>(state.notesSoFar)),
+      endnotes(static_cast<std::uint32_t>(state.endnotes)) {
+    // One checkpoint per paragraph of a long document: 80 bytes on 64-bit builds (128 when
+    // it kept a State as it is, with size_t counts and its footnotes inline).
+    static_assert(sizeof(Checkpoint) <= 80);
+    if (!state.pageNotes.empty())
+        pageNotes = state.pageNotes;
+}
+LayoutEngine::SavedState::operator State() const {
+    State state;
+    state.pageIndex = pageIndex;
+    state.column = column;
+    state.notesSoFar = notesSoFar;
+    state.endnotes = endnotes;
+    state.y = y;
+    state.sectionTop = sectionTop;
+    state.sectionBottom = sectionBottom;
+    state.notesHeight = notesHeight;
+    if (pageNotes)
+        state.pageNotes = *pageNotes;
+    return state;
+}
 bool LayoutEngine::takePrepared(const Document &document, std::vector<Checkpoint> &checkpoints) {
     const auto data = std::move(prepared_.data_);
     const auto count = document.paragraphs.size();
@@ -1082,20 +1108,22 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     auto record = [&](Checkpoint &checkpoint) {
         checkpoint.valid = true;
         checkpoint.state = state;
-        checkpoint.state.endnotes = endnoteIds.size();
-        checkpoint.lines = result.lines.size();
-        checkpoint.cells = result.cells.size();
-        checkpoint.notes = result.notes.size();
-        checkpoint.separators = result.noteSeparators.size();
+        checkpoint.state.endnotes = static_cast<std::uint32_t>(endnoteIds.size());
+        checkpoint.lines = static_cast<std::uint32_t>(result.lines.size());
+        checkpoint.cells = static_cast<std::uint32_t>(result.cells.size());
+        checkpoint.notes = static_cast<std::uint32_t>(result.notes.size());
+        checkpoint.separators = static_cast<std::uint32_t>(result.noteSeparators.size());
     };
-    auto sameState = [](const State &a, const State &b) {
+    auto sameState = [](const State &a, const SavedState &b) {
+        static const std::vector<NoteBlock> none;
+        const auto &notes = b.pageNotes ? *b.pageNotes : none;
         if (a.y != b.y || a.column != b.column || a.sectionTop != b.sectionTop ||
             a.sectionBottom != b.sectionBottom ||
             a.notesSoFar != b.notesSoFar || a.endnotes != b.endnotes ||
-            a.notesHeight != b.notesHeight || a.pageNotes.size() != b.pageNotes.size())
+            a.notesHeight != b.notesHeight || a.pageNotes.size() != notes.size())
             return false;
         for (std::size_t i = 0; i < a.pageNotes.size(); ++i) {
-            const auto &x = a.pageNotes[i], &z = b.pageNotes[i];
+            const auto &x = a.pageNotes[i], &z = notes[i];
             if (x.id != z.id || x.text != z.text || x.number != z.number || x.height != z.height)
                 return false;
         }
@@ -1128,8 +1156,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                static_cast<std::ptrdiff_t>(from.notes);
         const auto ruleShift = static_cast<std::ptrdiff_t>(result.noteSeparators.size()) -
                                static_cast<std::ptrdiff_t>(from.separators);
-        auto shift = [](std::size_t &value, std::ptrdiff_t by) {
-            value = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(value) + by);
+        auto shift = [](auto &value, std::ptrdiff_t by) {
+            value = static_cast<std::remove_reference_t<decltype(value)>>(
+                static_cast<std::ptrdiff_t>(value) + by);
         };
         const auto headerParagraph = [&](std::size_t old) {
             const auto id = oldIds.at(old);

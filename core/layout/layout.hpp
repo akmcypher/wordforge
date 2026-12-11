@@ -223,10 +223,22 @@ class LayoutEngine {
         double y = 0, sectionTop = 0, sectionBottom = 0, notesHeight = 0;
         std::vector<NoteBlock> pageNotes; // footnotes waiting for the bottom of this page
     };
+    // A State as a checkpoint keeps it. A long document has a checkpoint per paragraph, so
+    // counts are 32 bits (a document's pages, lines and notes stay far below 2^32) and the
+    // footnotes waiting for the page, which nearly every paragraph has none of, are on the
+    // heap.
+    struct SavedState {
+        double y = 0, sectionTop = 0, sectionBottom = 0, notesHeight = 0;
+        std::uint32_t pageIndex = 0, column = 0, notesSoFar = 0, endnotes = 0;
+        HeapOptional<std::vector<NoteBlock>> pageNotes;
+        SavedState() = default;
+        SavedState(const State &);
+        operator State() const;
+    };
     struct Checkpoint {
+        SavedState state;
+        std::uint32_t lines = 0, cells = 0, notes = 0, separators = 0; // output so far
         bool valid = false; // false inside a table row group
-        State state;
-        std::size_t lines = 0, cells = 0, notes = 0, separators = 0; // output so far
     };
     Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     // A paragraph's lines at `width` from offset `from`, measured or from the cache.
