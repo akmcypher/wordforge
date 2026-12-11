@@ -34,6 +34,12 @@ Published channels read WFG1–25; native files are unchanged from 0.6.24. Relea
 are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
 `docs/compat/0.6.26.md`).
 
+## 0.6.27 engineering hardening
+
+- 0.6.26 is released; its open items carry over to 0.6.27, tracked in
+  `docs/compat/0.6.27.md`. The release state table above is updated once the tag's
+  Windows installers and edge snaps are verified.
+
 ## 0.6.26 engineering hardening
 
 - 0.6.25 is released; its open items carry over to 0.6.26, tracked in
