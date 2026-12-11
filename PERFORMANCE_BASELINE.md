@@ -1,5 +1,19 @@
 # Performance evidence register
 
+## Smaller layout checkpoints (2026-12-11, 0.6.25)
+
+The engine's per-paragraph checkpoint keeps 32-bit counts and its waiting footnotes on the
+heap: 80 instead of 128 bytes. Committed memory after paginating fell from 452 to 439 MiB
+at 10,000 pages and from 303–304 to 295–297 MiB at 5,334; export time is unchanged
+(`wordforge_desktop_benchmark --pdf N`). See `docs/evidence/2026-12-11-smaller-checkpoints.md`.
+
+## Plain-text export on a worker (2026-12-11, 0.6.25)
+
+Export as plain text encodes and writes on the save worker. For 300,000 paragraphs (13.7
+MiB) the interface thread was blocked 195–210 ms; its longest pass is now 1.3–2.3 ms
+(`wordforge_desktop_benchmark --save 300000 txt`). See
+`docs/evidence/2026-12-11-text-export-off-thread.md`.
+
 ## Smaller paragraphs and runs (2026-12-10, 0.6.25)
 
 Section breaks and floating picture placements are kept on the heap (`HeapOptional`): a

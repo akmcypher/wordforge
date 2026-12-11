@@ -52,6 +52,12 @@ cannot open. Release notes are in `docs/releases/v0.6.24.md`. Open items carry o
 - Section breaks and floating picture placements are kept on the heap, so a paragraph is
   216 instead of 728 bytes. Committed memory after paginating 10,000 pages fell from 615 to
   452 MiB. See `docs/evidence/2026-12-10-smaller-paragraphs.md`.
+- Export as plain text encodes and writes on the save worker: the window's longest pause
+  for 300,000 paragraphs is 1.3–2.3 ms instead of 195–210 ms. See
+  `docs/evidence/2026-12-11-text-export-off-thread.md`.
+- The layout engine's per-paragraph checkpoint is 80 instead of 128 bytes, so committed
+  memory after paginating 10,000 pages is 439 MiB (452 before, 615 at the start of 0.6.25).
+  See `docs/evidence/2026-12-11-smaller-checkpoints.md`.
 
 ## 0.6.24 engineering hardening
 
