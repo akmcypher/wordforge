@@ -100,6 +100,31 @@ CTest as `self_test`, checks without opening a window:
 * the clipboard (the user's clipboard contents are put back) and that the
   per-user data folder is writable.
 
+## Microsoft Store package (MSIX)
+
+`windows-release.yml` also packs each architecture's staged folder into
+`Wordforge-<version>-windows-<arch>.msix` (`tools/package-msix.ps1`, manifest and logos in
+`packaging/windows/msix`). The package is a full-trust desktop app for Windows 10 1903 and
+later. It declares `.wfg` as its document type and opens `.docx`, `.odt` and `.txt`, and it adds a
+`wordforge` command-line alias. It is uploaded as the `wordforge-msix-<arch>` artifact and is
+not attached to GitHub releases, because it is unsigned: the Store signs what it publishes.
+
+`tools/test-msix-package.ps1` signs a copy with a throwaway certificate, installs it, runs
+`--self-test` through the alias with package identity, and removes it again. It needs an
+administrator shell and the Windows SDK.
+
+Publishing it needs the owner:
+
+1. A Microsoft Partner Center developer account, and the name Wordforge reserved there.
+2. From the app's Product identity page, set the repository variables
+   `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER` (Package/Identity/Publisher,
+   `CN=...`) and `MSIX_PUBLISHER_DISPLAY_NAME`. Without them the package carries the
+   development identity `Wordforge.Development`, which the Store refuses.
+3. Run the Windows release workflow (a `v*` tag or a manual run), download both
+   `wordforge-msix-*` artifacts, and upload the two `.msix` files in a new submission
+   with the listing, age rating and privacy policy. The `runFullTrust` capability needs a
+   short justification (a desktop word processor that opens and saves the user's files).
+
 ## Evidence and limits
 
 * 2026-11-13, Windows 11 ARM64 (Snapdragon, the developer's machine): ARM64
@@ -113,6 +138,7 @@ CTest as `self_test`, checks without opening a window:
   reader, or with a physical printer. Interactive features (editing, tables,
   pictures, undo, themes, recovery, dialogs) are covered by the desktop test suite
   on Windows rather than by the package test.
-* The packages and installers are not code-signed, so SmartScreen warns on first run.
-  Signing (Microsoft Store/MSIX, SignPath or Azure Trusted Signing) needs an account
-  in the publisher's name and is not set up.
+* The ZIPs and installers are not code-signed, so SmartScreen warns on first run.
+  Signing them (SignPath or Azure Trusted Signing) needs an account in the publisher's
+  name and is not set up. The MSIX is signed by the Store once it is published there,
+  which also needs the owner's Partner Center account (see above).

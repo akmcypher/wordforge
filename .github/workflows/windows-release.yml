@@ -4,7 +4,11 @@ name: Windows release
 # then checks each with tools/test-windows-package.ps1: unzipped, or silently installed and then
 # uninstalled, in a Unicode folder with no MSYS2 or other development folders on PATH. A pushed
 # v* tag publishes the ZIPs, installers and checksums as a versioned GitHub release; pull
-# requests touching Windows packaging only build and test.
+# requests touching Windows packaging only build and test. Each run also packs an MSIX for
+# the Microsoft Store (tools/package-msix.ps1), tests it with tools/test-msix-package.ps1 and
+# uploads it as its own artifact for submission in Partner Center; it is not released here.
+# The repository variables MSIX_IDENTITY_NAME, MSIX_PUBLISHER and MSIX_PUBLISHER_DISPLAY_NAME
+# hold the Store identity; without them the package has a development identity.
 on:
   push:
     tags: ['v*']
@@ -16,6 +20,8 @@ on:
       - 'packaging/windows/**'
       - 'tools/package-windows.py'
       - 'tools/test-windows-package.ps1'
+      - 'tools/package-msix.ps1'
+      - 'tools/test-msix-package.ps1'
       - 'apps/desktop/self_test.*'
       - 'tools/build-skia-msys2.sh'
   workflow_dispatch:
@@ -134,6 +140,34 @@ jobs:
             out/*.zip
             out/*-setup.exe
             out/*.sha256
+            !out/*.msix.sha256
+          if-no-files-found: error
+      - name: Build the Store package (MSIX)
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $zip = Get-ChildItem out\Wordforge-*-windows-${{ matrix.arch }}.zip | Select-Object -First 1
+          $stage = Join-Path $zip.DirectoryName $zip.BaseName
+          $identity = @{}
+          if ($env:MSIX_IDENTITY_NAME) { $identity.IdentityName = $env:MSIX_IDENTITY_NAME }
+          if ($env:MSIX_PUBLISHER) { $identity.Publisher = $env:MSIX_PUBLISHER }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $identity.PublisherDisplayName = $env:MSIX_PUBLISHER_DISPLAY_NAME }
+          & tools\package-msix.ps1 -Stage $stage -Version ($zip.BaseName -split '-')[1] `
+            -Arch ${{ matrix.arch }} -OutputDir out @identity
+      - name: Test the Store package (sign a copy, install, self-test, remove)
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem out\Wordforge-*-windows-${{ matrix.arch }}.msix | Select-Object -First 1
+          & tools\test-msix-package.ps1 -Package $msix.FullName
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wordforge-msix-${{ matrix.arch }}
+          path: |
+            out/*.msix
+            out/*.msix.sha256
           if-no-files-found: error
 
   release:
@@ -149,6 +183,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           path: dist
+          pattern: wordforge-windows-*
           merge-multiple: true
       - name: Publish the GitHub release
         env:
