@@ -2005,6 +2005,24 @@ class DesktopTest : public QObject {
         QTRY_COMPARE(shown.size(), 1);
         QVERIFY(window.windowTitle().startsWith("long.wfg *"));
 
+        // A plain-text export is written the same way, in the chosen encoding, and leaves the
+        // document as it was (still unsaved, still long.wfg).
+        {
+            wf::PlainTextFormat options;
+            options.encoding = "UTF-16LE";
+            const auto text = directory.filePath("words.txt");
+            window.saveFileInBackground(text, &options);
+            QVERIFY(window.saving());
+            QTRY_VERIFY(!window.saving());
+            QCOMPARE(window.statusBar()->currentMessage(), QString("Exported words.txt"));
+            QVERIFY(window.windowTitle().startsWith("long.wfg *"));
+            QFile file(text);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto bytes = file.readAll();
+            QVERIFY(bytes.size() > 4000 * 2 * 30);
+            QCOMPARE(bytes.mid(0, 2), QByteArray("E\0", 2));
+        }
+
         // Closing waits for a save in progress instead of asking about its changes.
         shown.clear();
         window.saveFileInBackground(path);

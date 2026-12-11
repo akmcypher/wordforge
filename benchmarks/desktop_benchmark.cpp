@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
         const auto *format = wf::documentFormatForExtension(extension);
         if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) || !format ||
             !format->canSave) {
-            std::fputs("Usage: wordforge_desktop_benchmark --save [paragraphs] [wfg|docx|odt]\n",
+            std::fputs("Usage: wordforge_desktop_benchmark --save [paragraphs] [wfg|docx|odt|txt]\n",
                        stderr);
             return 2;
         }
@@ -272,7 +272,9 @@ int main(int argc, char **argv) {
         timer.restart();
         window.saveFileInBackground(path);
         passes.push_back(timer.nsecsElapsed() / 1e6);
-        while (window.saving() || window.windowTitle().contains(" *")) {
+        // A plain-text export does not mark the document saved.
+        const bool formatted = format->format != wf::DocumentFormat::PlainText;
+        while (window.saving() || (formatted && window.windowTitle().contains(" *"))) {
             QElapsedTimer pass;
             pass.start();
             QApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);

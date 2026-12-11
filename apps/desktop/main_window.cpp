@@ -381,7 +381,7 @@ void MainWindow::saveFile(const QString &path, const PlainTextFormat *textFormat
     if (format->format != DocumentFormat::PlainText)
         markSaved(path, view_->document().revision);
 }
-void MainWindow::saveFileInBackground(const QString &path) {
+void MainWindow::saveFileInBackground(const QString &path, const PlainTextFormat *textFormat) {
     finishSaving();
     const auto *format = documentFormatForExtension(QFileInfo(path).suffix().toStdString());
     if (!format || !format->canSave)
@@ -391,7 +391,8 @@ void MainWindow::saveFileInBackground(const QString &path) {
     // The copy shares the document's paragraphs, so taking it is cheap; serializing it is
     // what takes long.
     saving_ = std::thread([this, run, path, format, document = view_->document(),
-                           options = textFormat_.value_or(PlainTextFormat{})] {
+                           options = textFormat ? *textFormat
+                                                : textFormat_.value_or(PlainTextFormat{})] {
         SavedFile saved{path, format->format != DocumentFormat::PlainText, document.revision, {}};
         try {
             writeFile(path, *format, document, options);
@@ -428,6 +429,8 @@ void MainWindow::finishSaving() {
     if (saved->formatted) {
         markSaved(saved->path, saved->revision);
         statusBar()->showMessage("Saved " + QFileInfo(saved->path).fileName(), 3000);
+    } else {
+        statusBar()->showMessage("Exported " + QFileInfo(saved->path).fileName(), 3000);
     }
 }
 void MainWindow::markSaved(const QString &path, std::uint64_t revision) {
@@ -480,7 +483,7 @@ void MainWindow::exportText() {
     if (!path.endsWith(".txt", Qt::CaseInsensitive))
         path += ".txt";
     try {
-        saveFile(path, &options);
+        saveFileInBackground(path, &options);
     } catch (const std::exception &error) {
         showError(QString::fromUtf8(error.what()));
     }

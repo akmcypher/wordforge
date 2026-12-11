@@ -49,7 +49,9 @@ class MainWindow : public QMainWindow {
     // responding, then marks it saved (unless it was edited meanwhile) or shows the error.
     // Anything that needs the result first (closing, asking about unsaved changes, replacing
     // the document, another save) waits for it.
-    void saveFileInBackground(const QString &);
+    // A plain-text export (with `textFormat`, or the document's own) is written the same way
+    // but does not mark the document saved.
+    void saveFileInBackground(const QString &, const PlainTextFormat *textFormat = nullptr);
     bool saving() const {
         return saving_.joinable();
     }
