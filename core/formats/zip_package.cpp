@@ -5,10 +5,6 @@
 #include <zip.h>
 namespace wf::opc {
 namespace {
-// A package is at most 16 MiB as stored and 64 MiB expanded. One part may use all of the
-// expanded limit: a long document's XML (about 10,000 pages) is larger than 16 MiB but
-// compresses far below it.
-constexpr std::size_t maxPackage = 16 * 1024 * 1024, maxExpanded = 64 * 1024 * 1024;
 using Source = std::unique_ptr<zip_source_t, decltype(&zip_source_free)>;
 using Archive = std::unique_ptr<zip_t, decltype(&zip_discard)>;
 void validName(const std::string &name) {
@@ -35,9 +31,9 @@ Archive open(Source &source, int flags) {
     return archive;
 }
 } // namespace
-Parts read(const std::string &bytes) {
-    if (bytes.size() > maxPackage)
-        throw std::runtime_error("DOCX exceeds the 16 MiB package limit");
+Parts read(const std::string &bytes, Limits limits) {
+    if (bytes.size() > limits.stored)
+        throw std::runtime_error("DOCX exceeds the package size limit");
     Source source(zip_source_buffer_create(bytes.data(), bytes.size(), 0, nullptr),
                   &zip_source_free);
     auto archive = open(source, ZIP_RDONLY);
@@ -51,7 +47,7 @@ Parts read(const std::string &bytes) {
         zip_stat_t stat;
         zip_stat_init(&stat);
         if (zip_stat_index(archive.get(), index, 0, &stat) || !stat.name ||
-            !(stat.valid & ZIP_STAT_SIZE) || stat.size > maxExpanded - total)
+            !(stat.valid & ZIP_STAT_SIZE) || stat.size > limits.expanded - total)
             throw std::runtime_error("DOCX ZIP expansion exceeds supported limits");
         std::string name(stat.name);
         validName(name);
@@ -79,7 +75,7 @@ Parts read(const std::string &bytes) {
     }
     return parts;
 }
-std::string write(const Parts &parts) {
+std::string write(const Parts &parts, Limits limits) {
     if (parts.size() > 4096)
         throw std::runtime_error("Too many OPC parts");
     Source source(zip_source_buffer_create(nullptr, 0, 0, nullptr), &zip_source_free);
@@ -90,7 +86,7 @@ std::string write(const Parts &parts) {
     std::size_t total = 0;
     for (const auto &[name, bytes] : parts) {
         validName(name);
-        if (bytes.size() > maxExpanded - total)
+        if (bytes.size() > limits.expanded - total)
             throw std::runtime_error("OPC content exceeds supported limits");
         total += bytes.size();
         Source entry(zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0),
@@ -105,7 +101,7 @@ std::string write(const Parts &parts) {
     if (zip_source_open(result.get()) || zip_source_seek(result.get(), 0, SEEK_END))
         throw std::runtime_error("Could not read generated DOCX package");
     const auto size = zip_source_tell(result.get());
-    if (size < 0 || size > static_cast<zip_int64_t>(maxPackage) ||
+    if (size < 0 || size > static_cast<zip_int64_t>(limits.stored) ||
         zip_source_seek(result.get(), 0, SEEK_SET))
         throw std::runtime_error("Generated DOCX exceeds supported limits");
     std::string bytes(static_cast<std::size_t>(size), '\0');

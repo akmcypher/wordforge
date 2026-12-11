@@ -12,10 +12,12 @@
 #include <string_view>
 namespace wf {
 namespace {
-// The document XML may take the package's whole expanded limit (64 MiB, about 10,000
-// pages of short paragraphs). Up to 16 MiB it may be stored as plain XML; beyond that it is
-// always written in a ZIP package, so the file stays within the 16 MiB file limit.
-constexpr std::size_t maxBytes = 64 * 1024 * 1024, maxPlainBytes = 16 * 1024 * 1024;
+// Up to 16 MiB the document XML may be stored as plain XML; beyond that it is always
+// written in a ZIP package, so the file stays within the 16 MiB file limit. Inside a
+// package it may expand to 256 MiB (about 44,000 pages of short paragraphs). Other
+// packages (DOCX, ODT) keep the 64 MiB expanded limit.
+constexpr std::size_t maxBytes = 256 * 1024 * 1024, maxPlainBytes = 16 * 1024 * 1024;
+constexpr opc::Limits nativePackage{16 * 1024 * 1024, maxBytes};
 std::uint64_t identifier(pugi::xml_node node, const char *name, bool allowZero = false) {
     const std::string_view text = node.attribute(name).value();
     std::uint64_t result = 0;
@@ -923,7 +925,7 @@ std::string serializeNative(const Document &document) {
     auto result = output.str();
     if (packaged || result.size() > maxPlainBytes) {
         parts.emplace("document.xml", std::move(result));
-        result = opc::write(parts);
+        result = opc::write(parts, nativePackage);
     }
     // Validate both directions at the persistence boundary.
     parseNative(result);
@@ -933,14 +935,14 @@ Document parseNative(const std::string &input) {
     const bool packaged = input.starts_with("PK");
     opc::Parts parts;
     if (packaged) {
-        parts = opc::read(input);
+        parts = opc::read(input, nativePackage);
         if (!parts.contains("document.xml"))
             throw std::runtime_error("Native package has no document.xml");
     }
     const auto &bytes = packaged ? parts.at("document.xml") : input;
     std::set<std::string> consumed{"document.xml"};
     if (bytes.size() > (packaged ? maxBytes : maxPlainBytes))
-        throw std::runtime_error(packaged ? "Native document exceeds 64 MiB limit"
+        throw std::runtime_error(packaged ? "Native document exceeds 256 MiB limit"
                                           : "Native document exceeds 16 MiB limit");
     utf16(bytes);
     if (bytes.find("<!DOCTYPE") != std::string::npos || bytes.find("<!ENTITY") != std::string::npos)

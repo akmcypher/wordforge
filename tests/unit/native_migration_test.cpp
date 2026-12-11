@@ -34,7 +34,9 @@ void writeFile(const std::filesystem::path &path, const std::string &bytes) {
 }
 // The XML of a native file in either transport.
 std::string xml(const std::string &bytes) {
-    return bytes.starts_with("PK") ? opc::read(bytes).at("document.xml") : bytes;
+    // A native package may expand to 256 MiB.
+    return bytes.starts_with("PK") ? opc::read(bytes, {16u << 20, 256u << 20}).at("document.xml")
+                                   : bytes;
 }
 // pugixml versions differ in how they close an empty element (Ubuntu's writes <r ...></r>
 // where the MSYS2 build writes <r ... />); both are the same document.
@@ -245,12 +247,13 @@ TEST(NativeMigration, NewerVersionsAreRefused) {
     EXPECT_THROW(parseNative(bytes), std::runtime_error);
 }
 namespace {
-Document longDocument(std::size_t paragraphs) {
+Document longDocument(std::size_t paragraphs,
+                      std::u16string text = u"A long document paragraph, saved natively.") {
     Document d;
     d.paragraphs.clear();
     for (std::size_t i = 0; i < paragraphs; ++i) {
         Paragraph paragraph(d.allocateId());
-        paragraph.runs = {Run(u"A long document paragraph, saved natively.")};
+        paragraph.runs = {Run(text)};
         d.paragraphs.push_back(std::move(paragraph));
     }
     return d;
@@ -270,6 +273,24 @@ TEST(NativeLongDocuments, AreSavedPackagedAndOpenAgain) {
     EXPECT_EQ(reopened.paragraphs, document.paragraphs);
     // The same XML as plain text is over the plain limit and refused.
     EXPECT_THROW(parseNative(text), std::runtime_error);
+}
+TEST(NativeLongDocuments, PastSixtyFourMiBAreSavedAndOpenAgain) {
+    // More than 64 MiB of XML, which was refused before 0.6.26: 70,000 paragraphs of about
+    // 1,000 characters (as much XML as about 400,000 short paragraphs).
+    std::u16string text;
+    while (text.size() < 1000)
+        text += u"A long paragraph in a document past the former limit. ";
+    const auto document = longDocument(70000, text);
+    const auto bytes = serializeNative(document);
+    ASSERT_TRUE(bytes.starts_with("PK"));
+    EXPECT_LT(bytes.size(), 16u * 1024 * 1024);
+    EXPECT_GT(xml(bytes).size(), 64u * 1024 * 1024);
+    EXPECT_EQ(version(bytes), 2);
+    const auto reopened = parseNative(bytes);
+    ASSERT_EQ(reopened.paragraphs.size(), document.paragraphs.size());
+    EXPECT_EQ(reopened.paragraphs, document.paragraphs);
+    // Other packages keep the 64 MiB expanded limit.
+    EXPECT_THROW(opc::read(bytes), std::runtime_error);
 }
 // A ZIP package of one part, written with libzip directly so that it can break the limits
 // opc::write enforces.
@@ -299,15 +320,20 @@ std::string zipOf(const char *name, const std::string &bytes) {
 }
 TEST(NativeLongDocuments, LimitsStillHold) {
     const auto wfg2 = xml(readFile(fixture(2)));
-    // XML beyond the 64 MiB expanded limit is refused, even though it compresses to almost
-    // nothing; writing it is refused too.
+    // A package expanding beyond 64 MiB is refused, even though it compresses to almost
+    // nothing; writing one is refused too.
     auto huge = wfg2;
     huge.insert(huge.find("</wordforge>"), std::string(65u * 1024 * 1024, ' '));
     const auto bomb = zipOf("document.xml", huge);
     EXPECT_LT(bomb.size(), 1024u * 1024);
-    EXPECT_THROW(parseNative(bomb), std::runtime_error);
     EXPECT_THROW(opc::read(bomb), std::runtime_error);
     EXPECT_THROW(opc::write({{"document.xml", huge}}), std::runtime_error);
+    // A native document may expand to 256 MiB, and no further.
+    EXPECT_NO_THROW(parseNative(bomb));
+    huge.insert(huge.find("</wordforge>"), std::string(192u * 1024 * 1024, ' '));
+    const auto nativeBomb = zipOf("document.xml", huge);
+    EXPECT_LT(nativeBomb.size(), 1024u * 1024);
+    EXPECT_THROW(parseNative(nativeBomb), std::runtime_error);
     // A short WFG2 document in a package is refused as before: only XML too long to store
     // plainly may be packaged at that version.
     EXPECT_THROW(parseNative(zipOf("document.xml", wfg2)), std::runtime_error);
