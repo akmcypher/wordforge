@@ -1,5 +1,13 @@
 # Performance evidence register
 
+## Smaller measurement cache (2026-12-12, 0.6.26)
+
+The layout measurement cache keeps 16 MiB instead of 64 MiB. Committed memory after
+paginating 10,000 pages fell from 438 to 387 MiB and the export peak from 493–496 to
+435 MiB; at 1,067 pages the peak fell from 176–177 to 125–127 MiB. Export, pagination and
+keystroke times overlap (`wordforge_desktop_benchmark --pdf / --reflow / --long N`). See
+`docs/evidence/2026-12-12-smaller-measurement-cache.md`.
+
 ## Edits stop near the view (2026-12-11, 0.6.26)
 
 Enter at the start of a paginated document (`wordforge_desktop_benchmark --reflow N`)

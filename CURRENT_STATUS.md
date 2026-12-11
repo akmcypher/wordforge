@@ -47,6 +47,9 @@ are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
   paginates the whole rest on the interface thread: it stops 20 pages past the edit and
   the rest is paginated in the background. Enter at the start of 10,001 pages blocked for
   25–67 s; it now takes 122–217 ms. See `docs/evidence/2026-12-11-edits-stop-near-the-view.md`.
+- The layout measurement cache keeps 16 MiB instead of 64 MiB, so long documents hold
+  about 50 MiB less (10,000 pages: 438 → 387 MiB after pagination) at the same speed.
+  See `docs/evidence/2026-12-12-smaller-measurement-cache.md`.
 
 ## 0.6.25 engineering hardening
 
