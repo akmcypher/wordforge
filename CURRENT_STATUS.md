@@ -43,6 +43,10 @@ are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
   instead of 64 MiB; DOCX and ODT keep 64 MiB. 15,000 pages now save, get recovery
   snapshots and reopen. 0.6.25 cannot open these files. See
   `docs/evidence/2026-12-11-native-past-64-mib.md`.
+- An edit that moves every later line (Enter near the start of a long document) no longer
+  paginates the whole rest on the interface thread: it stops 20 pages past the edit and
+  the rest is paginated in the background. Enter at the start of 10,001 pages blocked for
+  25–67 s; it now takes 122–217 ms. See `docs/evidence/2026-12-11-edits-stop-near-the-view.md`.
 
 ## 0.6.25 engineering hardening
 

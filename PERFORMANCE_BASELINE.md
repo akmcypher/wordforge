@@ -1,5 +1,12 @@
 # Performance evidence register
 
+## Edits stop near the view (2026-12-11, 0.6.26)
+
+Enter at the start of a paginated document (`wordforge_desktop_benchmark --reflow N`)
+blocked the interface thread for 2.7 s at 1,067 pages and 25–67 s at 10,001 pages; it now
+takes 65–71 ms and 122–217 ms, and the rest is paginated in the background (longest pass
+62 ms). See `docs/evidence/2026-12-11-edits-stop-near-the-view.md`.
+
 ## Native documents past 64 MiB (2026-12-11, 0.6.26)
 
 Native packages may expand to 256 MiB of XML. For 450,000 short paragraphs (15,000 pages,
