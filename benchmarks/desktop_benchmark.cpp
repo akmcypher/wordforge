@@ -337,6 +337,51 @@ int main(int argc, char **argv) {
                     qPrintable(window.statusBar()->currentMessage()));
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--reflow") == 0) {
+        int paragraphs = 32000;
+        if (argc > 3 || (argc > 2 && !positiveInt(argv[2], paragraphs))) {
+            std::fputs("Usage: wordforge_desktop_benchmark --reflow [paragraphs]\n", stderr);
+            return 2;
+        }
+        // Pressing Enter at the start of a paginated document moves every later line, so the
+        // rest is paginated again on the background thread. Reports how long that takes, the
+        // longest event-loop pass meanwhile, and committed memory once the first pagination
+        // is complete.
+        wf::Document document;
+        document.paragraphs.clear();
+        for (int i = 0; i < paragraphs; ++i) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{u"Long document paragraph used to measure pagination again.", {}}};
+            document.paragraphs.push_back(std::move(paragraph));
+        }
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        view->setDocument(std::move(document));
+        window.show();
+        while (!view->layout().complete)
+            QApplication::processEvents();
+        const auto committed = committedMiB();
+        view->setFocus();
+        QKeyEvent home(QEvent::KeyPress, Qt::Key_Home, Qt::ControlModifier);
+        QApplication::sendEvent(view, &home);
+        QElapsedTimer reflowed;
+        reflowed.start();
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(view, &enter);
+        const auto handled = reflowed.nsecsElapsed() / 1e6;
+        double longest = 0;
+        while (!view->layout().complete) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents();
+            longest = std::max(longest, pass.nsecsElapsed() / 1e6);
+        }
+        std::printf("paragraphs,pages,committed_mib,enter_ms,paginated_again_ms,longest_pass_ms\n"
+                    "%d,%zu,%.1f,%.2f,%.2f,%.2f\n",
+                    paragraphs, view->layout().pageCount, committed, handled,
+                    reflowed.nsecsElapsed() / 1e6, longest);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--long") == 0) {
         int paragraphs = 32000, keystrokes = 100;
         if (argc > 4 || (argc > 2 && !positiveInt(argv[2], paragraphs)) ||
