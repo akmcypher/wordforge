@@ -671,6 +671,20 @@ TEST(LayoutResources, MeasurementCacheStaysWithinItsBudgetAndLayoutIsUnchanged) 
     unbounded.clear();
     EXPECT_EQ(unbounded.measurementBytes(), 0u);
 }
+// The editor keeps one engine per document, so its default budget is memory every long
+// document holds. Kept measurements beyond the view only spare measuring again (dropping
+// them is covered above), so the default stays small: a document whose lines take more
+// than the budget keeps no more than the budget and lays out the same.
+TEST(LayoutResources, DefaultMeasurementBudgetIsSmallAndBindsOnLongDocuments) {
+    EXPECT_LE(LayoutEngine::defaultMeasurementBudget, std::size_t{16} << 20);
+    const auto editor = longDocument(2500);
+    LayoutEngine everything(sharedShaper(), std::size_t{1} << 30);
+    const auto full = everything.compose(editor.document);
+    ASSERT_GT(everything.measurementBytes(), LayoutEngine::defaultMeasurementBudget);
+    LayoutEngine engine(sharedShaper());
+    expectSame(engine.compose(editor.document), full);
+    EXPECT_LE(engine.measurementBytes(), LayoutEngine::defaultMeasurementBudget);
+}
 // Typing into one paragraph takes a shorter path that splices the paragraph's inputs into
 // the previous composition's instead of rebuilding them for the whole document. Plain edits
 // right beside every structure whose inputs depend on neighbours (tables, lists, section

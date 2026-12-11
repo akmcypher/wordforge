@@ -138,7 +138,7 @@ class LayoutEngine {
     // `measurementBudget` bytes; beyond it the least recently used are dropped (between
     // paragraphs, so a long composition stays within it too). Dropping only costs
     // measuring again. Zero keeps nothing between paragraphs.
-    static constexpr std::size_t defaultMeasurementBudget = std::size_t{64} << 20;
+    static constexpr std::size_t defaultMeasurementBudget = std::size_t{16} << 20;
     // How many pages beyond its limit a limited composition continues while it can still
     // converge with the previous composition's later pages.
     static constexpr std::size_t convergencePages = 20;
