@@ -579,6 +579,70 @@ TEST(ProgressiveLayout, EditsAndStopsWhileIncompleteStillReachTheFullLayout) {
     EXPECT_TRUE(layout.complete);
     expectSame(layout, oracle.compose(editor.document));
 }
+TEST(ProgressiveLayout, EditsThatMoveEveryLaterLineStopNearTheView) {
+    // A new paragraph near the start moves every later line, so pagination never converges
+    // with the previous pages. A limited composition stops a bounded number of pages past
+    // its limit instead of composing the whole document (which froze the window for 30 s on
+    // 10,000 pages), and continuing it reaches the full layout.
+    // Paragraphs of equal length, so pagination never falls back into step by itself.
+    std::u16string text;
+    for (int n = 0; n < 3000; ++n)
+        text += (n ? u"\n" : u"") +
+                std::u16string(u"Every paragraph of this document has the same words in it.");
+    Editor editor;
+    editor.replace(text);
+    LayoutEngine engine(sharedShaper());
+    auto layout = engine.compose(editor.document);
+    ASSERT_TRUE(layout.complete);
+    const auto pages = layout.pageCount;
+    ASSERT_GT(pages, 2 + LayoutEngine::convergencePages + 20);
+    caret(editor, 3);
+    editor.insertParagraphBreak();
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{2});
+    EXPECT_FALSE(layout.complete);
+    EXPECT_GE(layout.completePages, 2u);
+    EXPECT_LE(layout.completePages, 2 + LayoutEngine::convergencePages + 1);
+    EXPECT_LT(layout.composedParagraphs, editor.document.paragraphs.size() / 2);
+    LayoutEngine oracle(sharedShaper());
+    const auto full = oracle.compose(editor.document);
+    expectSamePages(layout, full, layout.completePages);
+    while (!layout.complete)
+        layout = engine.compose(editor.document, std::move(layout), ComposeLimit{layout.completePages + 10});
+    expectSame(layout, full);
+    // A local edit further on still converges and leaves the layout complete.
+    caret(editor, 1500);
+    editor.replace(u"z");
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{2});
+    EXPECT_TRUE(layout.complete);
+    expectSame(layout, oracle.compose(editor.document));
+    // A new paragraph further on stops a bounded number of pages past where it is.
+    const auto editPage = layout.lines[layout.lines.size() / 2].page;
+    caret(editor, 1500);
+    editor.insertParagraphBreak();
+    layout = engine.compose(editor.document, std::move(layout), ComposeLimit{2});
+    EXPECT_FALSE(layout.complete);
+    EXPECT_GE(layout.completePages, editPage);
+    EXPECT_LE(layout.completePages, editPage + LayoutEngine::convergencePages + 2);
+    const auto later = oracle.compose(editor.document);
+    expectSamePages(layout, later, layout.completePages);
+    while (!layout.complete)
+        layout = engine.compose(editor.document, std::move(layout), ComposeLimit{layout.completePages + 10});
+    expectSame(layout, later);
+    // With a page break every 100 paragraphs, pagination is back in step at the next one,
+    // a few pages on. Such an edit converges and the layout stays complete, wherever in the
+    // document it is: the extra pages are counted from the edit, not from the first page.
+    auto broken = editor;
+    for (std::size_t n = 100; n < broken.document.paragraphs.size(); n += 100)
+        broken.document.paragraphs.edit(n).pageBreakBefore = true;
+    ++broken.document.revision;
+    LayoutEngine brokenEngine(sharedShaper());
+    auto brokenLayout = brokenEngine.compose(broken.document);
+    caret(broken, 2050);
+    broken.insertParagraphBreak();
+    brokenLayout = brokenEngine.compose(broken.document, std::move(brokenLayout), ComposeLimit{2});
+    EXPECT_TRUE(brokenLayout.complete);
+    expectSame(brokenLayout, oracle.compose(broken.document));
+}
 TEST(LayoutResources, MeasurementCacheStaysWithinItsBudgetAndLayoutIsUnchanged) {
     auto editor = annotatedLongDocument(1200);
     LayoutEngine unbounded(sharedShaper());

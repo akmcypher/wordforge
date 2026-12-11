@@ -1244,11 +1244,20 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     };
     bool converged = false;
     // A limited composition stops at a paragraph whose checkpoint is valid (not inside a
-    // table row group) once enough pages are complete, unless it can still converge with
-    // the previous composition's later pages, which would then be lost. Floating pictures
-    // can be placed on pages before their anchors, so those documents are always composed
-    // in full.
-    const bool stoppable = limit && !floating && (!incremental || suffixStart == count);
+    // table row group) once enough pages are complete. While it can still converge with the
+    // previous composition's later pages it continues up to `convergencePages` pages past
+    // both the limit and the page it resumed on: a local edit usually converges within a page or two, and reusing those
+    // pages keeps the layout complete. An edit that moves every later line (a new paragraph
+    // near the start of a long document) never converges; it stops there instead of
+    // composing the rest of the document at once, and the rest is composed as an
+    // incomplete layout is. Floating pictures can be placed on pages before their anchors,
+    // so those documents are always composed in full.
+    const bool stoppable = limit && !floating;
+    const std::size_t stopPages =
+        !limit ? 0
+        : incremental && suffixStart < count
+            ? std::max(limit->pages, pageIndex) + convergencePages
+            : limit->pages;
     std::optional<std::size_t> stoppedAt;
     // With `keep`, the lines of each finished page that it does not keep are released as the
     // page is finished, so a long composition never holds more than about a page of glyphs
@@ -1278,7 +1287,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         if (cacheBytes_ > budget_ + budget_ / 4)
             trimCache(budget_ - budget_ / 4);
         if (stoppable && index > resume && index > limit->through && checkpoints[index].valid &&
-            pageIndex >= limit->pages && (!limit->stop || limit->stop())) {
+            pageIndex >= stopPages && (!limit->stop || limit->stop())) {
             stoppedAt = index;
             break;
         }

@@ -139,6 +139,9 @@ class LayoutEngine {
     // paragraphs, so a long composition stays within it too). Dropping only costs
     // measuring again. Zero keeps nothing between paragraphs.
     static constexpr std::size_t defaultMeasurementBudget = std::size_t{64} << 20;
+    // How many pages beyond its limit a limited composition continues while it can still
+    // converge with the previous composition's later pages.
+    static constexpr std::size_t convergencePages = 20;
     explicit LayoutEngine(Shaper &shaper, std::size_t measurementBudget = defaultMeasurementBudget)
         : shaper_(shaper), budget_(measurementBudget) {}
     // Approximate bytes of measured lines currently kept.
@@ -154,8 +157,10 @@ class LayoutEngine {
     // As above, stopping early as `limit` allows. Continue an incomplete result by passing
     // it back as `previous`, with this or another limit, until Layout::complete. The
     // complete result equals compose(document). A composition that can still converge with
-    // `previous`'s later pages continues until it does, so a complete layout stays complete
-    // after a local edit. Documents with floating pictures are always composed in full.
+    // `previous`'s later pages continues up to convergencePages beyond the limit for it to
+    // do so, so a complete layout stays complete after a local edit; an edit that moves
+    // every later line stops there and leaves the layout incomplete. Documents with floating
+    // pictures are always composed in full.
     Layout compose(const Document &, const ComposeLimit &limit);
     Layout compose(const Document &, Layout &&previous, const ComposeLimit &limit);
     // Measures the released body lines on pages [first, last] of `layout` (this engine's
