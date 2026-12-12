@@ -26,19 +26,18 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.25 | 123c3c0 | Published 2026-12-11 with tag v0.6.25 (run 48783620690) |
-| Snap edge (amd64 179 / arm64 178) | 0.6.25-preview | 123c3c0 | Publication run 48783587971 passed |
-| Snap stable (amd64 179 / arm64 178) | 0.6.25-preview | 123c3c0 | Verified promotion run 48786833085 |
+| GitHub release (Windows x64/ARM64) | 0.6.26 | 51fd1d9 | Published 2026-12-12 with tag v0.6.26 (run 48863212176) |
+| Snap edge (amd64 189 / arm64 188) | 0.6.26-preview | 51fd1d9 | Publication run 48863197681 passed |
+| Snap stable (amd64 189 / arm64 188) | 0.6.26-preview | 51fd1d9 | Verified promotion run 48866238759 |
 
-Published channels read WFG1–25; native files are unchanged from 0.6.24. Release notes
-are in `docs/releases/v0.6.25.md`. Open items carry over to 0.6.26 (see
-`docs/compat/0.6.26.md`).
+Published channels read WFG1–25, including native files over 64 MiB of XML that 0.6.25
+cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry over to
+0.6.27 (see `docs/compat/0.6.27.md`).
 
 ## 0.6.27 engineering hardening
 
 - 0.6.26 is released; its open items carry over to 0.6.27, tracked in
-  `docs/compat/0.6.27.md`. The release state table above is updated once the tag's
-  Windows installers and edge snaps are verified.
+  `docs/compat/0.6.27.md`.
 
 ## 0.6.26 engineering hardening
 
