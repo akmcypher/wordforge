@@ -661,10 +661,16 @@ void paragraphProperties(pugi::xml_node properties, Paragraph &paragraph,
             if (!attr(node, "after").empty())
                 paragraph.spaceAfter = twips(attr(node, "after")) / 20;
             if (!attr(node, "line").empty()) {
-                if (attr(node, "lineRule").empty() || attr(node, "lineRule") == "auto")
-                    paragraph.lineSpacing = twips(attr(node, "line")) / 240;
+                const auto rule = attr(node, "lineRule");
+                const double line = twips(attr(node, "line"));
+                if (rule.empty() || rule == "auto")
+                    paragraph.setLineMultiple(line / 240);
+                else if (line == 0)
+                    paragraph.setLineMultiple(1);
                 else
-                    warn(warnings, "Fixed-height line spacing is approximated.");
+                    paragraph.setLineHeight(
+                        rule == "atLeast" && line > 0 ? LineRule::AtLeast : LineRule::Exactly,
+                        std::abs(line) / 20);
             }
         } else if (is(node, "ind"))
             readIndent(node, paragraph, warnings);
@@ -1226,21 +1232,27 @@ void writeTabs(pugi::xml_node ppr, const std::vector<TabStop> &value,
             set(tab, "leader", std::string("dot"));
     }
 }
+void writeLine(pugi::xml_node spacing, const ParagraphFormat &value) {
+    const auto fixed = value.lineHeight;
+    const bool multiple = fixed.rule == LineRule::Multiple;
+    set(spacing, "line", multiple ? value.lineSpacing * 240 : static_cast<double>(fixed.twips));
+    set(spacing, "lineRule", std::string(multiple                          ? "auto"
+                                         : fixed.rule == LineRule::Exactly ? "exact"
+                                                                           : "atLeast"));
+}
 // Paragraph counterpart of writeCharacter (lists are written on paragraphs only).
 void writeParagraph(pugi::xml_node ppr, const ParagraphFormat &value, const ParagraphFormat *base) {
     writeTabs(ppr, value.tabs, base ? base->tabs : std::vector<TabStop>{});
     auto differs = [&](auto member) { return !base || value.*member != base->*member; };
     if (differs(&ParagraphFormat::spaceBefore) || differs(&ParagraphFormat::spaceAfter) ||
-        differs(&ParagraphFormat::lineSpacing)) {
+        differs(&ParagraphFormat::lineSpacing) || differs(&ParagraphFormat::lineHeight)) {
         auto spacing = element(ppr, "spacing");
         if (differs(&ParagraphFormat::spaceBefore))
             set(spacing, "before", value.spaceBefore * 20);
         if (differs(&ParagraphFormat::spaceAfter))
             set(spacing, "after", value.spaceAfter * 20);
-        if (differs(&ParagraphFormat::lineSpacing)) {
-            set(spacing, "line", value.lineSpacing * 240);
-            set(spacing, "lineRule", std::string("auto"));
-        }
+        if (differs(&ParagraphFormat::lineSpacing) || differs(&ParagraphFormat::lineHeight))
+            writeLine(spacing, value);
     }
     if (differs(&ParagraphFormat::indentLeft) || differs(&ParagraphFormat::indentFirstLine) ||
         differs(&ParagraphFormat::indentRight))
@@ -3350,6 +3362,21 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (shrunk)
             warn(warnings, "Indents too wide for their page or table column were narrowed.");
     }
+    // A fixed line height taller than the shortest page would not lay out: limit it.
+    double shortest = document.page.contentHeight();
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.sectionBreak)
+            shortest = std::min(shortest, paragraph.sectionBreak->page.contentHeight());
+    if (std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+                    [&](const Paragraph &p) { return p.lineHeight.points() > shortest - 1; })) {
+        document.paragraphs.editEach([&](Paragraph &paragraph) {
+            if (paragraph.lineHeight.points() > shortest - 1) {
+                paragraph.setLineHeight(paragraph.lineHeight.rule, shortest - 1);
+                paragraph.direct |= LineSpacingField;
+            }
+        });
+        warn(warnings, "Line heights taller than the page were limited to it.");
+    }
     // Pictures larger than their column or the page would not lay out: scale them down.
     if (!document.images.empty()) {
         const double content = document.page.contentWidth();
@@ -4335,8 +4362,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         auto spacing = element(ppr, "spacing");
         set(spacing, "before", paragraph.spaceBefore * 20);
         set(spacing, "after", paragraph.spaceAfter * 20);
-        set(spacing, "line", paragraph.lineSpacing * 240);
-        set(spacing, "lineRule", std::string("auto"));
+        writeLine(spacing, paragraph);
         writeTabs(ppr, paragraph.tabs,
                   resolveStyle(document.styles, paragraph.style).paragraph.tabs);
         writeIndent(element(ppr, "ind"), paragraph);

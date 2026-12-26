@@ -161,6 +161,55 @@ void insertTableDialog(PageView *view, QWidget *parent) {
                           static_cast<std::size_t>(columns->value()));
 }
 // Page margins of the caret's section, each side on its own, in centimetres.
+// Line spacing as in Word's Paragraph dialog: a multiple of the font's own line height, or a
+// height in points, exact or a minimum.
+void lineSpacingDialog(PageView *view, QWidget *parent) {
+    const auto &current = view->document().paragraphs[selectedParagraphs(view->selection()).first];
+    const auto fixed = current.lineHeight;
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Line spacing");
+    dialog.setObjectName("lineSpacingDialog");
+    auto *form = new QFormLayout(&dialog);
+    auto *rule = new QComboBox;
+    rule->setObjectName("lineSpacingRule");
+    rule->setAccessibleName("Line spacing rule");
+    rule->addItems({"Multiple", "Exactly", "At least"});
+    auto *amount = new QDoubleSpinBox;
+    amount->setObjectName("lineSpacingAmount");
+    amount->setAccessibleName("Line spacing amount");
+    amount->setDecimals(2);
+    form->addRow("Spacing", rule);
+    form->addRow("At", amount);
+    double multiple = current.lineSpacing;
+    double points = fixed.rule == LineRule::Multiple ? 12 : fixed.points();
+    auto show = [&](int index) {
+        QSignalBlocker block(amount);
+        amount->setSuffix(index ? " pt" : " lines");
+        amount->setSingleStep(index ? 1 : 0.05);
+        // A line has to fit on the page.
+        amount->setRange(1, index ? std::min(1584.0, view->sectionPage().contentHeight() - 1) : 3);
+        amount->setValue(index ? points : multiple);
+    };
+    rule->setCurrentIndex(static_cast<int>(fixed.rule));
+    show(rule->currentIndex());
+    QObject::connect(amount, &QDoubleSpinBox::valueChanged, &dialog, [&](double value) {
+        (rule->currentIndex() ? points : multiple) = value;
+    });
+    QObject::connect(rule, &QComboBox::currentIndexChanged, &dialog, show);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const auto chosen = static_cast<LineRule>(rule->currentIndex());
+    view->formatParagraph([&](auto &p) {
+        if (chosen == LineRule::Multiple)
+            p.setLineMultiple(multiple);
+        else
+            p.setLineHeight(chosen, points);
+    });
+}
 void marginsDialog(PageView *view, QWidget *parent) {
     auto page = view->sectionPage();
     QDialog dialog(parent);
@@ -1018,8 +1067,11 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     for (double value : {1.0, 1.15, 1.5, 2.0})
         create("lineSpacing" + QString::number(value).remove('.'),
                "Line spacing " + QString::number(value), "Paragraph", [view, value] {
-                   view->formatParagraph([value](auto &p) { p.lineSpacing = value; });
+                   view->formatParagraph([value](auto &p) { p.setLineMultiple(value); });
                });
+    create("lineSpacingOptions", "Line spacing: custom…", "Paragraph",
+           [this, view] { lineSpacingDialog(view, window_); })
+        ->setCheckable(true);
     const QStringList styles{"Normal", "Title", "Heading 1", "Heading 2"};
     for (int index = 0; index < 4; ++index)
         create("style" + QString(styles[index]).remove(' '), styles[index] + " style", "Styles",
@@ -1321,7 +1373,9 @@ void Commands::sync() {
         selection.anchor != selection.focus);
     for (double value : {1.0, 1.15, 1.5, 2.0})
         get("lineSpacing" + QString::number(value).remove('.'))
-            ->setChecked(std::abs(p.lineSpacing - value) < 0.001);
+            ->setChecked(p.lineHeight.rule == LineRule::Multiple &&
+                         std::abs(p.lineSpacing - value) < 0.001);
+    get("lineSpacingOptions")->setChecked(p.lineHeight.rule != LineRule::Multiple);
     const auto page = view_->sectionPage();
     get("decreaseIndent")->setEnabled(p.indentLeft > 0);
     get("increaseIndent")

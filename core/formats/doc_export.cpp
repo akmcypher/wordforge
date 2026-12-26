@@ -222,10 +222,13 @@ class Writer {
             g.set16(0xA413, static_cast<unsigned>(twips(p.spaceBefore)));
         if (all || p.spaceAfter != base.spaceAfter)
             g.set16(0xA414, static_cast<unsigned>(twips(p.spaceAfter)));
-        if (all || p.lineSpacing != base.lineSpacing) {
+        if (all || p.lineSpacing != base.lineSpacing || p.lineHeight != base.lineHeight) {
+            const bool multiple = p.lineHeight.rule == LineRule::Multiple;
+            const int fixed = p.lineHeight.rule == LineRule::Exactly ? -int(p.lineHeight.twips)
+                                                                     : int(p.lineHeight.twips);
             g.op(0x6412);
-            g.i16(static_cast<int>(std::lround(p.lineSpacing * 240)));
-            g.i16(1); // a multiple of single spacing
+            g.i16(multiple ? static_cast<int>(std::lround(p.lineSpacing * 240)) : fixed);
+            g.i16(multiple ? 1 : 0); // a multiple of single spacing, or twips
         }
         if (all || p.keepLines != base.keepLines)
             g.set8(0x2405, p.keepLines);

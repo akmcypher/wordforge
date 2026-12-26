@@ -39,6 +39,17 @@ const Run *runWith(const Paragraph &paragraph, std::u16string_view text) {
     return nullptr;
 }
 
+TEST(DocExport, ExactAndMinimumLineHeightsRoundTrip) {
+    Editor e;
+    e.replace(u"a\nb");
+    e.selection = {{0, 0}, {0, 0}};
+    e.formatParagraph([](auto &p) { p.setLineHeight(LineRule::Exactly, 14.35); });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.setLineHeight(LineRule::AtLeast, 30); });
+    const auto read = parseDoc(serializeDoc(e.document)).document;
+    EXPECT_EQ(read.paragraphs[0].lineHeight, (LineHeight{LineRule::Exactly, 287}));
+    EXPECT_EQ(read.paragraphs[1].lineHeight, (LineHeight{LineRule::AtLeast, 600}));
+}
 TEST(Doc, OpensThroughTheFormatTableAsACopy) {
     const auto *format = documentFormatForExtension(".DOC");
     ASSERT_NE(format, nullptr);

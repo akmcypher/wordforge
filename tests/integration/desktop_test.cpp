@@ -2741,6 +2741,43 @@ class DesktopTest : public QObject {
         QVERIFY(!caps->isChecked());
         QVERIFY(small->isChecked());
     }
+    void lineSpacingDialogSetsAFixedHeight() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("word");
+        auto *action = window.findChild<QAction *>("lineSpacingOptionsAction");
+        auto *panel = window.findChild<QComboBox *>("panelLineSpacing");
+        QVERIFY(action && panel);
+        QVERIFY(!action->isChecked());
+        bool opened = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *rule = dialog->findChild<QComboBox *>("lineSpacingRule");
+            auto *amount = dialog->findChild<QDoubleSpinBox *>("lineSpacingAmount");
+            opened = rule && amount && std::abs(amount->value() - 1.15) < 0.001;
+            if (opened) {
+                rule->setCurrentIndex(1); // Exactly
+                amount->setValue(20);
+            }
+            dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        });
+        action->trigger();
+        QVERIFY(opened);
+        const auto height = [&] { return view->document().paragraphs[0].lineHeight; };
+        QVERIFY(height() == (wf::LineHeight{wf::LineRule::Exactly, 400}));
+        QVERIFY(action->isChecked());
+        QCOMPARE(panel->currentText(), QString("Custom…"));
+        QVERIFY(!window.findChild<QAction *>("lineSpacing1Action")->isChecked());
+        window.findChild<QAction *>("lineSpacing15Action")->trigger(); // back to a multiple
+        QVERIFY(height() == wf::LineHeight{});
+        QVERIFY(!action->isChecked());
+        view->undo();
+        QVERIFY(height() == (wf::LineHeight{wf::LineRule::Exactly, 400}));
+    }
     void marginsDialogSetsEachSide() {
         wf::MainWindow window;
         window.show();

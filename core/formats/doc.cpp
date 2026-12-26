@@ -1136,9 +1136,12 @@ struct Reader {
         if (pap.lineMultiple) {
             format.lineSpacing = std::clamp(pap.line / 240.0, 1.0, 3.0);
         } else {
-            // Exact or at-least spacing in twips, as a multiple of a 12 pt line.
-            format.lineSpacing = std::clamp(std::abs(pap.line) / 20.0 / 14.4, 1.0, 3.0);
-            warn("Exact and minimum line spacing are approximated as multiples.");
+            // Twips: negative for an exact height, positive for a minimum, 0 for neither.
+            if (pap.line)
+                format.setLineHeight(pap.line < 0 ? LineRule::Exactly : LineRule::AtLeast,
+                                     std::abs(pap.line) / 20.0);
+            else
+                format.setLineMultiple(1);
         }
         format.keepLines = pap.keep;
         format.keepWithNext = pap.keepNext;

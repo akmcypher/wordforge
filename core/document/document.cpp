@@ -449,6 +449,8 @@ void validateParagraphFormat(const ParagraphFormat &value) {
         !std::isfinite(value.spaceBefore) || value.spaceBefore < 0 || value.spaceBefore > 200 ||
         !std::isfinite(value.spaceAfter) || value.spaceAfter < 0 || value.spaceAfter > 200 ||
         !std::isfinite(value.lineSpacing) || value.lineSpacing < 1 || value.lineSpacing > 3 ||
+        static_cast<unsigned>(value.lineHeight.rule) > 2 || value.lineHeight.twips > 31680 ||
+        (value.lineHeight.rule == LineRule::Multiple) != (value.lineHeight.twips == 0) ||
         !std::isfinite(value.indentFirstLine) || value.indentFirstLine < -value.indentLeft ||
         value.indentFirstLine > 360 || !std::isfinite(value.indentRight) || value.indentRight < 0 ||
         value.indentRight > 360 || static_cast<unsigned>(value.alignment) > 3 ||

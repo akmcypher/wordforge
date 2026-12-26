@@ -2,6 +2,7 @@
 #include "core/document/lists.hpp"
 #include "core/document/math.hpp"
 #include "core/document/styles.hpp"
+#include <cmath>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -132,6 +133,17 @@ struct ParagraphFormat {
     // ListDefinition id; 0 for Wordforge's own list of its kind). Not part of styles.
     std::uint64_t listId = 0;
     std::uint8_t listLevel = 0;
+    // With a rule other than Multiple this sets the line height, and lineSpacing is 1.
+    LineHeight lineHeight;
+    void setLineMultiple(double multiple) {
+        lineSpacing = multiple;
+        lineHeight = {};
+    }
+    void setLineHeight(LineRule rule, double points) {
+        lineSpacing = 1;
+        lineHeight = {rule, static_cast<std::uint16_t>(
+                                std::lround(std::clamp(points, 0.05, 1584.0) * 20))};
+    }
     bool operator==(const ParagraphFormat &) const = default;
 };
 void validateParagraphFormat(const ParagraphFormat &);

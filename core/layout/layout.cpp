@@ -369,6 +369,15 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
             line.start = start;
             line.end = fit;
             line.shaped = std::move(fitted);
+            // Fixed heights as Word 16 lays them out (measured from its PDFs): an exact line
+            // has its baseline four fifths down whatever its font, and a minimum height adds
+            // its extra room above the text.
+            if (const auto fixed = paragraph.lineHeight; fixed.rule == LineRule::Exactly) {
+                line.shaped.ascent = fixed.points() * 0.8;
+                line.shaped.descent = fixed.points() * 0.2;
+            } else if (fixed.rule == LineRule::AtLeast)
+                line.shaped.ascent =
+                    std::max(line.shaped.ascent, fixed.points() - line.shaped.descent);
             line.height = (line.shaped.ascent + line.shaped.descent) * paragraph.lineSpacing;
             const double remaining = std::max(0.0, available - visibleWidth(line.shaped, text, fit));
             if (paragraph.alignment == Alignment::Justify && fit < text.size()) {
@@ -416,7 +425,8 @@ LayoutEngine::Local LayoutEngine::localOf(const Paragraph &p) {
     key.add(p.id).add(p.revision)
         .add(static_cast<std::uint64_t>(p.list)).add(static_cast<std::uint64_t>(p.alignment))
         .add(p.indentLeft).add(p.indentRight).add(p.indentFirstLine).add(p.spaceBefore)
-        .add(p.spaceAfter).add(p.lineSpacing).add(p.pageBreakBefore).add(p.keepWithNext)
+        .add(p.spaceAfter).add(p.lineSpacing).add(static_cast<std::uint64_t>(p.lineHeight.rule))
+        .add(static_cast<std::uint64_t>(p.lineHeight.twips)).add(p.pageBreakBefore).add(p.keepWithNext)
         .add(p.keepLines).add(p.widowControl).add(p.contextualSpacing).add(p.listId)
         .add(static_cast<std::uint64_t>(p.listLevel));
     for (const auto &tab : p.tabs)

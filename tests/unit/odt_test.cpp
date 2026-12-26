@@ -81,6 +81,17 @@ bool warns(const wf::OdtImport &result, std::string_view needle) {
     });
 }
 
+TEST(Odt, ExactAndMinimumLineHeightsRoundTrip) {
+    wf::Editor e;
+    e.replace(u"a\nb");
+    e.selection = {{0, 0}, {0, 0}};
+    e.formatParagraph([](auto &p) { p.setLineHeight(wf::LineRule::Exactly, 14.35); });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.setLineHeight(wf::LineRule::AtLeast, 30); });
+    const auto read = wf::parseOdt(wf::serializeOdt(e.document)).document;
+    EXPECT_EQ(read.paragraphs[0].lineHeight, (wf::LineHeight{wf::LineRule::Exactly, 287}));
+    EXPECT_EQ(read.paragraphs[1].lineHeight, (wf::LineHeight{wf::LineRule::AtLeast, 600}));
+}
 TEST(Odt, ImportsEditableBulletAndDecimalLists) {
     const auto result = wf::parseOdt(package(content(R"(
       <list t:style-name="Numbered">

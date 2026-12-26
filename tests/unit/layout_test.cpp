@@ -1406,6 +1406,40 @@ TEST(CellBorders, EditingMovesThemWithTheirCellsAndTheTableBorderReplacesThem) {
     bad.tables[0].cellBorders = {{0, 0, CellSide::Top, {}}, {0, 0, CellSide::Bottom, {}}};
     EXPECT_NO_THROW(validateDocument(bad));
 }
+// Word 16.0.20625's PDFs, Arial, Aptos, Calibri and Times at 11-20 pt: see
+// docs/evidence/2026-12-27-fixed-line-heights.md.
+TEST(Layout, FixedLineHeightsPlaceTextAsWordDoes) {
+    Shaper shaper(systemFontFiles());
+    auto lines = [&](LineRule rule, double points, double size) {
+        LayoutEngine engine(shaper); // its measurements belong to one document
+        Editor e;
+        e.replace(u"one\ntwo");
+        e.selection = {{0, 0}, {1, 3}};
+        e.format([&](auto &s) { s.size = size; });
+        e.formatParagraph([&](auto &p) {
+            p.spaceBefore = p.spaceAfter = 0;
+            p.setLineMultiple(1);
+            if (rule != LineRule::Multiple)
+                p.setLineHeight(rule, points);
+        });
+        return engine.compose(e.document).lines;
+    };
+    const double top = PageStyle{}.marginTop;
+    for (const double size : {8.0, 12.0, 30.0}) { // exact: the font doesn't matter
+        const auto exact = lines(LineRule::Exactly, 20, size);
+        EXPECT_NEAR(exact[0].baseline, top + 16, 1e-6) << size;
+        EXPECT_NEAR(exact[1].baseline - exact[0].baseline, 20, 1e-6) << size;
+        EXPECT_NEAR(exact[0].height, 20, 1e-6) << size;
+    }
+    const auto natural = lines(LineRule::Multiple, 0, 12);
+    // A minimum below the font's own height changes nothing; above it, the room goes on top.
+    const auto low = lines(LineRule::AtLeast, 8, 12);
+    EXPECT_NEAR(low[0].baseline, natural[0].baseline, 1e-6);
+    EXPECT_NEAR(low[0].height, natural[0].height, 1e-6);
+    const auto high = lines(LineRule::AtLeast, 30, 12);
+    EXPECT_NEAR(high[0].height, 30, 1e-6);
+    EXPECT_NEAR(high[0].baseline, top + 30 - natural[0].shaped.descent, 1e-6);
+}
 TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
     auto editor = threePages();
     Shaper shaper(systemFontFiles());
@@ -1485,11 +1519,12 @@ TEST(WordFidelity, WindowsFamilyNameWinsOverTypographicFamily) {
 }
 TEST(WordFidelity, LineHeightsUseWordsUnroundedFontMetrics) {
     // Word's single-spaced lines: Windows ascent + descent + GDI external leading, or the
-    // typographic metrics for fonts that ask for them, never rounded to whole points.
+    // typographic metrics for fonts that ask for them, never rounded to whole points. The
+    // leading is above the text: Word's PDF has the first Arial baseline 11.30 pt down.
     const auto files = systemFontFiles();
     struct Case { const char *file, *family; double size, ascent, height; };
-    for (const auto &c : {Case{"arial.ttf", "Arial", 12, 10.863, 13.799},
-                          Case{"times.ttf", "Times New Roman", 12, 10.693, 13.799},
+    for (const auto &c : {Case{"arial.ttf", "Arial", 12, 11.256, 13.799},
+                          Case{"times.ttf", "Times New Roman", 12, 11.203, 13.799},
                           Case{"calibri.ttf", "Calibri", 11, 10.474, 13.428}}) {
         const auto file = fontFile(files, c.file);
         if (file.empty())

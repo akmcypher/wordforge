@@ -608,7 +608,10 @@ private:
         }
         if (state().line != 0) {
             if (state().lineMultiple && state().line >= 240 && state().line <= 720)
-                format.lineSpacing = state().line / 240.0;
+                format.setLineMultiple(state().line / 240.0);
+            else if (!state().lineMultiple && std::abs(state().line) <= 31680)
+                format.setLineHeight(state().line < 0 ? LineRule::Exactly : LineRule::AtLeast,
+                                     std::abs(state().line) / 20.0);
             else
                 warn("Unsupported RTF line spacing was replaced with single spacing.");
         }
@@ -1764,8 +1767,14 @@ private:
         control("ri", exactUnits(p.indentRight, 20, "right indent is not an exact twip value"));
         control("sb", exactUnits(p.spaceBefore, 20, "spacing before is not an exact twip value"));
         control("sa", exactUnits(p.spaceAfter, 20, "spacing after is not an exact twip value"));
-        control("sl", exactUnits(p.lineSpacing, 240, "line spacing is not an exact multiple of 1/240"));
-        add("\\slmult1");
+        if (p.lineHeight.rule == LineRule::Multiple) {
+            control("sl", exactUnits(p.lineSpacing, 240, "line spacing is not an exact multiple of 1/240"));
+            add("\\slmult1");
+        } else {
+            control("sl", p.lineHeight.rule == LineRule::Exactly ? -int(p.lineHeight.twips)
+                                                                 : int(p.lineHeight.twips));
+            add("\\slmult0");
+        }
         if (p.pageBreakBefore)
             control("pagebb");
         if (p.keepWithNext)

@@ -124,6 +124,16 @@ TEST(Rtf, ExportsUnicodeAndFormattingThroughCanonicalDocument) {
     EXPECT_EQ(serializeRtf(result.document), encoded);
 }
 
+TEST(Rtf, ExactAndMinimumLineHeightsRoundTrip) {
+    const auto imported = parseRtf(R"({\rtf1\ansi\pard\sl-287\slmult0 a\par\pard\sl600\slmult0 b\par})");
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &p = imported.document.paragraphs;
+    EXPECT_EQ(p[0].lineHeight, (LineHeight{LineRule::Exactly, 287}));
+    EXPECT_EQ(p[1].lineHeight, (LineHeight{LineRule::AtLeast, 600}));
+    const auto again = parseRtf(serializeRtf(imported.document)).document;
+    EXPECT_EQ(again.paragraphs[0].lineHeight, p[0].lineHeight);
+    EXPECT_EQ(again.paragraphs[1].lineHeight, p[1].lineHeight);
+}
 TEST(Rtf, RefusesExportWithActionableErrors) {
     auto refusal = [](Document document, std::string_view reason) {
         adoptStyles(document);

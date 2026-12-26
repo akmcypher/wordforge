@@ -75,12 +75,12 @@ std::optional<std::pair<double, double>> wordMetrics(FT_Face face, double size) 
         return std::nullopt;
     // GDI's external leading, which Word adds to single spacing: the hhea line gap less the
     // room the Windows metrics already give beyond hhea's ascender and descender. Arial and
-    // Times New Roman at 12 pt are 13.8 pt lines; Calibri at 11 pt 13.43 pt. Where Word puts
-    // it in the line is not measured yet; it is kept below the baseline.
+    // Times New Roman at 12 pt are 13.8 pt lines; Calibri at 11 pt 13.43 pt. Word puts
+    // it above the text: its first Arial 12 pt baseline is 11.3 pt down, not 10.86.
     int leading = 0;
     if (const auto *hhea = static_cast<const TT_HoriHeader *>(FT_Get_Sfnt_Table(face, FT_SFNT_HHEA)))
         leading = std::max(0, hhea->Line_Gap - (win - (hhea->Ascender - hhea->Descender)));
-    return std::pair{os2->usWinAscent * scale, (os2->usWinDescent + leading) * scale};
+    return std::pair{(os2->usWinAscent + leading) * scale, os2->usWinDescent * scale};
 }
 using Bidi = std::unique_ptr<UBiDi, decltype(&ubidi_close)>;
 using Buffer = std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)>;

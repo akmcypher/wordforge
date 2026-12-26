@@ -1,5 +1,11 @@
 # Native WFG schema and migration
 
+**WFG27 (fixed line heights; for 0.6.28)** adds `lineRule` (`exactly` or `atLeast`) and
+`lineHeight` (whole twips, 1–31680) to paragraphs and paragraph styles, always together and
+with `line="1"`. Absent, `line` is a multiple of the font's height as before. WFG27 is
+written only for documents that use them; others still open in 0.6.27. It includes everything
+in WFG26. WFG1–26 reject the new attributes.
+
 **WFG26 (theme fonts; 0.6.27)** adds the attribute `themeFont` to runs (`r`, `note`,
 `image`, `equation`), paragraph styles and character styles: `major` (the Word theme's
 heading font) or `minor` (its body font), saying that `family` was taken from the theme.

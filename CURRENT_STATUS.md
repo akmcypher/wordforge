@@ -34,6 +34,16 @@ Published channels read WFG1–25, including native files over 64 MiB of XML tha
 cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry over to
 0.6.27 (see `docs/compat/0.6.27.md`).
 
+## 0.6.28 (on a branch, not released)
+
+- **Fixed line heights:** Word's "Exactly" and "At least" line spacing are laid out as Word
+  does and kept in DOCX, .doc, RTF, ODT and natively (WFG27, written only for documents that
+  use them). They used to be replaced with a multiple, with a warning. Set them in Format →
+  Line spacing → Line spacing: custom… or the panel.
+- **Baselines:** a font's external leading is above the text, as in Word, not below it. Arial
+  and Times New Roman text moves down 0.4–0.5 pt at 12 pt; line heights don't change.
+- See `docs/evidence/2026-12-27-fixed-line-heights.md`.
+
 ## 0.6.27 engineering hardening
 
 - 0.6.27 is prepared (`docs/releases/v0.6.27.md`); its open items carry over to 0.6.28,

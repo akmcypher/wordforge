@@ -1070,6 +1070,38 @@ TEST(NativeFormat, ThemeFontsNeedWfg26Only) {
     EXPECT_EQ(read.styles.characterStyles[0].character, title.character);
 }
 
+TEST(NativeFormat, LineHeightsNeedWfg27Only) {
+    Editor e;
+    e.replace(u"plain");
+    e.formatParagraph([](auto &p) { p.setLineHeight(LineRule::Exactly, 14.35); });
+    const auto bytes = serializeNative(e.document);
+    EXPECT_NE(bytes.find("version=\"27\""), std::string::npos);
+    EXPECT_NE(bytes.find("lineRule=\"exactly\" lineHeight=\"287\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).paragraphs[0].lineHeight, (LineHeight{LineRule::Exactly, 287}));
+    auto changed = [&](const std::string &from, const std::string &to) {
+        auto copy = bytes;
+        copy.replace(copy.find(from), from.size(), to);
+        return copy;
+    };
+    EXPECT_THROW(parseNative(changed("version=\"27\"", "version=\"26\"")), std::runtime_error);
+    EXPECT_THROW(parseNative(changed(" lineHeight=\"287\"", "")), std::runtime_error);
+    EXPECT_THROW(parseNative(changed("exactly", "roughly")), std::runtime_error);
+    EXPECT_THROW(parseNative(changed("\"287\"", "\"0\"")), std::runtime_error);
+    e.formatParagraph([](auto &p) { p.setLineMultiple(1.5); });
+    EXPECT_EQ(serializeNative(e.document).find("version=\"27\""), std::string::npos);
+
+    Document document;
+    ParagraphStyle form;
+    form.id = form.name = "Form";
+    form.basedOn = "Normal";
+    form.paragraph.lineSpacing = 1;
+    form.paragraph.lineHeight = LineHeight{LineRule::AtLeast, 400};
+    document.styles.paragraphStyles.push_back(form);
+    const auto read = parseNative(serializeNative(document));
+    EXPECT_EQ(read.styles.paragraphStyles.back().paragraph, form.paragraph);
+    EXPECT_EQ(resolveStyle(read.styles, "Form").paragraph.lineHeight, *form.paragraph.lineHeight);
+}
+
 TEST(NativeFormat, CharacterStylesKeepTheirUnderlineStyle) {
     Document document;
     NamedCharacterStyle emphasis;

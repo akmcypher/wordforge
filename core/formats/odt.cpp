@@ -385,6 +385,7 @@ std::optional<std::uint32_t> rgb(std::string_view value) {
 constexpr std::array paragraphKeys{
     "fo:text-align"sv,     "fo:margin-left"sv,   "fo:margin-right"sv, "fo:text-indent"sv,
     "fo:margin-top"sv,     "fo:margin-bottom"sv, "fo:line-height"sv,  "fo:break-before"sv,
+    "style:line-height-at-least"sv,
     "fo:keep-with-next"sv, "fo:keep-together"sv,
 };
 constexpr std::array textKeys{
@@ -707,15 +708,23 @@ void applyParagraph(Paragraph &p, const Properties &properties, Warnings &warnin
             applyNumber(p.spaceAfter, points(value), 0.0, 200.0, warnings);
         } else if (name == "fo:line-height") {
             if (value == "normal")
-                p.lineSpacing = 1;
+                p.setLineMultiple(1);
             else if (value.ends_with('%')) {
                 auto ratio = number(value.substr(0, value.size() - 1));
                 if (ratio)
                     *ratio /= 100;
+                p.lineHeight = {};
                 applyNumber(p.lineSpacing, ratio, 1.0, 3.0, warnings);
+            } else if (const auto height = points(value); height && *height > 0 && *height <= 1584) {
+                p.setLineHeight(LineRule::Exactly, *height);
             } else {
                 warnings.emplace(formattingLoss);
             }
+        } else if (name == "style:line-height-at-least") {
+            if (const auto height = points(value); height && *height > 0 && *height <= 1584)
+                p.setLineHeight(LineRule::AtLeast, *height);
+            else
+                warnings.emplace(formattingLoss);
         } else if (name == "fo:break-before" || name == "fo:keep-with-next" ||
                    name == "fo:keep-together") {
             auto &flag = name == "fo:break-before"     ? p.pageBreakBefore
@@ -1197,7 +1206,7 @@ struct Importer {
         p.runs.clear();
         p.direct = AllParagraphFields;
         p.spaceAfter = 0;
-        p.lineSpacing = 1;
+        p.setLineMultiple(1);
         if (heading) {
             const std::string_view level = attribute(node, "text:outline-level").value();
             if (level == "1" || level.empty())
@@ -1560,7 +1569,12 @@ Attributes paragraphAttributes(const Paragraph &p) {
         {"fo:text-indent", decimal(p.indentFirstLine - listed) + "pt"},
         {"fo:margin-top", decimal(p.spaceBefore) + "pt"},
         {"fo:margin-bottom", decimal(p.spaceAfter) + "pt"},
-        {"fo:line-height", decimal(p.lineSpacing * 100) + "%"},
+        p.lineHeight.rule == LineRule::Multiple
+            ? Attributes::value_type{"fo:line-height", decimal(p.lineSpacing * 100) + "%"}
+        : p.lineHeight.rule == LineRule::Exactly
+            ? Attributes::value_type{"fo:line-height", decimal(p.lineHeight.points()) + "pt"}
+            : Attributes::value_type{"style:line-height-at-least",
+                                     decimal(p.lineHeight.points()) + "pt"},
         {"fo:break-before", p.pageBreakBefore ? "page" : "auto"},
         {"fo:keep-with-next", p.keepWithNext ? "always" : "auto"},
         {"fo:keep-together", p.keepLines ? "always" : "auto"},

@@ -69,11 +69,21 @@ struct TabStop {
     TabLeader leader = TabLeader::None;
     bool operator==(const TabStop &) const = default;
 };
+// A line height set in points rather than as a multiple of the font's (Word's "Exactly" and
+// "At least"), in twips (1/20 point) as Word stores it; 1-31680, or 0 for a multiple.
+enum class LineRule : std::uint8_t { Multiple, Exactly, AtLeast };
+struct LineHeight {
+    LineRule rule = LineRule::Multiple;
+    std::uint16_t twips = 0;
+    double points() const { return twips / 20.0; }
+    bool operator==(const LineHeight &) const = default;
+};
 struct ParagraphProperties {
     std::optional<std::vector<TabStop>> tabs;
     std::optional<Alignment> alignment;
     std::optional<ListKind> list;
     std::optional<double> indentLeft, spaceBefore, spaceAfter, lineSpacing;
+    std::optional<LineHeight> lineHeight; // only with `lineSpacing`, never Multiple
     std::optional<double> indentFirstLine, indentRight;
     std::optional<bool> keepWithNext, keepLines, widowControl, contextualSpacing;
     bool operator==(const ParagraphProperties &) const = default;

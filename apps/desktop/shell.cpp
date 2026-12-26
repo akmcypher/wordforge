@@ -242,9 +242,14 @@ FormatPanel::FormatPanel(PageView *view, Commands &commands, QWidget *parent)
     spacing->setAccessibleName("Line spacing");
     for (double value : spacings)
         spacing->addItem(QString::number(value) + " lines", value);
+    spacing->addItem("Custom…");
     paragraph->addRow("Line spacing", spacing);
     connect(spacing, &QComboBox::activated, this,
-            [&commands](int index) { commands.get(spacingId(spacings[index]))->trigger(); });
+            [&commands](int index) {
+                commands.get(index < spacings.size() ? spacingId(spacings[index])
+                                                     : QString("lineSpacingOptions"))
+                    ->trigger();
+            });
     auto spin = [&](const QString &name, const QString &label, double maximum, double step,
                     const std::function<void(ParagraphFormat &, double)> &apply,
                     double minimum = 0) {
@@ -366,7 +371,9 @@ FormatPanel::FormatPanel(PageView *view, Commands &commands, QWidget *parent)
         QSignalBlocker s(spacing), i(indent), fl(firstLine), ri(rightIndent), b(before),
             a(after), m(margins), o(orientation), pa(paper), c(columns),
             kn(keepNext), kl(keepLines), wc(widow), cs(contextual), ls(letterSpacing);
-        spacing->setCurrentIndex(spacing->findData(p.lineSpacing));
+        spacing->setCurrentIndex(p.lineHeight.rule != LineRule::Multiple
+                                     ? static_cast<int>(spacings.size())
+                                     : spacing->findData(p.lineSpacing));
         indent->setValue(p.indentLeft);
         firstLine->setValue(p.indentFirstLine);
         rightIndent->setValue(p.indentRight);

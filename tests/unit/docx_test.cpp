@@ -1602,6 +1602,42 @@ TEST(ThemeFonts, AnotherFontOrAMissingThemeDropsTheReference) {
     EXPECT_EQ(plain.find("asciiTheme"), std::string::npos);
 }
 
+TEST(LineHeights, WordExactAndMinimumHeightsRoundTrip) {
+    auto word = wordDocument(
+        "<w:p><w:pPr><w:spacing w:line='287' w:lineRule='exact'/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:spacing w:line='600' w:lineRule='atLeast'/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:pStyle w:val='Form'/></w:pPr><w:r><w:t>c</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:pStyle w:val='Form'/><w:spacing w:line='360' w:lineRule='auto'/></w:pPr>"
+        "<w:r><w:t>d</w:t></w:r></w:p>");
+    word["word/styles.xml"] =
+        "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:style w:type='paragraph' w:styleId='Form'><w:name w:val='Form'/><w:pPr>"
+        "<w:spacing w:line='400' w:lineRule='exact'/></w:pPr></w:style></w:styles>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &p = imported.document.paragraphs;
+    EXPECT_EQ(p[0].lineHeight, (LineHeight{LineRule::Exactly, 287}));
+    EXPECT_EQ(p[1].lineHeight, (LineHeight{LineRule::AtLeast, 600}));
+    EXPECT_EQ(p[2].lineHeight, (LineHeight{LineRule::Exactly, 400})); // from the style
+    EXPECT_EQ(p[3].lineHeight, LineHeight{});                         // overrides the style's
+    EXPECT_DOUBLE_EQ(p[3].lineSpacing, 1.5);
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/document.xml").find("w:line=\"287\" w:lineRule=\"exact\""),
+              std::string::npos);
+    EXPECT_NE(saved.at("word/styles.xml").find("w:line=\"400\" w:lineRule=\"exact\""),
+              std::string::npos);
+    const auto again = parseDocx(opc::write(saved)).document;
+    for (std::size_t n = 0; n < 4; ++n) {
+        EXPECT_EQ(again.paragraphs[n].lineHeight, p[n].lineHeight) << n;
+        EXPECT_DOUBLE_EQ(again.paragraphs[n].lineSpacing, p[n].lineSpacing) << n;
+    }
+    // A line that could not fit on the page is limited to it instead of failing to open.
+    const auto tall = parseDocx(opc::write(wordDocument(
+        "<w:p><w:pPr><w:spacing w:line='30000' w:lineRule='exact'/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>")));
+    EXPECT_FALSE(tall.warnings.empty());
+    EXPECT_LT(tall.document.paragraphs[0].lineHeight.points(), tall.document.page.contentHeight());
+    EXPECT_NO_THROW(validateDocument(tall.document));
+}
 TEST(Docx, IndentsAndJustificationBothWays) {
     const auto word = wordDocument(
         "<w:p><w:pPr><w:ind w:left='720' w:hanging='360' w:right='1440'/><w:jc w:val='both'/>"

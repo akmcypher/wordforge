@@ -139,6 +139,13 @@ CellPadding readPadding(pugi::xml_node node, const CellPadding &fallback) {
             number(node, "paddingLeft", fallback.left, 0, 144)};
 }
 void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c);
+// WFG27: a line height in twips, with `lineRule` exactly or atLeast.
+void writeLineHeight(pugi::xml_node node, const LineHeight &height) {
+    if (height.rule == LineRule::Multiple)
+        return;
+    node.append_attribute("lineRule") = height.rule == LineRule::Exactly ? "exactly" : "atLeast";
+    node.append_attribute("lineHeight") = static_cast<unsigned>(height.twips);
+}
 void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
     auto node = root.append_child("style");
     node.append_attribute("id") = style.id.c_str();
@@ -166,6 +173,8 @@ void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
         node.append_attribute("after") = *p.spaceAfter;
     if (p.lineSpacing)
         node.append_attribute("line") = *p.lineSpacing;
+    if (p.lineSpacing && p.lineHeight)
+        writeLineHeight(node, *p.lineHeight);
     if (p.keepWithNext)
         node.append_attribute("keepNext") = *p.keepWithNext;
     if (p.keepLines)
@@ -175,6 +184,18 @@ void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
     if (p.contextualSpacing)
         node.append_attribute("contextual") = *p.contextualSpacing;
     writeCharacterProperties(node, style.character);
+}
+std::optional<LineHeight> readLineHeight(pugi::xml_node node) {
+    const auto rule = node.attribute("lineRule"), height = node.attribute("lineHeight");
+    if (!rule && !height)
+        return std::nullopt;
+    const std::string_view name = rule.value();
+    const double twips = number(node, "lineHeight", 0, 1, 31680);
+    if (!rule || !height || (name != "exactly" && name != "atLeast") || std::floor(twips) != twips ||
+        number(node, "line", 0, 0, 3) != 1)
+        throw std::runtime_error("Invalid line height");
+    return LineHeight{name == "exactly" ? LineRule::Exactly : LineRule::AtLeast,
+                      static_cast<std::uint16_t>(twips)};
 }
 // WFG26: the theme font a font name came from.
 void writeThemeFont(pugi::xml_node node, const ThemeFont &font, const std::string &family) {
@@ -279,9 +300,10 @@ CharacterProperties readCharacterProperties(pugi::xml_node node) {
 // `spaced`: WFG18, which adds contextual spacing, character spacing and list levels.
 // `styledLines`: WFG21, which adds underline styles, all caps and small caps.
 // `themeFonts`: WFG26, which adds theme font references.
+// `fixedLines`: WFG27, which adds exact and minimum line heights.
 ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool tabbed, bool kept,
                          bool widowed, bool baseline, bool spaced, bool styledLines,
-                         bool themeFonts) {
+                         bool themeFonts, bool fixedLines) {
     if (indented)
         attributes(node, {"id",
                           "name",
@@ -309,7 +331,8 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
                           spaced ? "contextual" : "id", spaced ? "spacing" : "id",
                           styledLines ? "underlineStyle" : "id",
                           styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id",
-                          themeFonts ? "themeFont" : "id"});
+                          themeFonts ? "themeFont" : "id", fixedLines ? "lineRule" : "id",
+                          fixedLines ? "lineHeight" : "id"});
     else
         attributes(node, {"id", "name", "basedOn", "next", "align", "list", "indent", "before",
                           "after", "line", "family", "size", "bold", "italic", "underline",
@@ -330,6 +353,7 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
     style.paragraph.spaceBefore = real(node, "before", 0, 200);
     style.paragraph.spaceAfter = real(node, "after", 0, 200);
     style.paragraph.lineSpacing = real(node, "line", 1, 3);
+    style.paragraph.lineHeight = readLineHeight(node);
     style.paragraph.keepWithNext = flag(node, "keepNext");
     style.paragraph.keepLines = flag(node, "keepLines");
     style.paragraph.widowControl = flag(node, "widow");
@@ -555,10 +579,17 @@ std::string serializeNative(const Document &document) {
                 return activeThemeFont(r.style.themeFont, r.style.family) != ThemeFontSlot::None;
             });
         });
-    const bool semantic = fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    // WFG27 only for exact and minimum line heights, so other files stay readable by 0.6.27.
+    const bool fixedLines =
+        std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
+                    [](const ParagraphStyle &s) { return s.paragraph.lineHeight.has_value(); }) ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+            return p.lineHeight.rule != LineRule::Multiple;
+        });
+    const bool semantic = fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -844,6 +875,7 @@ std::string serializeNative(const Document &document) {
             paragraph.append_attribute("before") = p.spaceBefore;
         if (p.lineSpacing != 1.15)
             paragraph.append_attribute("line") = p.lineSpacing;
+        writeLineHeight(paragraph, p.lineHeight);
         if (p.pageBreakBefore)
             paragraph.append_attribute("break") = true;
         if (p.keepWithNext)
@@ -1005,14 +1037,16 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24" && version != "25" && version != "26"))
+         version != "24" && version != "25" && version != "26" && version != "27"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
     // WFG26 adds theme font references.
-    const bool v26 = version == "26";
+    // WFG27 adds exact and minimum line heights.
+    const bool v27 = version == "27";
+    const bool v26 = version == "26" || v27;
     const bool v25 = version == "25" || v26;
     const bool v24 = version == "24" || v25;
     const bool v23 = version == "23" || v24;
@@ -1266,7 +1300,7 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if (v6 && std::string_view(p.name()) == "style") {
-            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17, v18, v21, v26));
+            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17, v18, v21, v26, v27));
             continue;
         }
         if (v18 && std::string_view(p.name()) == "list") {
@@ -1507,7 +1541,8 @@ Document parseNative(const std::string &input) {
                            v15 ? "keepLines" : "id", v16 ? "widow" : "id",
                            v18 ? "contextual" : "id", v18 ? "listId" : "id",
                            v18 ? "level" : "id", v21 ? "sectionMarginBottom" : "id",
-                           v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id"});
+                           v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id",
+                           v27 ? "lineRule" : "id", v27 ? "lineHeight" : "id"});
         else if (v6)
             attributes(p, {"align", "after", "list", "style", "direct", "indent", "before", "line",
                            "break", "id", "table", "row", "column"});
@@ -1545,6 +1580,7 @@ Document parseNative(const std::string &input) {
         paragraph.indentRight = number(p, "rightIndent", 0, 0, 360);
         paragraph.spaceBefore = number(p, "before", 0, 0, 200);
         paragraph.lineSpacing = number(p, "line", 1.15, 1, 3);
+        paragraph.lineHeight = readLineHeight(p).value_or(LineHeight{});
         paragraph.pageBreakBefore = boolean(p, "break");
         paragraph.keepWithNext = boolean(p, "keepNext");
         paragraph.keepLines = boolean(p, "keepLines");

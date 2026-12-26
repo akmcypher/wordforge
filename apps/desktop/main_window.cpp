@@ -815,7 +815,8 @@ void MainWindow::buildUi() {
                                               "underlineDotted", "underlineDashed",
                                               "underlineWavy"});
     fill(format->addMenu("Line spacing"),
-         {"lineSpacing1", "lineSpacing115", "lineSpacing15", "lineSpacing2"});
+         {"lineSpacing1", "lineSpacing115", "lineSpacing15", "lineSpacing2",
+          "lineSpacingOptions"});
     fill(format->addMenu("Styles"),
          {"styleNormal", "styleTitle", "styleHeading1", "styleHeading2", "", "updateStyle",
           "newStyle", "renameStyle", "deleteStyle", "", "newCharacterStyle",

@@ -63,8 +63,10 @@ void apply(ParagraphFormat &target, const ParagraphProperties &properties) {
         target.spaceBefore = *properties.spaceBefore;
     if (properties.spaceAfter)
         target.spaceAfter = *properties.spaceAfter;
-    if (properties.lineSpacing)
+    if (properties.lineSpacing) {
         target.lineSpacing = *properties.lineSpacing;
+        target.lineHeight = properties.lineHeight.value_or(LineHeight{});
+    }
     if (properties.keepWithNext)
         target.keepWithNext = *properties.keepWithNext;
     if (properties.keepLines)
@@ -264,7 +266,10 @@ void fillUnset(ParagraphProperties &target, const ParagraphProperties &fallback)
     fill(target.indentRight, fallback.indentRight);
     fill(target.spaceBefore, fallback.spaceBefore);
     fill(target.spaceAfter, fallback.spaceAfter);
-    fill(target.lineSpacing, fallback.lineSpacing);
+    if (!target.lineSpacing) {
+        target.lineSpacing = fallback.lineSpacing;
+        target.lineHeight = fallback.lineHeight;
+    }
     fill(target.tabs, fallback.tabs);
     fill(target.keepWithNext, fallback.keepWithNext);
     fill(target.keepLines, fallback.keepLines);
@@ -408,7 +413,7 @@ ParagraphMask differingFields(const ParagraphFormat &a, const ParagraphFormat &b
         mask |= SpaceBeforeField;
     if (a.spaceAfter != b.spaceAfter)
         mask |= SpaceAfterField;
-    if (a.lineSpacing != b.lineSpacing)
+    if (a.lineSpacing != b.lineSpacing || a.lineHeight != b.lineHeight)
         mask |= LineSpacingField;
     if (a.tabs != b.tabs)
         mask |= TabsField;
@@ -472,8 +477,10 @@ void inheritFields(ParagraphFormat &target, const ParagraphFormat &source, Parag
         target.spaceBefore = source.spaceBefore;
     if (!(keep & SpaceAfterField))
         target.spaceAfter = source.spaceAfter;
-    if (!(keep & LineSpacingField))
+    if (!(keep & LineSpacingField)) {
         target.lineSpacing = source.lineSpacing;
+        target.lineHeight = source.lineHeight;
+    }
     if (!(keep & KeepWithNextField))
         target.keepWithNext = source.keepWithNext;
     if (!(keep & KeepLinesField))
@@ -540,8 +547,11 @@ ParagraphProperties propertiesFor(const ParagraphFormat &base, const ParagraphFo
         result.spaceBefore = value.spaceBefore;
     if (base.spaceAfter != value.spaceAfter)
         result.spaceAfter = value.spaceAfter;
-    if (base.lineSpacing != value.lineSpacing)
+    if (base.lineSpacing != value.lineSpacing || base.lineHeight != value.lineHeight) {
         result.lineSpacing = value.lineSpacing;
+        if (value.lineHeight.rule != LineRule::Multiple)
+            result.lineHeight = value.lineHeight;
+    }
     if (base.keepWithNext != value.keepWithNext)
         result.keepWithNext = value.keepWithNext;
     if (base.keepLines != value.keepLines)
