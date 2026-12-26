@@ -1534,6 +1534,74 @@ TEST(Docx, ThemeFontsAndAutomaticColourSurvive) {
     EXPECT_NE(parts.at("word/document.xml").find("w:color w:val=\"auto\""), std::string::npos);
 }
 
+namespace {
+opc::Parts themedDocument(const std::string &body) {
+    const std::string rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+    auto word = wordDocument(
+        body, "<Relationship Id='t' Type='" + rel + "theme' Target='theme/theme1.xml'/>");
+    word["word/theme/theme1.xml"] =
+        "<a:theme xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' name='T'>"
+        "<a:themeElements><a:fontScheme name='F'><a:majorFont><a:latin typeface='Aptos Display'/>"
+        "</a:majorFont><a:minorFont><a:latin typeface='Aptos'/></a:minorFont></a:fontScheme>"
+        "</a:themeElements></a:theme>";
+    auto &types = word["[Content_Types].xml"];
+    types.insert(types.rfind("</Types>"),
+                 "<Override PartName='/word/theme/theme1.xml' ContentType='application/"
+                 "vnd.openxmlformats-officedocument.theme+xml'/>");
+    return word;
+}
+} // namespace
+TEST(ThemeFonts, RunsAndStylesKeepTheirThemeReference) {
+    auto word = themedDocument(
+        "<w:p><w:pPr><w:pStyle w:val='Head'/></w:pPr><w:r><w:t>heading</w:t></w:r></w:p>"
+        "<w:p><w:r><w:rPr><w:rFonts w:asciiTheme='minorHAnsi'/></w:rPr><w:t>body</w:t></w:r></w:p>"
+        "<w:p><w:r><w:rPr><w:rFonts w:ascii='Aptos' w:hAnsi='Aptos'/></w:rPr><w:t>named</w:t>"
+        "</w:r></w:p>");
+    word["word/styles.xml"] =
+        "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:style w:type='paragraph' w:styleId='Head'><w:name w:val='Head'/><w:rPr>"
+        "<w:rFonts w:asciiTheme='majorHAnsi'/></w:rPr></w:style></w:styles>";
+    const auto imported = parseDocx(opc::write(word));
+    auto slot = [](const Document &d, std::size_t n) {
+        const auto &style = d.paragraphs[n].runs[0].style;
+        return activeThemeFont(style.themeFont, style.family);
+    };
+    EXPECT_EQ(slot(imported.document, 0), ThemeFontSlot::Major);
+    EXPECT_EQ(slot(imported.document, 1), ThemeFontSlot::Minor);
+    // The same font, named outright, isn't tied to the theme.
+    EXPECT_EQ(slot(imported.document, 2), ThemeFontSlot::None);
+
+    const auto saved = opc::read(serializeDocx(imported.document));
+    EXPECT_NE(saved.at("word/document.xml").find("w:asciiTheme=\"minorHAnsi\""), std::string::npos);
+    const auto &styles = saved.at("word/styles.xml");
+    const auto head = styles.find("w:styleId=\"Head\"");
+    ASSERT_NE(head, std::string::npos);
+    EXPECT_NE(styles.find("w:asciiTheme=\"majorHAnsi\"", head), std::string::npos);
+    const auto again = parseDocx(opc::write(saved)).document;
+    for (std::size_t n = 0; n < 3; ++n) {
+        EXPECT_EQ(slot(again, n), slot(imported.document, n)) << n;
+        EXPECT_EQ(again.paragraphs[n].runs[0].style.family,
+                  imported.document.paragraphs[n].runs[0].style.family) << n;
+    }
+}
+TEST(ThemeFonts, AnotherFontOrAMissingThemeDropsTheReference) {
+    const auto imported = parseDocx(opc::write(themedDocument(
+        "<w:p><w:r><w:rPr><w:rFonts w:asciiTheme='minorHAnsi'/></w:rPr><w:t>body</w:t></w:r></w:p>")));
+    Editor e;
+    e.reset(imported.document);
+    e.selection = {{0, 0}, {0, 4}};
+    e.format([](CharacterStyle &s) { s.family = "Georgia"; });
+    const auto changed = opc::read(serializeDocx(e.document)).at("word/document.xml");
+    EXPECT_NE(changed.find("w:ascii=\"Georgia\""), std::string::npos);
+    EXPECT_EQ(changed.find("asciiTheme"), std::string::npos);
+    // Word follows the theme, not the name, so without the theme only the name is written.
+    auto bare = imported.document;
+    bare.preserved.reset();
+    const auto plain = opc::read(serializeDocx(bare)).at("word/document.xml");
+    EXPECT_NE(plain.find("w:ascii=\"Aptos\""), std::string::npos);
+    EXPECT_EQ(plain.find("asciiTheme"), std::string::npos);
+}
+
 TEST(Docx, IndentsAndJustificationBothWays) {
     const auto word = wordDocument(
         "<w:p><w:pPr><w:ind w:left='720' w:hanging='360' w:right='1440'/><w:jc w:val='both'/>"

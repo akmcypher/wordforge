@@ -12,8 +12,10 @@ namespace {
 constexpr std::size_t maxStyles = 1024, maxStyleIdBytes = 128, maxStyleNameBytes = 256;
 
 void apply(CharacterStyle &target, const CharacterProperties &properties) {
-    if (properties.family)
+    if (properties.family) {
         target.family = *properties.family;
+        target.themeFont = properties.themeFont.value_or(ThemeFont{});
+    }
     if (properties.size)
         target.size = *properties.size;
     if (properties.bold)
@@ -99,6 +101,29 @@ std::optional<ThemeColor> activeTheme(const ThemeColor &theme, std::uint32_t col
     if (!theme.index || theme.color != color)
         return std::nullopt;
     return theme;
+}
+namespace {
+std::uint32_t familyHash(const std::string &family) { // FNV-1a
+    std::uint32_t hash = 2166136261u;
+    for (const unsigned char ch : family)
+        hash = (hash ^ ch) * 16777619u;
+    return hash;
+}
+// Whether two styles name their font differently: another font, or the same one once from
+// the theme and once not.
+bool fontsDiffer(const CharacterStyle &a, const CharacterStyle &b) {
+    return a.family != b.family ||
+           (a.themeFont != b.themeFont && activeThemeFont(a.themeFont, a.family) !=
+                                              activeThemeFont(b.themeFont, b.family));
+}
+} // namespace
+ThemeFont makeThemeFont(ThemeFontSlot slot, const std::string &family) {
+    return slot == ThemeFontSlot::None ? ThemeFont{} : ThemeFont{slot, familyHash(family)};
+}
+ThemeFontSlot activeThemeFont(const ThemeFont &font, const std::string &family) {
+    return font.slot != ThemeFontSlot::None && font.family == familyHash(family)
+               ? font.slot
+               : ThemeFontSlot::None;
 }
 std::string themeColorText(const ThemeColor &theme) {
     static const char *digits = "0123456789ABCDEF";
@@ -200,7 +225,10 @@ void fillUnset(CharacterProperties &target, const CharacterProperties &fallback)
         if (!value)
             value = other;
     };
-    fill(target.family, fallback.family);
+    if (!target.family) {
+        target.family = fallback.family;
+        target.themeFont = fallback.themeFont;
+    }
     fill(target.size, fallback.size);
     fill(target.bold, fallback.bold);
     fill(target.italic, fallback.italic);
@@ -338,7 +366,7 @@ void validateStyles(const StyleSheet &sheet) {
 
 CharacterMask differingFields(const CharacterStyle &a, const CharacterStyle &b) {
     CharacterMask mask = 0;
-    if (a.family != b.family)
+    if (fontsDiffer(a, b))
         mask |= FamilyField;
     if (a.size != b.size)
         mask |= SizeField;
@@ -392,8 +420,10 @@ ParagraphMask differingFields(const ParagraphFormat &a, const ParagraphFormat &b
 }
 
 void inheritFields(CharacterStyle &target, const CharacterStyle &source, CharacterMask keep) {
-    if (!(keep & FamilyField))
+    if (!(keep & FamilyField)) {
         target.family = source.family;
+        target.themeFont = source.themeFont;
+    }
     if (!(keep & SizeField))
         target.size = source.size;
     if (!(keep & BoldField))
@@ -452,8 +482,11 @@ void inheritFields(ParagraphFormat &target, const ParagraphFormat &source, Parag
 
 CharacterProperties propertiesFor(const CharacterStyle &base, const CharacterStyle &value) {
     CharacterProperties result;
-    if (base.family != value.family)
+    if (fontsDiffer(base, value)) {
         result.family = value.family;
+        if (activeThemeFont(value.themeFont, value.family) != ThemeFontSlot::None)
+            result.themeFont = value.themeFont;
+    }
     if (base.size != value.size)
         result.size = value.size;
     if (base.bold != value.bold)

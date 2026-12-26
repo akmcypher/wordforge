@@ -245,7 +245,40 @@ std::string bandPart(bool header, const PageBand &band, double width) {
 struct ThemeFonts {
     std::string major, minor;
 };
-thread_local ThemeFonts themeFonts; // set for the duration of one parseDocx
+thread_local ThemeFonts themeFonts; // set at the start of each parseDocx and serializeDocx
+ThemeFonts readThemeFonts(const std::string &themeXml) {
+    ThemeFonts result;
+    pugi::xml_document theme;
+    if (theme.load_buffer(themeXml.data(), themeXml.size()))
+        for (auto scheme : theme.select_nodes("//*[local-name()='fontScheme']")) {
+            auto font = [&](const char *which) {
+                auto latin = scheme.node().select_node(
+                    (std::string("*[local-name()='") + which + "']/*[local-name()='latin']")
+                        .c_str());
+                std::string name = latin.node().attribute("typeface").value();
+                return name.size() <= 256 ? name : std::string();
+            };
+            result = {font("majorFont"), font("minorFont")};
+        }
+    return result;
+}
+// Writes w:rFonts: the font's name for every script and, for text that takes its font from
+// the theme, the theme references Word itself writes. Those are written only while the
+// document's theme names this font, as Word follows them rather than the name.
+void writeFonts(pugi::xml_node rpr, const std::string &family, const ThemeFont &from) {
+    auto fonts = element(rpr, "rFonts");
+    for (auto script : {"ascii", "hAnsi", "cs", "eastAsia"})
+        set(fonts, script, family);
+    const auto slot = activeThemeFont(from, family);
+    const bool major = slot == ThemeFontSlot::Major;
+    if (slot == ThemeFontSlot::None || (major ? themeFonts.major : themeFonts.minor) != family)
+        return;
+    const std::string prefix = major ? "major" : "minor";
+    set(fonts, "asciiTheme", prefix + "HAnsi");
+    set(fonts, "hAnsiTheme", prefix + "HAnsi");
+    set(fonts, "eastAsiaTheme", prefix + "EastAsia");
+    set(fonts, "cstheme", prefix + "Bidi");
+}
 std::optional<TextBaseline> readBaseline(pugi::xml_node properties, std::vector<std::string> &warnings) {
     const auto node = child(properties, "vertAlign");
     if (!node) return std::nullopt;
@@ -386,15 +419,19 @@ void runProperties(pugi::xml_node properties, CharacterStyle &style,
             auto family = attr(node, "ascii");
             if (family.empty())
                 family = attr(node, "hAnsi");
-            if (!family.empty())
+            if (!family.empty()) {
                 style.family = family;
+                style.themeFont = {};
+            }
             if (const auto theme = attr(node, "asciiTheme"); !theme.empty()) {
                 // majorHAnsi / minorHAnsi... name the theme's heading or body font.
-                const auto &named =
-                    theme.starts_with("major") ? themeFonts.major : themeFonts.minor;
-                if (!named.empty())
+                const bool major = theme.starts_with("major");
+                const auto &named = major ? themeFonts.major : themeFonts.minor;
+                if (!named.empty()) {
                     style.family = named;
-                else
+                    style.themeFont = makeThemeFont(
+                        major ? ThemeFontSlot::Major : ThemeFontSlot::Minor, named);
+                } else
                     warn(warnings, "Theme fonts use a local fallback.");
             }
         } else if (is(node, "b"))
@@ -1103,11 +1140,10 @@ void writeCharacter(pugi::xml_node rpr, const CharacterStyle &value, const Chara
             throw std::runtime_error(
                 "DOCX export cannot preserve transparent text colors; save as .wfg");
     };
-    if (differs(&CharacterStyle::family)) {
-        auto fonts = element(rpr, "rFonts");
-        for (auto script : {"ascii", "hAnsi", "cs", "eastAsia"})
-            set(fonts, script, value.family);
-    }
+    if (differs(&CharacterStyle::family) ||
+        (base && activeThemeFont(value.themeFont, value.family) !=
+                     activeThemeFont(base->themeFont, base->family)))
+        writeFonts(rpr, value.family, value.themeFont);
     auto toggle = [&](bool CharacterStyle::*member, const char *name, const char *complex) {
         if (base ? value.*member != base->*member : value.*member) {
             element(rpr, name);
@@ -1326,20 +1362,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // Theme fonts (Word's default body font, Aptos or Calibri, comes from the theme).
     themeFonts = {};
     if (const auto themePath = relationship(parts, main, "theme");
-        !themePath.empty() && parts.contains(themePath)) {
-        pugi::xml_document theme;
-        if (theme.load_buffer(parts.at(themePath).data(), parts.at(themePath).size()))
-            for (auto scheme : theme.select_nodes("//*[local-name()='fontScheme']")) {
-                auto font = [&](const char *which) {
-                    auto latin = scheme.node().select_node(
-                        (std::string("*[local-name()='") + which + "']/*[local-name()='latin']")
-                            .c_str());
-                    std::string name = latin.node().attribute("typeface").value();
-                    return name.size() <= 256 ? name : std::string();
-                };
-                themeFonts = {font("majorFont"), font("minorFont")};
-            }
-    }
+        !themePath.empty() && parts.contains(themePath))
+        themeFonts = readThemeFonts(parts.at(themePath));
     // Footnote and endnote texts by id, as plain text (paragraphs joined by spaces).
     bool simplifiedNotes = false;
     auto loadNotes = [&](const char *kind) {
@@ -3829,6 +3853,13 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                                  "Only one uniquely mapped plain text span can be changed; "
                                  "undo other edits to save safely.");
     }
+    themeFonts = {};
+    if (document.preserved)
+        for (const auto &link : document.preserved->relationships)
+            if (!link.package && link.type.ends_with("/theme"))
+                for (const auto &part : document.preserved->parts)
+                    if (part.path == link.target)
+                        themeFonts = readThemeFonts(part.data);
     pugi::xml_document content;
     auto root = content.append_child("w:document");
     root.append_attribute("xmlns:w") = wordNs;
@@ -4462,9 +4493,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             auto rpr = element(r, "rPr");
             if (!run.characterStyle.empty())
                 property(rpr, "rStyle", run.characterStyle);
-            auto fonts = element(rpr, "rFonts");
-            for (auto script : {"ascii", "hAnsi", "cs", "eastAsia"})
-                set(fonts, script, run.style.family);
+            writeFonts(rpr, run.style.family, run.style.themeFont);
             property(rpr, "b", std::string(run.style.bold ? "1" : "0"));
             property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
             property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
@@ -4675,11 +4704,8 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         // Only the properties the style sets, with explicit values.
         const auto &c = definition.character;
         auto rpr = element(style, "rPr");
-        if (c.family) {
-            auto fonts = element(rpr, "rFonts");
-            for (auto script : {"ascii", "hAnsi", "cs", "eastAsia"})
-                set(fonts, script, *c.family);
-        }
+        if (c.family)
+            writeFonts(rpr, *c.family, c.themeFont.value_or(ThemeFont{}));
         if (c.bold)
             property(rpr, "b", std::string(*c.bold ? "1" : "0"));
         if (c.italic)

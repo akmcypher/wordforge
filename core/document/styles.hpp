@@ -30,6 +30,20 @@ std::optional<ThemeColor> activeTheme(const ThemeColor &theme, std::uint32_t col
 std::string themeColorText(const ThemeColor &);
 ThemeColor parseThemeColorText(const std::string &, std::uint32_t color); // throws if invalid
 
+// The Word theme font a font name was taken from: the theme's heading (major) or body
+// (minor) font. `family` is a hash of the name it stood for when read; like a theme colour,
+// the reference counts only while the font is still that one, so choosing another font
+// drops it without further bookkeeping.
+enum class ThemeFontSlot : std::uint8_t { None, Major, Minor };
+struct ThemeFont {
+    ThemeFontSlot slot = ThemeFontSlot::None;
+    std::uint32_t family = 0;
+    bool operator==(const ThemeFont &) const = default;
+};
+ThemeFont makeThemeFont(ThemeFontSlot slot, const std::string &family);
+// The slot `font` still names for text in `family`, or None if the reference lapsed.
+ThemeFontSlot activeThemeFont(const ThemeFont &font, const std::string &family);
+
 // Properties a style sets; unset ones come from the style it is based on, then defaults.
 enum class TextBaseline { Normal, Superscript, Subscript };
 // How an underline is drawn; used only while `underline` is on, and Single otherwise.
@@ -43,6 +57,7 @@ struct CharacterProperties {
     std::optional<std::uint32_t> color, highlight;
     std::optional<double> spacing;
     std::optional<ThemeColor> theme; // only with `color`, and only while it matches
+    std::optional<ThemeFont> themeFont; // only with `family`, and only while it matches
     bool operator==(const CharacterProperties &) const = default;
 };
 enum class TabAlignment { Left, Center, Right };

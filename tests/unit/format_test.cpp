@@ -1035,6 +1035,41 @@ TEST(NativeFormat, CapitalsNeedWfg21Only) {
     EXPECT_TRUE(inheritedCharacter(read.styles, CharacterStyle{}, "Shout").caps);
 }
 
+TEST(NativeFormat, ThemeFontsNeedWfg26Only) {
+    Editor e;
+    e.replace(u"plain");
+    EXPECT_EQ(serializeNative(e.document).find("version=\"26\""), std::string::npos);
+    e.selection = {{0, 0}, {0, 5}};
+    e.format([](CharacterStyle &s) {
+        s.family = "Aptos";
+        s.themeFont = makeThemeFont(ThemeFontSlot::Minor, s.family);
+    });
+    const auto bytes = serializeNative(e.document);
+    EXPECT_NE(bytes.find("version=\"26\""), std::string::npos);
+    EXPECT_NE(bytes.find("themeFont=\"minor\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).paragraphs[0].runs[0].style, e.document.paragraphs[0].runs[0].style);
+    auto older = bytes;
+    older.replace(older.find("version=\"26\""), 12, "version=\"25\"");
+    EXPECT_THROW(parseNative(older), std::runtime_error);
+    auto unknown = bytes;
+    unknown.replace(unknown.find("themeFont=\"minor\""), 17, "themeFont=\"other\"");
+    EXPECT_THROW(parseNative(unknown), std::runtime_error);
+    // Another font drops the reference, and with it the need for WFG26.
+    e.format([](CharacterStyle &s) { s.family = "Georgia"; });
+    EXPECT_EQ(serializeNative(e.document).find("themeFont"), std::string::npos);
+    EXPECT_NO_THROW(parseNative(serializeNative(e.document)));
+
+    Document document;
+    NamedCharacterStyle title;
+    title.id = title.name = "Themed";
+    title.character.family = "Aptos Display";
+    title.character.themeFont = makeThemeFont(ThemeFontSlot::Major, "Aptos Display");
+    document.styles.characterStyles.push_back(title);
+    const auto read = parseNative(serializeNative(document));
+    ASSERT_EQ(read.styles.characterStyles.size(), 1u);
+    EXPECT_EQ(read.styles.characterStyles[0].character, title.character);
+}
+
 TEST(NativeFormat, CharacterStylesKeepTheirUnderlineStyle) {
     Document document;
     NamedCharacterStyle emphasis;

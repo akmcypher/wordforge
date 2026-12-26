@@ -38,6 +38,11 @@ cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry o
 
 - 0.6.26 is released; its open items carry over to 0.6.27, tracked in
   `docs/compat/0.6.27.md`.
+- **Theme fonts:** text and styles that take their font from the Word theme ("Body" and
+  "Headings" fonts) keep that reference when saved as DOCX and natively (WFG26, written
+  only for such documents; 0.6.26 cannot open them). They used to be saved with the font's
+  plain name, so changing the theme in Word no longer changed them. Choosing another font
+  drops the reference. See `docs/evidence/2026-12-26-theme-fonts.md`.
 
 ## 0.6.26 engineering hardening
 

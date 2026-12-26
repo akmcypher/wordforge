@@ -150,7 +150,6 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
    - numbering through styles (Word heading numbering), and Word's list continuation
      past other paragraphs for Wordforge's own lists (list levels and definitions are done)
    - table styles and row splitting
-   - theme fonts
    - language and OpenType controls (character spacing is done)
    - DOCX fidelity: all 114 documents of the Word corpus now open without warnings, so
      the next step is a larger, more varied corpus and checking saved files in Word

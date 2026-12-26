@@ -1,4 +1,4 @@
-// Native documents of every version WFG1-25 keep opening the same way. Each version has a
+// Native documents of every version WFG1-26 keep opening the same way. Each version has a
 // frozen file in tests/fixtures/native (written once by the version's own rules and never
 // regenerated), and the current serialization of what it opens as is kept beside it. A
 // change to how an old version is read changes that serialization and fails here.
@@ -23,7 +23,7 @@
 using namespace wf;
 namespace {
 const std::filesystem::path fixtures = std::filesystem::path(WORDFORGE_FIXTURES) / "native";
-constexpr int newest = 25;
+constexpr int newest = 26;
 std::string readFile(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), {}};
@@ -203,6 +203,15 @@ std::map<int, std::function<Document()>> builders() {
     b[25] = [] {
         auto e = text(u"Read only");
         e.document.protection = {ProtectionMode::ReadOnly, false, true};
+        return e.document;
+    };
+    b[26] = [] {
+        auto e = text(u"Body font from the theme");
+        e.selection = {{0, 0}, {0, 24}};
+        e.format([](auto &s) {
+            s.family = "Aptos";
+            s.themeFont = makeThemeFont(ThemeFontSlot::Minor, s.family);
+        });
         return e.document;
     };
     return b;

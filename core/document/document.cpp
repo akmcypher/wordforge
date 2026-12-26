@@ -24,7 +24,8 @@ void validateCharacterStyle(const CharacterStyle &style) {
         !std::isfinite(style.spacing) || std::abs(style.spacing) > 1584 ||
         std::any_of(family.begin(), family.end(), [](auto ch) { return ch < 32; }) ||
         style.theme.index > 16 || style.theme.shade < -1 || style.theme.shade > 255 ||
-        style.theme.tint < -1 || style.theme.tint > 255)
+        style.theme.tint < -1 || style.theme.tint > 255 ||
+        static_cast<unsigned>(style.themeFont.slot) > 2)
         throw std::invalid_argument("Invalid character formatting");
 }
 const ListDefinition *Document::list(std::uint64_t id) const {

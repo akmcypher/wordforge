@@ -1,5 +1,13 @@
 # Native WFG schema and migration
 
+**WFG26 (theme fonts; 0.6.27)** adds the attribute `themeFont` to runs (`r`, `note`,
+`image`, `equation`), paragraph styles and character styles: `major` (the Word theme's
+heading font) or `minor` (its body font), saying that `family` was taken from the theme.
+On a style it needs `family`. It is written only while the font is still the one the theme
+gave, and WFG26 is written only for documents that use it; others keep their earlier
+version and still open in 0.6.26. It includes everything in WFG25. WFG1–25 reject the new
+attribute.
+
 **WFG23 (row pagination and floating pictures)** adds table attribute
 `headerRows` (exact nonnegative integer, default 0, at most the row count) and
 ordered `<rowPagination cantSplit="true|false"/>` children, absent (all rows allow

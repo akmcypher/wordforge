@@ -176,9 +176,26 @@ void writeStyle(pugi::xml_node root, const ParagraphStyle &style) {
         node.append_attribute("contextual") = *p.contextualSpacing;
     writeCharacterProperties(node, style.character);
 }
+// WFG26: the theme font a font name came from.
+void writeThemeFont(pugi::xml_node node, const ThemeFont &font, const std::string &family) {
+    const auto slot = activeThemeFont(font, family);
+    if (slot != ThemeFontSlot::None)
+        node.append_attribute("themeFont") = slot == ThemeFontSlot::Major ? "major" : "minor";
+}
+ThemeFont readThemeFont(pugi::xml_node node, const std::string &family) {
+    const auto attribute = node.attribute("themeFont");
+    if (!attribute)
+        return {};
+    const std::string_view value = attribute.value();
+    if (value != "major" && value != "minor")
+        throw std::runtime_error("Invalid theme font");
+    return makeThemeFont(value == "major" ? ThemeFontSlot::Major : ThemeFontSlot::Minor, family);
+}
 void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c) {
     if (c.family)
         node.append_attribute("family") = c.family->c_str();
+    if (c.family && c.themeFont)
+        writeThemeFont(node, *c.themeFont, *c.family);
     if (c.size)
         node.append_attribute("size") = *c.size;
     if (c.bold)
@@ -230,6 +247,11 @@ CharacterProperties readCharacterProperties(pugi::xml_node node) {
     CharacterProperties character;
     if (node.attribute("family"))
         character.family = node.attribute("family").value();
+    if (node.attribute("themeFont")) {
+        if (!character.family)
+            throw std::runtime_error("A style theme font needs a font");
+        character.themeFont = readThemeFont(node, *character.family);
+    }
     character.size = real(node, "size", 1, 200);
     character.bold = flag(node, "bold");
     character.italic = flag(node, "italic");
@@ -256,8 +278,10 @@ CharacterProperties readCharacterProperties(pugi::xml_node node) {
 // `themed`: WFG12, which adds Word theme colours.
 // `spaced`: WFG18, which adds contextual spacing, character spacing and list levels.
 // `styledLines`: WFG21, which adds underline styles, all caps and small caps.
+// `themeFonts`: WFG26, which adds theme font references.
 ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool tabbed, bool kept,
-                         bool widowed, bool baseline, bool spaced, bool styledLines) {
+                         bool widowed, bool baseline, bool spaced, bool styledLines,
+                         bool themeFonts) {
     if (indented)
         attributes(node, {"id",
                           "name",
@@ -284,7 +308,8 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
                           kept ? "keepLines" : "id", widowed ? "widow" : "id", baseline ? "baseline" : "id",
                           spaced ? "contextual" : "id", spaced ? "spacing" : "id",
                           styledLines ? "underlineStyle" : "id",
-                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id"});
+                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id",
+                          themeFonts ? "themeFont" : "id"});
     else
         attributes(node, {"id", "name", "basedOn", "next", "align", "list", "indent", "before",
                           "after", "line", "family", "size", "bold", "italic", "underline",
@@ -315,11 +340,12 @@ ParagraphStyle readStyle(pugi::xml_node node, bool indented, bool themed, bool t
     return style;
 }
 NamedCharacterStyle readCharacterStyle(pugi::xml_node node, bool themed, bool baseline, bool spaced,
-                                       bool styledLines) {
+                                       bool styledLines, bool themeFonts) {
     attributes(node, {"id", "name", "basedOn", "family", "size", "bold", "italic", "underline",
                       "strike", "color", "highlight", themed ? "theme" : "id", baseline ? "baseline" : "id",
                       spaced ? "spacing" : "id", styledLines ? "underlineStyle" : "id",
-                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id"});
+                          styledLines ? "caps" : "id", styledLines ? "smallCaps" : "id",
+                          themeFonts ? "themeFont" : "id"});
     for (auto child : node.children())
         if (!indentation(child))
             throw std::runtime_error("Unexpected style content");
@@ -514,10 +540,25 @@ std::string serializeNative(const Document &document) {
     // WFG25: content controls, editable regions and editing restrictions.
     const bool controlled = !document.controls.empty() || !document.editableRegions.empty() ||
                             document.protection != Protection{};
-    const bool semantic = controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    // WFG26 only for fonts taken from the Word theme, so other files stay readable by 0.6.26.
+    auto themeFonted = [](const CharacterProperties &c) {
+        return c.family && c.themeFont &&
+               activeThemeFont(*c.themeFont, *c.family) != ThemeFontSlot::None;
+    };
+    const bool fontThemed =
+        std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
+                    [&](const ParagraphStyle &s) { return themeFonted(s.character); }) ||
+        std::any_of(document.styles.characterStyles.begin(), document.styles.characterStyles.end(),
+                    [&](const NamedCharacterStyle &s) { return themeFonted(s.character); }) ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+            return std::any_of(p.runs.begin(), p.runs.end(), [](const Run &r) {
+                return activeThemeFont(r.style.themeFont, r.style.family) != ThemeFontSlot::None;
+            });
+        });
+    const bool semantic = fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -867,6 +908,7 @@ std::string serializeNative(const Document &document) {
                 }
             }
             run.append_attribute("family") = r.style.family.c_str();
+            writeThemeFont(run, r.style.themeFont, r.style.family);
             run.append_attribute("size") = r.style.size;
             run.append_attribute("bold") = r.style.bold;
             run.append_attribute("italic") = r.style.italic;
@@ -963,13 +1005,15 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24" && version != "25"))
+         version != "24" && version != "25" && version != "26"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
     // WFG20 adds first-page headers and footers.
     // WFG21 adds unequal page margins.
-    const bool v25 = version == "25";
+    // WFG26 adds theme font references.
+    const bool v26 = version == "26";
+    const bool v25 = version == "25" || v26;
     const bool v24 = version == "24" || v25;
     const bool v23 = version == "23" || v24;
     const bool v22 = version == "22" || v23;
@@ -1222,7 +1266,7 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if (v6 && std::string_view(p.name()) == "style") {
-            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17, v18, v21));
+            document.styles.paragraphStyles.push_back(readStyle(p, v11, v12, v14, v15, v16, v17, v18, v21, v26));
             continue;
         }
         if (v18 && std::string_view(p.name()) == "list") {
@@ -1256,7 +1300,7 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if (v7 && std::string_view(p.name()) == "charStyle") {
-            document.styles.characterStyles.push_back(readCharacterStyle(p, v12, v17, v18, v21));
+            document.styles.characterStyles.push_back(readCharacterStyle(p, v12, v17, v18, v21, v26));
             continue;
         }
         if ((version == "5" || v6) && std::string_view(p.name()) == "table") {
@@ -1549,7 +1593,8 @@ Document parseNative(const std::string &input) {
                                "strike", "highlight", "direct", "cstyle", v10 ? "ins" : "id",
                                v10 ? "del" : "id", v12 ? "theme" : "id", v12 ? "endnote" : "id", v17 ? "baseline" : "id",
                                v18 ? "spacing" : "id", v21 ? "underlineStyle" : "id",
-                               v21 ? "caps" : "id", v21 ? "smallCaps" : "id"});
+                               v21 ? "caps" : "id", v21 ? "smallCaps" : "id",
+                               v26 ? "themeFont" : "id"});
             else if (image)
                 attributes(r, {"resource", "width", "height", "description", "family", "size",
                                "bold", "italic", "underline", "color", "strike", "highlight",
@@ -1558,6 +1603,7 @@ Document parseNative(const std::string &input) {
                                v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource",
                                v18 ? "spacing" : "resource", v21 ? "underlineStyle" : "resource",
                                v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource",
+                               v26 ? "themeFont" : "resource",
                                v23 ? "floatH" : "resource",
                                v23 ? "floatV" : "resource",
                                v23 ? "floatX" : "resource",
@@ -1575,14 +1621,16 @@ Document parseNative(const std::string &input) {
             else if (equation)
                 attributes(r, {"linear", "display", "family", "size", "bold", "italic", "underline", "color",
                                "strike", "highlight", "direct", "cstyle", "ins", "del", "theme", "link",
-                               "baseline", "spacing", "underlineStyle", "caps", "smallCaps"});
+                               "baseline", "spacing", "underlineStyle", "caps", "smallCaps",
+                               v26 ? "themeFont" : "family"});
             else
                 attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
                                "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
                                v10 ? "ins" : "family", v10 ? "del" : "family",
                                v12 ? "theme" : "family", v12 ? "link" : "family", v17 ? "baseline" : "family",
                                v18 ? "spacing" : "family", v21 ? "underlineStyle" : "family",
-                               v21 ? "caps" : "family", v21 ? "smallCaps" : "family"});
+                               v21 ? "caps" : "family", v21 ? "smallCaps" : "family",
+                               v26 ? "themeFont" : "family"});
             for (auto child : r.children())
                 if (image || note || equation
                         ? !indentation(child)
@@ -1598,6 +1646,7 @@ Document parseNative(const std::string &input) {
             run.style.family = r.attribute("family").as_string("Arial");
             if (run.style.family.size() > 256)
                 throw std::runtime_error("Font family too long");
+            run.style.themeFont = readThemeFont(r, run.style.family);
             run.style.size = number(r, "size", 12, 1, 200);
             if (auto baseline = whole<unsigned>(r, "baseline", 2))
                 run.style.baseline = static_cast<TextBaseline>(*baseline);
