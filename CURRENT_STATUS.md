@@ -36,6 +36,9 @@ cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry o
 
 ## 0.6.27 engineering hardening
 
+- 0.6.27 is prepared (`docs/releases/v0.6.27.md`); its open items carry over to 0.6.28,
+  tracked in `docs/compat/0.6.28.md`. The release state table is updated once the tag's
+  installers, edge snaps and stable promotion are verified.
 - 0.6.26 is released; its open items carry over to 0.6.27, tracked in
   `docs/compat/0.6.27.md`.
 - **Theme fonts:** text and styles that take their font from the Word theme ("Body" and
