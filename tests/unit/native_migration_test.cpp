@@ -23,7 +23,7 @@
 using namespace wf;
 namespace {
 const std::filesystem::path fixtures = std::filesystem::path(WORDFORGE_FIXTURES) / "native";
-constexpr int newest = 28;
+constexpr int newest = 29;
 std::string readFile(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), {}};
@@ -232,6 +232,15 @@ std::map<int, std::function<Document()>> builders() {
         e.document.page.header.center = u"Page {PAGE}";
         e.document.page.header.content =
             std::make_shared<const BandContent>(BandContent{{paragraph}});
+        return e.document;
+    };
+    b[29] = [] {
+        auto e = text(u"Tables in tables");
+        e.selection = {{0, 16}, {0, 16}};
+        e.insertTable(1, 2);
+        e.replace(u"outer");
+        e.insertTable(2, 1);
+        e.replace(u"inner");
         return e.document;
     };
     return b;

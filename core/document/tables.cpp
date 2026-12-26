@@ -41,8 +41,13 @@ const CellMerge *Table::mergeAt(std::size_t row, std::size_t column) const {
             return &merge;
     return nullptr;
 }
+double leastColumnWidth(const Table &table, double width) {
+    return table.parent ? std::min(20.0, width / static_cast<double>(table.columns))
+                        : minimumColumnWidth;
+}
 std::vector<double> columnEdges(const Table &table, double width) {
-    if (table.columns * minimumColumnWidth > width + 1e-9)
+    const double least = leastColumnWidth(table, width);
+    if (!table.parent && table.columns * minimumColumnWidth > width + 1e-9)
         throw std::runtime_error("Table columns leave insufficient writing space; use fewer "
                                  "columns or a wider page");
     std::vector<double> widths = table.widths.size() == table.columns
@@ -53,13 +58,13 @@ std::vector<double> columnEdges(const Table &table, double width) {
     for (std::size_t pass = 0; pass <= table.columns; ++pass) {
         double free = width, total = 0;
         for (std::size_t c = 0; c < table.columns; ++c)
-            pinned[c] ? free -= minimumColumnWidth : total += widths[c];
+            pinned[c] ? free -= least : total += widths[c];
         bool changed = false;
         for (std::size_t c = 0; c < table.columns; ++c) {
             if (pinned[c])
                 continue;
             widths[c] = widths[c] * free / total;
-            if (widths[c] < minimumColumnWidth) {
+            if (widths[c] < least) {
                 pinned[c] = true;
                 changed = true;
             }
@@ -68,7 +73,7 @@ std::vector<double> columnEdges(const Table &table, double width) {
             break;
         for (std::size_t c = 0; c < table.columns; ++c)
             if (pinned[c])
-                widths[c] = minimumColumnWidth;
+                widths[c] = least;
     }
     std::vector<double> edges{0};
     for (auto w : widths)
@@ -129,11 +134,71 @@ TableBorder Table::borderAt(std::size_t row, std::size_t column, CellSide side) 
     const auto other = theirs ? *theirs : border;
     return other.width > result.width ? other : result;
 }
+const Table *findTable(const Document &document, std::uint64_t id) {
+    const auto found = std::find_if(document.tables.begin(), document.tables.end(),
+                                    [&](const Table &table) { return table.id == id; });
+    return found == document.tables.end() ? nullptr : &*found;
+}
+std::optional<TableCell> cellWithin(const Document &document, const Paragraph &paragraph,
+                                    std::uint64_t id) {
+    auto cell = paragraph.cell;
+    for (std::size_t depth = 0; cell && cell->tableId != id; ++depth) {
+        const auto *table = findTable(document, cell->tableId);
+        if (!table || depth > maximumTableDepth)
+            return {};
+        cell = table->parent;
+    }
+    return cell;
+}
+double tableWidth(const Document &document, std::uint64_t id, double width) {
+    const auto *table = findTable(document, id);
+    if (!table || !table->parent)
+        return width;
+    const auto &cell = *table->parent;
+    const auto *outer = findTable(document, cell.tableId);
+    if (!outer)
+        return width;
+    const auto edges = columnEdges(*outer, tableWidth(document, outer->id, width));
+    const auto *merge = outer->mergeAt(cell.row, cell.column);
+    const auto column = merge ? merge->column : cell.column;
+    const auto padding = outer->paddingAt(cell.row, cell.column);
+    return std::max(1.0, edges[column + (merge ? merge->columns : 1)] - edges[column] -
+                             padding.left - padding.right);
+}
 void validateTables(const Document &document) {
-    std::map<std::uint64_t, std::vector<std::size_t>> members;
-    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
-        if (const auto &cell = document.paragraphs[i].cell)
-            members[cell->tableId].push_back(i);
+    // Tables inside others come after them, so they cannot hold one another in a circle.
+    struct Known {
+        const Table *table;
+        std::size_t depth;
+    };
+    std::map<std::uint64_t, Known> known;
+    for (const auto &table : document.tables) {
+        std::size_t depth = 1;
+        if (table.parent) {
+            const auto outer = known.find(table.parent->tableId);
+            if (outer == known.end() || table.parent->row >= outer->second.table->rows ||
+                table.parent->column >= outer->second.table->columns)
+                throw std::invalid_argument("Table is inside an unknown cell");
+            depth = outer->second.depth + 1;
+            if (depth > maximumTableDepth)
+                throw std::invalid_argument("Tables can be at most 8 deep");
+        }
+        known.emplace(table.id, Known{&table, depth});
+    }
+    // Every table's paragraphs, those of the tables inside it too, with its cell they are in.
+    std::map<std::uint64_t, std::vector<std::pair<std::size_t, TableCell>>> members;
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        auto cell = document.paragraphs[i].cell;
+        if (cell && document.paragraphs[i].pageBreakBefore)
+            throw std::invalid_argument("Invalid table cell coordinates or page break");
+        while (cell) {
+            const auto table = known.find(cell->tableId);
+            if (table == known.end())
+                throw std::invalid_argument("Cell references an unknown table");
+            members[cell->tableId].emplace_back(i, *cell);
+            cell = table->second.table->parent;
+        }
+    }
     for (const auto &table : document.tables) {
         if (!table.id || !table.rows || table.rows > 1000 || !table.columns || table.columns > 10)
             throw std::invalid_argument("Table requires 1–1000 rows and 1–10 columns");
@@ -208,17 +273,15 @@ void validateTables(const Document &document) {
         if (found == members.end())
             throw std::invalid_argument("Table has no cells");
         const auto &indices = found->second;
-        if (indices.back() - indices.front() + 1 != indices.size() ||
-            indices.back() + 1 >= document.paragraphs.size() ||
-            document.paragraphs[indices.back() + 1].cell)
+        if (indices.back().first - indices.front().first + 1 != indices.size() ||
+            indices.back().first + 1 >= document.paragraphs.size() ||
+            document.paragraphs[indices.back().first + 1].cell != table.parent)
             throw std::invalid_argument(
                 "Table cells must be contiguous with a following body paragraph");
         std::size_t previous = 0;
         bool first = true;
-        for (auto index : indices) {
-            const auto &p = document.paragraphs[index];
-            const auto &cell = *p.cell;
-            if (cell.row >= table.rows || cell.column >= table.columns || p.pageBreakBefore)
+        for (const auto &[index, cell] : indices) {
+            if (cell.row >= table.rows || cell.column >= table.columns)
                 throw std::invalid_argument("Invalid table cell coordinates or page break");
             auto linear = cell.row * table.columns + cell.column;
             if ((first && linear != 0) || (!first && linear != previous && linear != previous + 1))
@@ -228,10 +291,7 @@ void validateTables(const Document &document) {
         }
         if (previous + 1 != table.rows * table.columns)
             throw std::invalid_argument("Table has missing cells");
-        members.erase(found);
     }
-    if (!members.empty())
-        throw std::invalid_argument("Cell references an unknown table");
 }
 std::optional<TableCell> Editor::selectedCell() const {
     if (selection.focus.paragraph >= document.paragraphs.size())
@@ -247,11 +307,41 @@ void repairBookmarks(Document &document, Position target) {
         if (!live.contains(anchor->paragraphId))
             *anchor = {document.paragraphs[target.paragraph].id, target.offset, anchor->affinity};
 }
+// Each cell's paragraphs, with those of the tables inside it.
 struct Grid {
     Table *table;
     std::size_t first = 0, last = 0;
     std::vector<std::vector<Paragraph>> cells;
 };
+// The table directly inside a cell of table `outer` that holds the paragraph; null if the
+// paragraph is the cell's own.
+Table *innerTable(Document &document, const Paragraph &paragraph, std::uint64_t outer) {
+    auto id = paragraph.cell->tableId;
+    while (id != outer) {
+        auto *table = const_cast<Table *>(findTable(document, id));
+        if (!table || !table->parent)
+            throw std::logic_error("Paragraph is outside its table");
+        if (table->parent->tableId == outer)
+            return table;
+        id = table->parent->tableId;
+    }
+    return nullptr;
+}
+// Puts a paragraph taken from one cell of a table, or the table holding it, in another.
+void place(Document &document, Paragraph &paragraph, const TableCell &cell) {
+    if (auto *inner = innerTable(document, paragraph, cell.tableId))
+        inner->parent = cell;
+    else
+        paragraph.cell = cell;
+}
+// Removes tables whose paragraphs are gone: those inside a removed row, column or table.
+void dropEmptyTables(Document &document) {
+    std::unordered_set<std::uint64_t> live;
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.cell)
+            live.insert(paragraph.cell->tableId);
+    std::erase_if(document.tables, [&](const Table &table) { return !live.contains(table.id); });
+}
 Grid grid(Document &document, std::uint64_t id) {
     auto table = std::find_if(document.tables.begin(), document.tables.end(),
                               [&](const auto &t) { return t.id == id; });
@@ -259,14 +349,23 @@ Grid grid(Document &document, std::uint64_t id) {
         throw std::invalid_argument("Unknown table");
     Grid result{&*table, 0, 0, std::vector<std::vector<Paragraph>>(table->rows * table->columns)};
     bool first = true;
+    // Where in this table each other one is, if it is inside it.
+    std::map<std::uint64_t, std::optional<TableCell>> inside;
     for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
         const auto &p = document.paragraphs[i];
-        if (p.cell && p.cell->tableId == id) {
+        auto cell = p.cell;
+        if (cell && cell->tableId != id) {
+            const auto [found, added] = inside.try_emplace(cell->tableId);
+            if (added)
+                found->second = cellWithin(document, p, id);
+            cell = found->second;
+        }
+        if (cell) {
             if (first)
                 result.first = i;
             result.last = i;
             first = false;
-            result.cells[p.cell->row * table->columns + p.cell->column].push_back(p);
+            result.cells[cell->row * table->columns + cell->column].push_back(p);
         }
     }
     return result;
@@ -400,7 +499,7 @@ void reshape(Editor &editor, bool row, bool insert, bool before) {
                 content =
                     std::move(source.cells[(row ? oldAxis : r) * oldColumns + (row ? c : oldAxis)]);
             for (auto &p : content) {
-                p.cell = TableCell{table.id, r, c};
+                place(editor.document, p, {table.id, r, c});
                 replacement.push_back(std::move(p));
             }
         }
@@ -409,6 +508,10 @@ void reshape(Editor &editor, bool row, bool insert, bool before) {
                                              editor.document.paragraphs.begin() + source.last + 1);
     editor.document.paragraphs.insert(begin, std::make_move_iterator(replacement.begin()),
                                       std::make_move_iterator(replacement.end()));
+    // The caret's cell may start with a table inside it: go to the cell's own text.
+    while (editor.document.paragraphs[caret.paragraph].cell->tableId != cell->tableId)
+        ++caret.paragraph;
+    dropEmptyTables(editor.document);
     editor.selection = {caret, caret};
     editor.typingStyle = editor.document.styleAt(caret);
     repairBookmarks(editor.document, caret);
@@ -418,15 +521,22 @@ void Editor::insertTable(std::size_t rows, std::size_t columns) {
     if (!rows || rows > 1000 || !columns || columns > 10)
         throw std::invalid_argument("Choose 1–1000 rows and 1–10 columns");
     auto command = [&](Editor &e) {
-        if (e.selectedCell())
-            throw std::invalid_argument("Nested tables are not supported yet");
+        const auto outer = e.selectedCell();
+        std::size_t depth = 1;
+        for (auto cell = outer; cell; cell = findTable(e.document, cell->tableId)->parent)
+            ++depth;
+        if (depth > maximumTableDepth)
+            throw std::invalid_argument("Tables can be at most 8 deep");
         e.replace(u"");
         const auto at = e.selection.focus;
-        // Split mid-paragraph, and also after a table so it keeps its body paragraph.
-        if (at.offset || (at.paragraph && e.document.paragraphs[at.paragraph - 1].cell))
+        // Split mid-paragraph, and also after a table so it keeps its own paragraph.
+        const auto *before = at.paragraph ? &e.document.paragraphs[at.paragraph - 1] : nullptr;
+        if (at.offset || (before && before->cell && before->cell != outer &&
+                          (!outer || cellWithin(e.document, *before, outer->tableId) == outer)))
             e.replace(u"\n");
         const auto start = e.selection.focus.paragraph;
-        const Table table{e.document.allocateId(), rows, columns};
+        Table table{e.document.allocateId(), rows, columns};
+        table.parent = outer;
         std::vector<Paragraph> cells;
         for (std::size_t r = 0; r < rows; ++r)
             for (std::size_t c = 0; c < columns; ++c)
@@ -464,7 +574,7 @@ void Editor::removeTable() {
         auto source = grid(e.document, cell->tableId);
         e.document.paragraphs.erase(e.document.paragraphs.begin() + source.first,
                                     e.document.paragraphs.begin() + source.last + 1);
-        std::erase_if(e.document.tables, [&](const auto &t) { return t.id == cell->tableId; });
+        dropEmptyTables(e.document);
         e.selection = {{source.first, 0}, {source.first, 0}};
         e.typingStyle = e.document.styleAt(e.selection.focus);
         repairBookmarks(e.document, e.selection.focus);
@@ -483,9 +593,8 @@ std::size_t cellStart(const Document &document, std::uint64_t table, std::size_t
     throw std::logic_error("Missing table cell");
 }
 const Table &tableOf(const Document &document, std::uint64_t id) {
-    const auto found = std::find_if(document.tables.begin(), document.tables.end(),
-                                    [&](const auto &t) { return t.id == id; });
-    if (found == document.tables.end())
+    const auto *found = findTable(document, id);
+    if (!found)
         throw std::invalid_argument("Unknown table");
     return *found;
 }
@@ -496,7 +605,7 @@ void store(Document &document, Grid &source) {
     for (std::size_t r = 0; r < table.rows; ++r)
         for (std::size_t c = 0; c < table.columns; ++c)
             for (auto &p : source.cells[r * table.columns + c]) {
-                p.cell = TableCell{table.id, r, c};
+                place(document, p, {table.id, r, c});
                 replacement.push_back(std::move(p));
             }
     auto begin = document.paragraphs.begin() + static_cast<std::ptrdiff_t>(source.first);
@@ -504,6 +613,14 @@ void store(Document &document, Grid &source) {
         begin, document.paragraphs.begin() + static_cast<std::ptrdiff_t>(source.last + 1));
     document.paragraphs.insert(begin, std::make_move_iterator(replacement.begin()),
                                std::make_move_iterator(replacement.end()));
+}
+// The cells of the innermost table holding both paragraphs, or their own if there is none.
+std::pair<std::optional<TableCell>, std::optional<TableCell>>
+cellPair(const Document &document, const Paragraph &a, const Paragraph &b) {
+    for (auto cell = a.cell; cell; cell = tableOf(document, cell->tableId).parent)
+        if (const auto other = cellWithin(document, b, cell->tableId))
+            return {cell, other};
+    return {a.cell, b.cell};
 }
 template <class Command> void run(Editor &editor, bool inTransaction, Command command) {
     if (inTransaction)
@@ -557,8 +674,8 @@ bool Editor::nextCell(bool backward) {
 void Editor::mergeCells() {
     run(*this, inTransaction_, [](Editor &e) {
         const auto &paragraphs = e.document.paragraphs;
-        const auto a = paragraphs[e.selection.anchor.paragraph].cell;
-        const auto b = paragraphs[e.selection.focus.paragraph].cell;
+        const auto [a, b] = cellPair(e.document, paragraphs[e.selection.anchor.paragraph],
+                                     paragraphs[e.selection.focus.paragraph]);
         if (!a || !b || a->tableId != b->tableId || *a == *b)
             throw std::invalid_argument("Select from one cell into another cell of the same "
                                         "table first");
@@ -602,9 +719,10 @@ void Editor::mergeCells() {
         });
         // Content moves into the top-left cell, as in Word; covered cells keep one empty
         // paragraph.
-        auto hasContent = [](const std::vector<Paragraph> &cell) {
-            return std::any_of(cell.begin(), cell.end(),
-                               [](const Paragraph &p) { return !p.text().empty(); });
+        auto hasContent = [&](const std::vector<Paragraph> &cell) {
+            return std::any_of(cell.begin(), cell.end(), [&](const Paragraph &p) {
+                return !p.text().empty() || p.cell->tableId != table.id;
+            });
         };
         auto &anchor = source.cells[r0 * table.columns + c0];
         std::vector<Paragraph> moved;
@@ -654,11 +772,13 @@ void Editor::setColumnWidth(double points) {
         auto &table = *grid(e.document, cell->tableId).table;
         if (table.columns == 1)
             throw std::invalid_argument("A single column always spans the page width");
-        const double width = e.document.page.contentWidth();
-        const double most = width - minimumColumnWidth * (table.columns - 1);
-        if (!std::isfinite(points) || points < minimumColumnWidth || points > most)
+        const double width =
+            tableWidth(e.document, table.id, e.document.page.contentWidth());
+        const double least = leastColumnWidth(table, width);
+        const double most = width - least * static_cast<double>(table.columns - 1);
+        if (!std::isfinite(points) || points < least || points > most)
             throw std::invalid_argument("Column width must be between " +
-                                        std::to_string(static_cast<int>(minimumColumnWidth)) +
+                                        std::to_string(static_cast<int>(std::ceil(least))) +
                                         " and " + std::to_string(static_cast<int>(most)) + " pt");
         const auto edges = columnEdges(table, width);
         const double others = width - (edges[cell->column + 1] - edges[cell->column]);
@@ -686,8 +806,8 @@ void Editor::setTableBorder(TableBorder border) {
 void Editor::shadeCells(std::uint32_t color) {
     run(*this, inTransaction_, [color](Editor &e) {
         const auto &paragraphs = e.document.paragraphs;
-        const auto a = paragraphs[e.selection.anchor.paragraph].cell;
-        auto b = paragraphs[e.selection.focus.paragraph].cell;
+        auto [a, b] = cellPair(e.document, paragraphs[e.selection.anchor.paragraph],
+                               paragraphs[e.selection.focus.paragraph]);
         if (!a)
             throw std::invalid_argument("Place the caret in a table first");
         if (!b || b->tableId != a->tableId)
@@ -722,10 +842,12 @@ struct CellSelection {
     std::size_t firstRow, lastRow, firstColumn, lastColumn;
 };
 CellSelection selectedCells(Editor &editor) {
-    const auto focus = editor.selectedCell();
+    const auto &paragraphs = editor.document.paragraphs;
+    auto [anchor, focus] =
+        cellPair(editor.document, paragraphs[editor.selection.anchor.paragraph],
+                 paragraphs[editor.selection.focus.paragraph]);
     if (!focus)
         throw std::invalid_argument("Place the caret in a table first");
-    auto anchor = editor.document.paragraphs[editor.selection.anchor.paragraph].cell;
     if (!anchor || anchor->tableId != focus->tableId)
         anchor = focus;
     auto &table = *grid(editor.document, focus->tableId).table;

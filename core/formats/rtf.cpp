@@ -1640,6 +1640,8 @@ public:
 
 private:
     static void checkDocument(const Document &document) {
+        if (std::ranges::any_of(document.tables, [](const Table &t) { return t.parent.has_value(); }))
+            cannotExport("tables inside table cells are unsupported");
         for (const auto &table : document.tables)
             if (std::ranges::any_of(table.cellBorders, [](const CellBorder &border) {
                     return border.side == CellSide::DiagonalDown || border.side == CellSide::DiagonalUp;

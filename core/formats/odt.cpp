@@ -1766,6 +1766,8 @@ void checkExport(const Document &document) {
     if (document.paragraphs.size() > maxParagraphs)
         fail("Too many paragraphs for OpenDocument export");
     for (const auto &table : document.tables) {
+        if (table.parent)
+            fail("ODT export does not support tables inside table cells");
         Table supported;
         supported.id = table.id;
         supported.rows = table.rows;

@@ -349,3 +349,154 @@ TEST(Tables, RowPaginationIncludesMergedRowsAndRejectsBodyCaret) {
     e.splitCell();
     EXPECT_EQ(e.document.tables[0].rowCantSplit, (std::vector<bool>{true, true, false}));
 }
+namespace {
+// A two by two table with another in its first cell, the caret in the inner one's first cell.
+Editor nestedEditor() {
+    Editor e;
+    e.replace(u"before");
+    e.insertTable(2, 2);
+    e.replace(u"outer");
+    e.insertTable(2, 2);
+    e.replace(u"inner");
+    return e;
+}
+std::size_t paragraphWith(const Document &document, const std::u16string &text) {
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
+        if (document.paragraphs[i].text() == text)
+            return i;
+    ADD_FAILURE() << "text not found";
+    return 0;
+}
+} // namespace
+TEST(NestedTables, InsertingInACellKeepsTheCellsTextAroundIt) {
+    auto e = nestedEditor();
+    ASSERT_NO_THROW(validateDocument(e.document));
+    ASSERT_EQ(e.document.tables.size(), 2u);
+    const auto outer = e.document.tables[0].id;
+    EXPECT_EQ(e.document.tables[1].parent, (TableCell{outer, 0, 0}));
+    ASSERT_TRUE(e.selectedCell());
+    EXPECT_EQ(e.selectedCell()->tableId, e.document.tables[1].id);
+    const auto &paragraphs = e.document.paragraphs;
+    EXPECT_EQ(paragraphs[paragraphWith(e.document, u"outer")].cell, (TableCell{outer, 0, 0}));
+    // The cell ends with a paragraph of its own, below the table.
+    EXPECT_EQ(paragraphs[paragraphWith(e.document, u"inner") + 4].cell, (TableCell{outer, 0, 0}));
+    EXPECT_TRUE(e.undo());
+    EXPECT_TRUE(e.undo());
+    EXPECT_EQ(e.document.tables.size(), 1u);
+    EXPECT_NO_THROW(validateDocument(e.document));
+}
+TEST(NestedTables, StructuralEditsCarryTheTableOrRemoveItWithItsCell) {
+    auto e = nestedEditor();
+    const auto inner = e.document.tables[1].id, outer = e.document.tables[0].id;
+    // In the inner table: its own rows and columns change.
+    e.tableRow(true);
+    e.tableColumn(true, true);
+    EXPECT_EQ(findTable(e.document, inner)->rows, 3u);
+    EXPECT_EQ(findTable(e.document, inner)->columns, 3u);
+    EXPECT_EQ(findTable(e.document, outer)->rows, 2u);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    // In the outer one: the inner table moves along with its cell.
+    const auto text = paragraphWith(e.document, u"outer");
+    e.selection = {{text, 0}, {text, 0}};
+    e.tableRow(true, true);
+    e.tableColumn(true, true);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    ASSERT_TRUE(findTable(e.document, inner)->parent);
+    const auto holder = *findTable(e.document, inner)->parent;
+    EXPECT_EQ(e.document.paragraphs[paragraphWith(e.document, u"outer")].cell, holder);
+    const auto before = e.document;
+    const auto row = paragraphWith(e.document, u"outer");
+    e.selection = {{row, 0}, {row, 0}};
+    e.tableRow(false);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    EXPECT_EQ(e.document.tables.size(), 1u); // removed with its row
+    EXPECT_TRUE(e.undo());
+    EXPECT_EQ(e.document.tables, before.tables);
+}
+TEST(NestedTables, RemovingEitherTable) {
+    auto e = nestedEditor();
+    const auto outer = e.document.tables[0].id;
+    e.removeTable();
+    ASSERT_EQ(e.document.tables.size(), 1u);
+    EXPECT_EQ(e.document.tables[0].id, outer);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    EXPECT_TRUE(e.undo());
+    const auto text = paragraphWith(e.document, u"outer");
+    e.selection = {{text, 0}, {text, 0}};
+    e.removeTable();
+    EXPECT_TRUE(e.document.tables.empty());
+    EXPECT_NO_THROW(validateDocument(e.document));
+    EXPECT_TRUE(e.undo());
+    EXPECT_EQ(e.document.tables.size(), 2u);
+}
+TEST(NestedTables, MergingCellsMovesTheTableAndSplittingKeepsIt) {
+    auto e = nestedEditor();
+    const auto inner = e.document.tables[1].id, outer = e.document.tables[0].id;
+    // The second cell of the outer table gets a table too, then joins the first.
+    std::size_t second = 0;
+    for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
+        if (e.document.paragraphs[i].cell == TableCell{outer, 0, 1})
+            second = i;
+    e.selection = {{second, 0}, {second, 0}};
+    e.replace(u"right");
+    e.insertTable(1, 1);
+    e.replace(u"far");
+    const auto from = paragraphWith(e.document, u"outer"), to = paragraphWith(e.document, u"right");
+    e.selection = {{from, 0}, {to, 0}};
+    e.mergeCells();
+    EXPECT_NO_THROW(validateDocument(e.document));
+    ASSERT_EQ(findTable(e.document, outer)->merges.size(), 1u);
+    ASSERT_EQ(e.document.tables.size(), 3u);
+    for (const auto &table : e.document.tables)
+        if (table.id != outer) {
+            EXPECT_EQ(table.parent, (TableCell{outer, 0, 0}));
+        }
+    EXPECT_EQ(e.document.paragraphs[paragraphWith(e.document, u"inner")].cell->tableId, inner);
+    EXPECT_TRUE(e.undo());
+    EXPECT_NO_THROW(validateDocument(e.document));
+}
+TEST(NestedTables, TypingAcrossATableEdgeIsRefusedAndBackspaceStaysOut) {
+    auto e = nestedEditor();
+    const auto text = paragraphWith(e.document, u"outer"), in = paragraphWith(e.document, u"inner");
+    e.selection = {{text, 1}, {in, 1}};
+    EXPECT_THROW(e.replace(u"x"), std::invalid_argument);
+    const auto before = e.document.paragraphs.size();
+    e.selection = {{in + 4, 0}, {in + 4, 0}}; // the paragraph below the inner table
+    e.eraseBackward();
+    EXPECT_EQ(e.document.paragraphs.size(), before);
+    EXPECT_EQ(e.document.tables.size(), 2u);
+}
+TEST(NestedTables, ColumnWidthsAreThoseOfTheCell) {
+    auto e = nestedEditor();
+    const double page = e.document.page.contentWidth();
+    const auto &outer = e.document.tables[0];
+    const auto padding = outer.paddingAt(0, 0);
+    EXPECT_NEAR(tableWidth(e.document, e.document.tables[1].id, page),
+                page / 2 - padding.left - padding.right, 1e-9);
+    e.setColumnWidth(60);
+    const auto &inner = e.document.tables[1];
+    const auto edges = columnEdges(inner, tableWidth(e.document, inner.id, page));
+    EXPECT_NEAR(edges[1], 60, 1e-6);
+    EXPECT_THROW(e.setColumnWidth(page / 2), std::invalid_argument);
+}
+TEST(NestedTables, EightDeepIsTheLimitAndBrokenNestingIsRejected) {
+    Editor e;
+    for (std::size_t depth = 0; depth < maximumTableDepth; ++depth)
+        e.insertTable(1, 1);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    EXPECT_THROW(e.insertTable(1, 1), std::invalid_argument);
+    EXPECT_EQ(e.document.tables.size(), maximumTableDepth);
+    const auto good = nestedEditor().document;
+    auto broken = good;
+    broken.tables[1].parent->row = 5; // no such cell
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+    broken = good;
+    broken.tables[0].parent = TableCell{broken.tables[1].id, 0, 0}; // each inside the other
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+    broken = good;
+    broken.tables[1].parent->column = 1; // not where its paragraphs are
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+    broken = good;
+    std::swap(broken.tables[0], broken.tables[1]);
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+}

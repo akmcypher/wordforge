@@ -591,7 +591,8 @@ void columnWidthDialog(PageView *view, QWidget *parent) {
     const auto &document = view->document();
     const auto table = std::find_if(document.tables.begin(), document.tables.end(),
                                     [&](const auto &t) { return t.id == cell->tableId; });
-    const double width = document.page.contentWidth();
+    const double width = tableWidth(document, table->id, document.page.contentWidth());
+    const double least = leastColumnWidth(*table, width);
     const auto edges = columnEdges(*table, width);
     constexpr double pointsPerCm = 72 / 2.54;
     QDialog dialog(parent);
@@ -603,12 +604,12 @@ void columnWidthDialog(PageView *view, QWidget *parent) {
     value->setSuffix(" cm");
     value->setDecimals(2);
     value->setSingleStep(0.25);
-    value->setRange(std::ceil(minimumColumnWidth / pointsPerCm * 100) / 100,
-                    std::floor((width - minimumColumnWidth * (table->columns - 1)) /
+    value->setRange(std::ceil(least / pointsPerCm * 100) / 100,
+                    std::floor((width - least * static_cast<double>(table->columns - 1)) /
                                pointsPerCm * 100) / 100);
     value->setValue((edges[cell->column + 1] - edges[cell->column]) / pointsPerCm);
     form->addRow("Width of column " + QString::number(cell->column + 1), value);
-    form->addRow(new QLabel("The other columns adjust so the table fits the page."));
+    form->addRow(new QLabel("The other columns adjust so the table keeps its width."));
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);

@@ -679,10 +679,13 @@ std::string serializeNative(const Document &document) {
                     (p.sectionBreak->ownBands ||
                      !plainNumbers(p.sectionBreak->page, showsBands(document, *p.sectionBreak))));
         });
-    const bool semantic = formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    const bool nested = std::any_of(document.tables.begin(), document.tables.end(),
+                                    [](const Table &table) { return table.parent.has_value(); });
+    const bool semantic = nested || formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    // WFG29 only for tables inside tables, so other files stay readable by 0.6.29.
+    root.append_attribute("version") = nested ? "29" : formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -1010,6 +1013,11 @@ std::string serializeNative(const Document &document) {
         node.append_attribute("id") = static_cast<unsigned long long>(table.id);
         node.append_attribute("rows") = static_cast<unsigned long long>(table.rows);
         node.append_attribute("columns") = static_cast<unsigned long long>(table.columns);
+        if (table.parent) {
+            node.append_attribute("inTable") = static_cast<unsigned long long>(table.parent->tableId);
+            node.append_attribute("inRow") = static_cast<unsigned long long>(table.parent->row);
+            node.append_attribute("inColumn") = static_cast<unsigned long long>(table.parent->column);
+        }
         if (table.headerRows)
             node.append_attribute("headerRows") = static_cast<unsigned long long>(table.headerRows);
         if (std::any_of(table.rowCantSplit.begin(), table.rowCantSplit.end(),
@@ -1131,7 +1139,7 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24" && version != "25" && version != "26" && version != "27" && version != "28"))
+         version != "24" && version != "25" && version != "26" && version != "27" && version != "28" && version != "29"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
@@ -1140,7 +1148,9 @@ Document parseNative(const std::string &input) {
     // WFG26 adds theme font references.
     // WFG27 adds exact and minimum line heights.
     // WFG28 adds formatted headers and footers.
-    const bool v28 = version == "28";
+    // WFG29 adds tables inside table cells.
+    const bool v29 = version == "29";
+    const bool v28 = version == "28" || v29;
     const bool v27 = version == "27" || v28;
     const bool v26 = version == "26" || v27;
     const bool v25 = version == "25" || v26;
@@ -1729,7 +1739,8 @@ Document parseNative(const std::string &input) {
             if (v23)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
                                "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-                               "minimumRowHeight", "headerRows"});
+                               "minimumRowHeight", "headerRows", v29 ? "inTable" : "id",
+                               v29 ? "inRow" : "id", v29 ? "inColumn" : "id"});
             else if (v22)
                 attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
                                "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
@@ -1741,6 +1752,9 @@ Document parseNative(const std::string &input) {
             else
                 attributes(p, {"id", "rows", "columns"});
             Table table{identifier(p, "id"), index(p, "rows"), index(p, "columns")};
+            if (p.attribute("inTable") || p.attribute("inRow") || p.attribute("inColumn"))
+                table.parent = TableCell{identifier(p, "inTable"), index(p, "inRow", true),
+                                         index(p, "inColumn", true)};
             if (p.attribute("borderWidth") || p.attribute("borderColor")) {
                 table.border.width = number(p, "borderWidth", 0.5, 0, 6);
                 table.border.color = static_cast<std::uint32_t>(

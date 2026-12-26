@@ -1336,6 +1336,22 @@ std::map<std::string, std::string> wordBookmarkNames(const std::vector<Bookmark>
     }
     return result;
 }
+// About how much room a cell of each table has for text, if its columns were equally wide.
+std::map<std::uint64_t, double> cellRooms(const Document &document, double content) {
+    std::map<std::uint64_t, double> rooms;
+    for (const auto &table : document.tables) { // outer tables first
+        double width = content;
+        if (table.parent) {
+            const auto *outer = findTable(document, table.parent->tableId);
+            const auto *merge = outer->mergeAt(table.parent->row, table.parent->column);
+            const auto padding = outer->paddingAt(table.parent->row, table.parent->column);
+            width = (rooms.at(outer->id) + 8) * static_cast<double>(merge ? merge->columns : 1) -
+                    padding.left - padding.right;
+        }
+        rooms[table.id] = width / static_cast<double>(table.columns) - 8;
+    }
+    return rooms;
+}
 } // namespace
 DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPicture) {
     auto parts = opc::read(bytes);
@@ -2591,6 +2607,17 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             }
             absolute += run.text().size();
         }
+        // A paragraph without text is as tall as its mark's font.
+        if (markProperties && std::all_of(split.runs.begin(), split.runs.end(), [](const Run &run) {
+                return !run.atom() && run.text().empty();
+            }))
+            try {
+                auto mark = base;
+                std::vector<std::string> ignored;
+                runProperties(markProperties, mark, ignored);
+                split.runs = {{u"", mark}};
+            } catch (const std::runtime_error &) { // unreadable: as if it had none
+            }
         if (split.runs.empty())
             split.runs.push_back({u"", base});
         document.paragraphs.push_back(std::move(split));
@@ -2627,8 +2654,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         return paragraph;
     };
     // Tables: Wordforge tables are a complete grid of 1-1000 rows and 1-10 columns whose
-    // cells hold paragraphs. Merged cells are split; nested tables are flattened into the
-    // cell that holds them; larger tables become plain paragraphs.
+    // cells hold paragraphs and other tables. Larger tables become plain paragraphs.
     bool nestedWarned = false;
     // Block content controls: their paragraphs (and tables, outside cells) are read in place.
     std::function<void(pugi::xml_node, const std::optional<TableCell> &, unsigned)> readBlockSdt;
@@ -2654,6 +2680,18 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         unwrapControls(parent, out, 0);
         return out;
     };
+    // Reads a table, inside a cell of another one or in the body.
+    std::function<void(pugi::xml_node, const std::optional<TableCell> &)> readTable;
+    std::size_t tableDepth = 0;
+    // Whether a paragraph has to be added between the last table and what comes after it in
+    // `cell` (or the body).
+    auto afterTable = [&](const std::optional<TableCell> &cell) {
+        if (document.paragraphs.empty())
+            return false;
+        const auto &last = document.paragraphs.back();
+        return last.cell && last.cell != cell &&
+               (!cell || cellWithin(document, last, cell->tableId) == cell);
+    };
     std::function<void(pugi::xml_node, const std::optional<TableCell> &, unsigned)> readCell =
         [&](pugi::xml_node cellNode, const std::optional<TableCell> &cell, unsigned depth) {
             if (depth > 16)
@@ -2665,10 +2703,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     readParagraph(item, cell);
                 else if (is(item, "sdt"))
                     readBlockSdt(item, cell, 0);
+                else if (is(item, "tbl") && (!cell || tableDepth < maximumTableDepth))
+                    readTable(item, cell);
                 else if (is(item, "tbl")) {
                     if (!nestedWarned)
-                        warn(warnings,
-                             "Nested tables are flattened into the cell that holds them.");
+                        warn(warnings, "Tables more than 8 deep are flattened into the cell that "
+                                       "holds them.");
                     nestedWarned = true;
                     for (auto row : item.children())
                         if (is(row, "tr"))
@@ -2679,7 +2719,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     opaqueWarning("Unsupported table content was omitted: " + local(item.name()));
             }
         };
-    std::function<void(pugi::xml_node)> readTable = [&](pugi::xml_node table) {
+    readTable = [&](pugi::xml_node table, const std::optional<TableCell> &parent) {
         std::vector<std::vector<pugi::xml_node>> rows; // null nodes are cells covered by a span
         std::size_t columns = 0;
         struct Fill {
@@ -2744,13 +2784,14 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             for (const auto &row : rows)
                 for (auto cell : row)
                     if (cell)
-                        readCell(cell, std::nullopt, 0);
+                        readCell(cell, parent, 0);
             return;
         }
         // Two tables in a row need a body paragraph between them.
-        if (!document.paragraphs.empty() && document.paragraphs.back().cell)
-            document.paragraphs.push_back(emptyParagraph(std::nullopt));
+        if (afterTable(parent))
+            document.paragraphs.push_back(emptyParagraph(parent));
         Table created{document.allocateId(), rows.size(), columns};
+        created.parent = parent;
         // Merges: gridSpan across, vMerge continuing the cell of the same columns above.
         std::map<std::size_t, std::size_t> open; // first column -> index in merges
         std::vector<CellMerge> merges;
@@ -3170,6 +3211,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             }))
             created.widths = std::move(widths);
         document.tables.push_back(created);
+        const auto outerStyle = cellStyle; // the cell's that holds this table
+        ++tableDepth;
         for (std::size_t r = 0; r < rows.size(); ++r)
             for (std::size_t c = 0; c < columns; ++c) {
                 const TableCell cell{created.id, r, c};
@@ -3177,10 +3220,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 cellStyle = partsFor(r, c);
                 if (c < rows[r].size() && rows[r][c])
                     readCell(rows[r][c], cell, 0);
-                cellStyle.clear();
-                if (document.paragraphs.size() == before)
+                cellStyle = outerStyle;
+                if (document.paragraphs.size() == before || afterTable(cell))
                     document.paragraphs.push_back(emptyParagraph(cell));
             }
+        --tableDepth;
     };
     // A header's or footer's paragraphs with their formatting, pictures and page numbers.
     auto readBandContent = [&](pugi::xml_node root) {
@@ -3535,8 +3579,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 continue;
             if (is(item, "p"))
                 readParagraph(item, cell);
-            else if (is(item, "tbl") && !cell)
-                readTable(item);
+            else if (is(item, "tbl") && (!cell || tableDepth < maximumTableDepth))
+                readTable(item, cell);
             else if (is(item, "sdt"))
                 readBlockSdt(item, cell, depth + 1);
             else if (!blockBookmark(item))
@@ -3576,7 +3620,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             continue;
         }
         if (is(node, "tbl")) {
-            readTable(node);
+            readTable(node, std::nullopt);
             continue;
         }
         if (is(node, "sdt")) {
@@ -3616,15 +3660,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // lay out: shrink them in proportion.
     {
         const double content = document.page.contentWidth();
-        std::map<std::uint64_t, std::size_t> columns;
-        for (const auto &table : document.tables)
-            columns[table.id] = table.columns;
+        const auto cellRoom = cellRooms(document, content);
         bool shrunk = false;
         document.paragraphs.editEach([&](Paragraph &paragraph) {
             const double available =
-                paragraph.cell
-                    ? content / static_cast<double>(columns.at(paragraph.cell->tableId)) - 8
-                               : content;
+                paragraph.cell ? cellRoom.at(paragraph.cell->tableId) : content;
             const double marker = paragraph.list != ListKind::None ? 18 : 0;
             const double used = paragraph.indentLeft + std::max(0.0, paragraph.indentFirstLine) +
                                 paragraph.indentRight + marker;
@@ -3643,14 +3683,14 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // Pictures larger than their column or the page would not lay out: scale them down.
     if (!document.images.empty()) {
         const double content = document.page.contentWidth();
-        std::map<std::uint64_t, std::size_t> tableColumns;
-        for (const auto &table : document.tables)
-            tableColumns[table.id] = table.columns;
+        const auto cellRoom = cellRooms(document, content);
         document.paragraphs.editEach([&](Paragraph &paragraph) {
             double available =
-                paragraph.cell ? content / tableColumns.at(paragraph.cell->tableId) - 8 : content;
+                paragraph.cell ? cellRoom.at(paragraph.cell->tableId) : content;
             available -= paragraph.indentLeft + std::max(0.0, paragraph.indentFirstLine) +
                          paragraph.indentRight + (paragraph.list != ListKind::None ? 40 : 0) + 1;
+            if (paragraph.cell && findTable(document, paragraph.cell->tableId)->parent)
+                available = std::max(available, 12.0); // a very narrow cell of a nested table
             double tallest = 0;
             for (const auto &run : paragraph.runs)
                 tallest = std::max(tallest, run.style.size);
@@ -4232,7 +4272,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
     // controls around paragraphs in one table cell.
     struct BlockOpen {
         std::size_t end, index;
-        bool cell;
+        std::optional<TableCell> cell; // null for the body
     };
     std::map<std::size_t, std::vector<BlockOpen>> blockOpens; // by the paragraph they start at
     const auto bookmarkNames = wordBookmarkNames(document.bookmarks);
@@ -4311,15 +4351,25 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             std::stable_sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) {
                 return a.from < b.from || (a.from == b.from && b.to < a.to);
             });
-            auto tableStart = [&](std::size_t index) {
-                const auto &cell = document.paragraphs[index].cell;
-                return !cell || index == 0 || !document.paragraphs[index - 1].cell ||
-                       document.paragraphs[index - 1].cell->tableId != cell->tableId;
+            // The innermost cell (or the body) holding both paragraphs.
+            auto holder = [&](const Paragraph &a, const Paragraph &b) {
+                auto cell = a.cell;
+                while (cell && cellWithin(document, b, cell->tableId) != cell)
+                    cell = tables.at(cell->tableId)->parent;
+                return cell;
             };
-            auto tableEnd = [&](std::size_t index) {
-                const auto &cell = document.paragraphs[index].cell;
-                return !cell || index + 1 == document.paragraphs.size() || !document.paragraphs[index + 1].cell ||
-                       document.paragraphs[index + 1].cell->tableId != cell->tableId;
+            // Whether paragraph `index` starts (or ends) a table directly in `cell`, or is the
+            // cell's own.
+            auto edge = [&](std::size_t index, const std::optional<TableCell> &cell, bool start) {
+                const auto &p = document.paragraphs[index];
+                if (p.cell == cell)
+                    return true;
+                auto id = p.cell->tableId;
+                while (tables.at(id)->parent != cell)
+                    id = tables.at(id)->parent->tableId;
+                if (start ? index == 0 : index + 1 == document.paragraphs.size())
+                    return true;
+                return !cellWithin(document, document.paragraphs[start ? index - 1 : index + 1], id);
             };
             for (const auto &[from, to, control] : placed) {
                 const auto &first = document.paragraphs[from.paragraph], &last = document.paragraphs[to.paragraph];
@@ -4337,11 +4387,11 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                     continue;
                 }
                 // Around paragraphs: in one cell, or in the body around whole tables.
-                const bool oneCell = first.cell && last.cell && *first.cell == *last.cell;
-                if (!oneCell && !(tableStart(from.paragraph) && tableEnd(to.paragraph)))
+                const auto within = holder(first, last);
+                if (!edge(from.paragraph, within, true) || !edge(to.paragraph, within, false))
                     continue; // starts or ends inside a table: not written
                 exportedControls.emplace_back(control, text);
-                blockOpens[from.paragraph].push_back({to.paragraph, index, oneCell});
+                blockOpens[from.paragraph].push_back({to.paragraph, index, within});
             }
         }
         // Editable regions: w:permStart and w:permEnd.
@@ -4648,28 +4698,73 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         }
     };
     std::optional<TableCell> previousCell;
-    pugi::xml_node tableNode, rowNode, cellNode;
-    std::vector<double> edges;
-    std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
+    // The tables being written, each in a cell of the one before it.
+    struct OpenTable {
+        const Table *table = nullptr;
+        std::optional<TableCell> cell; // being written
+        pugi::xml_node tableNode, rowNode, cellNode;
+        std::vector<double> edges;
+        std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
+        pugi::xml_node cellOwner, cellTarget; // the tc, and its innermost open control
+        std::vector<std::size_t> cellControls;
+    };
+    std::vector<OpenTable> openTables;
     // Open block content controls: where body content and cell content go, and the
     // paragraphs they end at.
-    pugi::xml_node bodyTarget = body, cellOwner, cellTarget;
-    std::vector<std::size_t> bodyControls, cellControls;
+    pugi::xml_node bodyTarget = body;
+    std::vector<std::size_t> bodyControls;
     auto openControl = [&](pugi::xml_node &into, std::size_t index) {
         auto sdt = element(into, "sdt");
         const auto &[control, text] = exportedControls[index];
         writeContentControl(*control, text, sdt, static_cast<int>(index + 1));
         into = element(sdt, "sdtContent");
     };
+    const auto writeRunFormat = [&](pugi::xml_node rpr, const Run &run) {
+        if (!run.characterStyle.empty())
+            property(rpr, "rStyle", run.characterStyle);
+        writeFonts(rpr, run.style.family, run.style.themeFont);
+        property(rpr, "b", std::string(run.style.bold ? "1" : "0"));
+        property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
+        property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
+        property(rpr, "iCs", std::string(run.style.italic ? "1" : "0"));
+        if (run.style.caps || (run.direct & CapsField))
+            property(rpr, "caps", std::string(run.style.caps ? "1" : "0"));
+        if (run.style.smallCaps || (run.direct & CapsField))
+            property(rpr, "smallCaps", std::string(run.style.smallCaps ? "1" : "0"));
+        property(rpr, "strike", std::string(run.style.strike ? "1" : "0"));
+        if ((run.style.color >> 24) != 255 ||
+            (run.style.highlight && (run.style.highlight >> 24) != 255))
+            throw std::runtime_error(
+                "DOCX export cannot preserve transparent text colors; save as .wfg");
+        // Wordforge's default ink is Word's automatic text colour.
+        writeColor(rpr, run.style.color, activeTheme(run.style.theme, run.style.color), true);
+        if (run.style.spacing || (run.direct & SpacingField))
+            property(rpr, "spacing", run.style.spacing * 20);
+        if (!run.note() && (run.direct & BaselineField))
+            property(rpr, "vertAlign", baselineName(run.style.baseline));
+        property(rpr, "sz", run.style.size * 2);
+        property(rpr, "szCs", run.style.size * 2);
+        if (!run.style.highlight) // override a highlight the paragraph style may set
+            property(rpr, "highlight", std::string("none"));
+        property(rpr, "u", underlineName(run.style.underline, run.style.underlineStyle));
+        if (run.style.highlight) {
+            auto shading = element(rpr, "shd");
+            set(shading, "val", std::string("clear"));
+            set(shading, "fill", hex(run.style.highlight));
+        }
+    };
     for (std::size_t paragraphIndex = 0; paragraphIndex < document.paragraphs.size();
          ++paragraphIndex) {
         const auto &paragraph = document.paragraphs[paragraphIndex];
-        for (auto *open : {&bodyControls, &cellControls})
-            while (!open->empty() && open->back() < paragraphIndex) {
-                auto &into = open == &bodyControls ? bodyTarget : cellTarget;
+        const auto closeControls = [&](std::vector<std::size_t> &open, pugi::xml_node &into) {
+            while (!open.empty() && open.back() < paragraphIndex) {
                 into = into.parent().parent();
-                open->pop_back();
+                open.pop_back();
             }
+        };
+        closeControls(bodyControls, bodyTarget);
+        for (auto &open : openTables)
+            closeControls(open.cellControls, open.cellTarget);
         const auto opens = blockOpens.find(paragraphIndex);
         if (opens != blockOpens.end())
             for (const auto &open : opens->second)
@@ -4678,15 +4773,28 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                     bodyControls.push_back(open.end);
                 }
         auto parent = bodyTarget;
-        if (paragraph.cell) {
-            const auto &cell = *paragraph.cell;
-            if (!previousCell || previousCell->tableId != cell.tableId) {
-                const auto &table = *tables.at(cell.tableId);
-                tableNode = element(bodyTarget, "tbl");
+        std::vector<TableCell> cells; // the paragraph's, from the outermost table inwards
+        for (auto cell = paragraph.cell; cell; cell = tables.at(cell->tableId)->parent)
+            cells.insert(cells.begin(), *cell);
+        while (openTables.size() > cells.size() ||
+               (!openTables.empty() &&
+                openTables.back().table->id != cells[openTables.size() - 1].tableId))
+            openTables.pop_back();
+        bool covered = false; // an empty covered cell of a merged one: not written
+        for (std::size_t level = 0; level < cells.size(); ++level) {
+            const auto &cell = cells[level];
+            if (openTables.size() == level) {
+                OpenTable opened;
+                opened.table = tables.at(cell.tableId);
+                const auto &table = *opened.table;
+                opened.tableNode = element(parent, "tbl");
+                auto &tableNode = opened.tableNode;
                 auto properties = element(tableNode, "tblPr");
-                const auto width = (document.page.contentWidth()) * 20;
-                edges = columnEdges(table, document.page.contentWidth());
-                anchors.clear();
+                const auto points =
+                    tableWidth(document, table.id, document.page.contentWidth());
+                const auto width = points * 20;
+                opened.edges = columnEdges(table, points);
+                const auto &edges = opened.edges;
                 auto tableWidth = element(properties, "tblW");
                 set(tableWidth, "w", width);
                 set(tableWidth, "type", std::string("dxa"));
@@ -4698,11 +4806,14 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 auto grid = element(tableNode, "tblGrid");
                 for (std::size_t column = 0; column < table.columns; ++column)
                     set(element(grid, "gridCol"), "w", (edges[column + 1] - edges[column]) * 20);
+                openTables.push_back(std::move(opened));
             }
-            const auto &table = *tables.at(cell.tableId);
+            auto &[tablePointer, openCell, tableNode, rowNode, cellNode, edges, anchors, cellOwner,
+                   cellTarget, cellControls] = openTables[level];
+            const auto &table = *tablePointer;
             const auto *merge = table.mergeAt(cell.row, cell.column);
             const bool anchor = !merge || (merge->row == cell.row && merge->column == cell.column);
-            if (previousCell != paragraph.cell) {
+            if (openCell != cell) {
                 if (!cell.column) {
                     rowNode = element(tableNode, "tr");
                     auto rowProperties = element(rowNode, "trPr");
@@ -4770,12 +4881,17 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                         element(cellNode, "p"); // Word requires a paragraph in every cell
                 }
                 ownNum = {};
+                openCell = cell;
             }
             if (!anchor) {
                 // Content typed into a covered cell is shown in, and saved to, the merged cell.
-                previousCell = paragraph.cell;
-                if (paragraph.text().empty())
-                    continue;
+                // An empty paragraph there is only written to follow a nested table.
+                if (level + 1 == cells.size() && paragraph.text().empty() &&
+                    !(paragraphIndex && document.paragraphs[paragraphIndex - 1].cell != paragraph.cell &&
+                      cellWithin(document, document.paragraphs[paragraphIndex - 1], cell.tableId) == cell)) {
+                    covered = true;
+                    break;
+                }
                 parent = anchors.at({merge->row, merge->column});
             } else
                 parent = cellNode;
@@ -4785,15 +4901,17 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             }
             if (opens != blockOpens.end())
                 for (const auto &open : opens->second)
-                    if (open.cell) {
+                    if (open.cell == cell) {
                         openControl(cellTarget, open.index);
                         cellControls.push_back(open.end);
                     }
             parent = cellTarget;
-        } else if (previousCell) {
-            ownNum = {};
         }
+        if (paragraph.cell != previousCell)
+            ownNum = {};
         previousCell = paragraph.cell;
+        if (covered)
+            continue;
         auto p = element(parent, "p");
         auto ppr = element(p, "pPr");
         // Paragraphs and runs still carry complete formatting, so a reader that ignores
@@ -4834,6 +4952,9 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         if (paragraph.direct & ContextualSpacingField)
             property(ppr, "contextualSpacing", paragraph.contextualSpacing ? 1.0 : 0.0);
         property(ppr, "jc", jcValue(paragraph.alignment));
+        // The mark gives a paragraph without text its height.
+        if (paragraph.text().empty())
+            writeRunFormat(element(ppr, "rPr"), paragraph.runs.front());
         if (const auto &end = paragraph.sectionBreak) {
             writeSection(element(ppr, "sectPr"), end->page, previousContinuous);
             previousContinuous = end->continuous;
@@ -4982,38 +5103,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             }
             auto r = element(container, "r");
             auto rpr = element(r, "rPr");
-            if (!run.characterStyle.empty())
-                property(rpr, "rStyle", run.characterStyle);
-            writeFonts(rpr, run.style.family, run.style.themeFont);
-            property(rpr, "b", std::string(run.style.bold ? "1" : "0"));
-            property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
-            property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
-            property(rpr, "iCs", std::string(run.style.italic ? "1" : "0"));
-            if (run.style.caps || (run.direct & CapsField))
-                property(rpr, "caps", std::string(run.style.caps ? "1" : "0"));
-            if (run.style.smallCaps || (run.direct & CapsField))
-                property(rpr, "smallCaps", std::string(run.style.smallCaps ? "1" : "0"));
-            property(rpr, "strike", std::string(run.style.strike ? "1" : "0"));
-            if ((run.style.color >> 24) != 255 ||
-                (run.style.highlight && (run.style.highlight >> 24) != 255))
-                throw std::runtime_error(
-                    "DOCX export cannot preserve transparent text colors; save as .wfg");
-            // Wordforge's default ink is Word's automatic text colour.
-            writeColor(rpr, run.style.color, activeTheme(run.style.theme, run.style.color), true);
-            if (run.style.spacing || (run.direct & SpacingField))
-                property(rpr, "spacing", run.style.spacing * 20);
-            if (!run.note() && (run.direct & BaselineField))
-                property(rpr, "vertAlign", baselineName(run.style.baseline));
-            property(rpr, "sz", run.style.size * 2);
-            property(rpr, "szCs", run.style.size * 2);
-            if (!run.style.highlight) // override a highlight the paragraph style may set
-                property(rpr, "highlight", std::string("none"));
-            property(rpr, "u", underlineName(run.style.underline, run.style.underlineStyle));
-            if (run.style.highlight) {
-                auto shading = element(rpr, "shd");
-                set(shading, "val", std::string("clear"));
-                set(shading, "fill", hex(run.style.highlight));
-            }
+            writeRunFormat(rpr, run);
             if (const auto *image = run.image()) {
                 writeDrawing(r, *image, imageIds);
                 continue;

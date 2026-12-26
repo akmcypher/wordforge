@@ -326,13 +326,20 @@ struct Table {
     CellVerticalAlignment alignmentAt(std::size_t row, std::size_t column) const;
     std::vector<bool> rowCantSplit; // empty means all rows allow splitting
     std::size_t headerRows = 0; // contiguous leading rows
+    // The cell that holds this table, for a table inside another one. Its paragraphs come
+    // between that cell's own, the last of which always follows it.
+    std::optional<TableCell> parent;
     bool operator==(const Table &) const = default;
 };
 // Smallest column width that leaves a cell 36 pt of text after its 4 pt paddings.
 constexpr double minimumColumnWidth = 44;
 // Left edges of the columns plus the right edge, fitting `width`; narrow columns are
-// widened to the minimum at the expense of the others. Throws if they cannot fit.
+// widened to the minimum at the expense of the others. Throws if they cannot fit, except in
+// a table inside another one, whose columns share whatever its cell has.
 std::vector<double> columnEdges(const Table &, double width);
+double leastColumnWidth(const Table &, double width);
+// Tables may be this many deep, counting the outermost.
+constexpr std::size_t maximumTableDepth = 8;
 // Text repeated at the top or bottom of every page, in three tab-like positions.
 // "{PAGE}" and "{NUMPAGES}" are replaced by the page number and the page count.
 struct BandContent;
@@ -917,6 +924,11 @@ Paragraph styledParagraph(const Document &, std::uint64_t id, const std::string 
 std::string presetStyleId(ParagraphPreset);
 std::optional<ParagraphPreset> presetFor(const std::string &styleId);
 void validateTables(const Document &);
+const Table *findTable(const Document &, std::uint64_t id);
+// The cell of table `id` that holds the paragraph, directly or in a table inside it.
+std::optional<TableCell> cellWithin(const Document &, const Paragraph &, std::uint64_t id);
+// The width table `id` is laid out in, where the text column is `width` wide.
+double tableWidth(const Document &, std::uint64_t id, double width);
 struct Selection {
     Position anchor, focus;
 };

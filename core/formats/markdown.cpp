@@ -893,8 +893,11 @@ std::string Exporter::write() {
             unsupportedExport("custom styles");
     }
     validateDocument(doc_);
-    for (const auto &grid : doc_.tables)
+    for (const auto &grid : doc_.tables) {
+        if (grid.parent)
+            unsupportedExport("tables inside table cells");
         tables_.emplace(grid.id, &grid);
+    }
 
     std::set<std::uint64_t> usedLists;
     ListKind previous = ListKind::None;

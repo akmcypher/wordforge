@@ -119,6 +119,8 @@ class Writer {
         if (document_.page.anyBand() || sectionBands(document_))
             cannotExport("headers and footers are not supported yet");
         for (const auto &table : document_.tables) {
+            if (table.parent)
+                cannotExport("tables inside table cells are not supported yet");
             if (!table.shading.empty() || !table.cellBorders.empty())
                 cannotExport("cell shading and individual cell borders are not supported yet");
             if (table.columns > 63)

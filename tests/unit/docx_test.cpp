@@ -1,6 +1,11 @@
 #include "core/formats/docx.hpp"
+#include "core/formats/doc.hpp"
 #include "core/formats/document_file.hpp"
+#include "core/formats/html.hpp"
+#include "core/formats/markdown.hpp"
 #include "core/formats/native.hpp"
+#include "core/formats/odt.hpp"
+#include "core/formats/rtf.hpp"
 #include "core/formats/zip_package.hpp"
 #include <algorithm>
 #include <filesystem>
@@ -729,7 +734,7 @@ std::string redBluePng() {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 } // namespace
-TEST(Docx, ImportsWordTablesSplittingMergesAndFlatteningNestedTables) {
+TEST(Docx, ImportsWordTablesWithMergesAndNestedTables) {
     // Two adjacent tables, the second at the very end: Wordforge inserts body paragraphs.
     const auto body =
         "<w:p><w:r><w:t>intro</w:t></w:r></w:p>"
@@ -751,11 +756,13 @@ TEST(Docx, ImportsWordTablesSplittingMergesAndFlatteningNestedTables) {
     const auto imported = parseDocx(opc::write(wordDocument(body)));
     const auto &document = imported.document;
     EXPECT_NO_THROW(validateDocument(document));
-    ASSERT_EQ(document.tables.size(), 2u);
+    ASSERT_EQ(document.tables.size(), 3u);
+    EXPECT_EQ(document.tables[1].parent, (TableCell{document.tables[0].id, 2, 0}));
     EXPECT_EQ(document.tables[0].rows, 3u);
     EXPECT_EQ(document.tables[0].columns, 3u);
-    EXPECT_EQ(document.tables[1].rows, 1u);
-    EXPECT_EQ(document.tables[1].columns, 1u);
+    EXPECT_EQ(document.tables[2].rows, 1u);
+    EXPECT_EQ(document.tables[2].columns, 1u);
+    EXPECT_FALSE(document.tables[2].parent);
     auto cellText = [&](std::uint64_t table, std::size_t row, std::size_t column) {
         std::u16string text;
         for (const auto &p : document.paragraphs)
@@ -773,7 +780,8 @@ TEST(Docx, ImportsWordTablesSplittingMergesAndFlatteningNestedTables) {
     EXPECT_EQ(cellText(first, 0, 1), u"|"); // covered by the span
     EXPECT_EQ(cellText(first, 0, 2), u"c|");
     EXPECT_EQ(cellText(first, 1, 2), u"|"); // padded
-    EXPECT_EQ(cellText(first, 2, 0), u"outer|inner||");
+    EXPECT_EQ(cellText(first, 2, 0), u"outer||");
+    EXPECT_EQ(cellText(document.tables[1].id, 0, 0), u"inner|");
     EXPECT_FALSE(document.paragraphs.back().cell); // a body paragraph closes the document
     // The tables are separated by a body paragraph.
     std::size_t separators = 0;
@@ -788,7 +796,6 @@ TEST(Docx, ImportsWordTablesSplittingMergesAndFlatteningNestedTables) {
                            [&](const auto &warning) { return warning.find(text) != std::string::npos; });
     };
     EXPECT_FALSE(warned("Merged table cells"));
-    EXPECT_TRUE(warned("Nested tables"));
     EXPECT_FALSE(warned("Unsupported"));
 }
 TEST(Docx, LargeTablesBecomeParagraphs) {
@@ -3210,4 +3217,122 @@ TEST(Docx, UndeclaredVbaRelationshipBlocksOriginalPackageExport) {
     EXPECT_FALSE(imported.warnings.empty());
     EXPECT_THROW(serializeDocx(imported.document), std::runtime_error);
     EXPECT_THROW(serializeDocx(imported.document, WordMacroPackage::Document), std::runtime_error);
+}
+// Tables in cells: docs/evidence/2026-12-27-nested-tables.md.
+namespace {
+std::string nestedTable(const std::string &content) {
+    return "<w:tbl><w:tblGrid><w:gridCol w:w='4000'/></w:tblGrid><w:tr><w:tc>" + content +
+           "</w:tc></w:tr></w:tbl>";
+}
+std::string plainText(const std::string &text) {
+    return "<w:p><w:r><w:t>" + text + "</w:t></w:r></w:p>";
+}
+} // namespace
+TEST(NestedTables, DocxKeepsThemThroughSavingAndReopening) {
+    // Two tables in a row, and one that ends its cell without the paragraph Word asks for.
+    const auto body = plainText("intro") +
+                      nestedTable(plainText("top") + nestedTable(plainText("one")) +
+                                  nestedTable(plainText("two") + nestedTable(plainText("deep")))) +
+                      plainText("end");
+    const auto imported = parseDocx(opc::write(wordDocument(body)));
+    const auto &document = imported.document;
+    EXPECT_TRUE(imported.warnings.empty());
+    ASSERT_NO_THROW(validateDocument(document));
+    ASSERT_EQ(document.tables.size(), 4u);
+    EXPECT_EQ(document.tables[1].parent, (TableCell{document.tables[0].id, 0, 0}));
+    EXPECT_EQ(document.tables[2].parent, document.tables[1].parent);
+    EXPECT_EQ(document.tables[3].parent, (TableCell{document.tables[2].id, 0, 0}));
+    const auto saved = serializeDocx(document);
+    const auto xml = opc::read(saved).at("word/document.xml");
+    std::size_t tables = 0, open = 0, deepest = 0;
+    for (std::size_t at = 0; (at = xml.find('<', at)) != std::string::npos; ++at) {
+        if (xml.compare(at, 7, "<w:tbl>") == 0)
+            ++tables, deepest = std::max(deepest, ++open);
+        else if (xml.compare(at, 8, "</w:tbl>") == 0)
+            --open;
+    }
+    EXPECT_EQ(tables, 4u);
+    EXPECT_EQ(deepest, 3u);
+    // A cell always ends with a paragraph.
+    EXPECT_EQ(xml.find("</w:tbl></w:tc>"), std::string::npos);
+    const auto again = parseDocx(saved);
+    EXPECT_TRUE(again.warnings.empty());
+    ASSERT_EQ(again.document.paragraphs.size(), document.paragraphs.size());
+    ASSERT_EQ(again.document.tables.size(), 4u);
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
+        EXPECT_EQ(again.document.paragraphs[i].text(), document.paragraphs[i].text());
+    EXPECT_EQ(serializeDocx(again.document), saved);
+}
+TEST(NestedTables, DeeperThanEightAreFlattenedWithAWarning) {
+    auto body = plainText("d10");
+    for (int depth = 9; depth > 0; --depth)
+        body = plainText("d" + std::to_string(depth)) + nestedTable(body) + "<w:p/>";
+    const auto imported = parseDocx(opc::write(wordDocument(body)));
+    EXPECT_EQ(imported.document.tables.size(), maximumTableDepth);
+    EXPECT_NO_THROW(validateDocument(imported.document));
+    EXPECT_NE(imported.document.text().find(u"d10"), std::u16string::npos);
+    ASSERT_EQ(imported.warnings.size(), 1u);
+    EXPECT_NE(imported.warnings[0].find("8 deep"), std::string::npos);
+}
+TEST(NestedTables, AControlAroundOneKeepsItsPlace) {
+    const auto control = [](const std::string &content) {
+        return "<w:sdt><w:sdtPr><w:tag w:val='box'/><w:richText/></w:sdtPr><w:sdtContent>" + content +
+               "</w:sdtContent></w:sdt>";
+    };
+    const std::string row = "<w:tr><w:tc>" + plainText("in") + "</w:tc></w:tr>";
+    const auto two = "<w:tbl>" + row + row + "</w:tbl>";
+    const auto body = nestedTable(plainText("top") + control(two) + "<w:p/>") +
+                      plainText("end");
+    const auto imported = parseDocx(opc::write(wordDocument(body)));
+    ASSERT_EQ(imported.document.tables.size(), 2u);
+    ASSERT_EQ(imported.document.controls.size(), 1u);
+    const auto xml = opc::read(serializeDocx(imported.document)).at("word/document.xml");
+    EXPECT_NE(xml.find("<w:sdtContent><w:tbl>"), std::string::npos);
+    EXPECT_NE(xml.find("</w:tbl></w:sdtContent>"), std::string::npos);
+}
+TEST(NestedTables, BlankLinesKeepTheSizeOfTheirMark) {
+    const auto imported = parseDocx(opc::write(wordDocument(
+        "<w:p><w:pPr><w:rPr><w:sz w:val='48'/></w:rPr></w:pPr></w:p>" + plainText("end"))));
+    EXPECT_DOUBLE_EQ(imported.document.paragraphs[0].runs[0].style.size, 24);
+    const auto again = parseDocx(serializeDocx(imported.document));
+    EXPECT_DOUBLE_EQ(again.document.paragraphs[0].runs[0].style.size, 24);
+}
+TEST(NestedTables, NativeFilesKeepThemAndRejectBrokenOnes) {
+    Editor e;
+    e.insertTable(1, 2);
+    const auto contents = [](const Document &document) {
+        const auto saved = serializeNative(document);
+        return saved.starts_with("PK") ? opc::read(saved).at("document.xml") : saved;
+    };
+    const auto plain = contents(e.document);
+    e.insertTable(2, 1);
+    e.replace(u"inner");
+    const auto bytes = contents(e.document);
+    EXPECT_NE(bytes.find("version=\"29\""), std::string::npos);
+    EXPECT_EQ(plain.find("version=\"29\""), std::string::npos);
+    EXPECT_EQ(parseNative(bytes).tables, e.document.tables);
+    auto changed = [&](const std::string &from, const std::string &to) {
+        auto copy = bytes;
+        const auto at = copy.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        return copy.replace(at, from.size(), to);
+    };
+    EXPECT_ANY_THROW(parseNative(changed("version=\"29\"", "version=\"28\"")));
+    EXPECT_ANY_THROW(parseNative(changed("inRow=\"0\"", "inRow=\"7\"")));
+    EXPECT_ANY_THROW(parseNative(changed(" inRow=\"0\"", "")));
+}
+TEST(NestedTables, FormatsWithoutThemRefuseToLoseThem) {
+    Editor e;
+    e.insertTable(1, 1);
+    e.insertTable(1, 1);
+    e.replace(u"inner");
+    for (const auto &save : {serializeHtml, serializeMhtml, serializeMarkdown, serializeRtf,
+                             serializeOdt, serializeDoc})
+        try {
+            save(e.document);
+            ADD_FAILURE() << "saved without the inner table";
+        } catch (const std::exception &error) {
+            EXPECT_NE(std::string(error.what()).find("inside table cells"), std::string::npos)
+                << error.what();
+        }
 }

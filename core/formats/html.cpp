@@ -553,6 +553,8 @@ std::string serializeHtml(const Document &document) {
     if (document.paragraphs.size() > maxHtmlParagraphs)
         throw std::invalid_argument("HTML export exceeds the paragraph limit");
     for (const auto &table : document.tables) {
+        if (table.parent)
+            throw std::invalid_argument("HTML export does not support tables inside table cells");
         // HTML keeps a table's grid, merged cells, header rows and column widths only.
         Table plain;
         plain.id = table.id;

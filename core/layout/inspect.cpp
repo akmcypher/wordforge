@@ -295,8 +295,11 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
         json.out << cell.firstParagraph << ',';
         json.key("lastParagraph");
         json.out << cell.lastParagraph;
-        if (cell.firstParagraph < document.paragraphs.size())
-            if (const auto &where = document.paragraphs[cell.firstParagraph].cell) {
+        // The last paragraph is the cell's own; the first can be in a table inside it.
+        if (cell.lastParagraph < document.paragraphs.size() &&
+            document.paragraphs[cell.lastParagraph].cell)
+            if (const auto where = cellWithin(document, document.paragraphs[cell.firstParagraph],
+                                              document.paragraphs[cell.lastParagraph].cell->tableId)) {
                 json.out << ',';
                 json.key("table");
                 json.out << where->tableId << ',';

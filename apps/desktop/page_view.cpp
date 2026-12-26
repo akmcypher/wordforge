@@ -940,6 +940,7 @@ double PageView::writingWidth() const {
             const auto *merge = table->mergeAt(cell.row, cell.column);
             const auto row = merge ? merge->row : cell.row;
             const auto column = merge ? merge->column : cell.column;
+            width = tableWidth(document(), table->id, width);
             const auto edges = columnEdges(*table, width);
             const auto padding = table->paddingAt(row, column);
             width = edges[column + (merge ? merge->columns : 1)] - edges[column] -

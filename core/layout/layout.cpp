@@ -726,8 +726,16 @@ void LayoutEngine::keysOf(const Document &document, const std::vector<Local> &lo
         return key.value;
     };
     if (withTables) {
+        std::unordered_map<std::uint64_t, TableCell> parents;
         for (const auto &table : document.tables) {
-            tables.emplace(table.id, tableKey(table));
+            auto key = tableKey(table);
+            if (table.parent) { // laid out inside that table, which comes before it
+                parents.emplace(table.id, *table.parent);
+                key = Key{}.add(key).add(tables.at(table.parent->tableId))
+                          .add(static_cast<std::uint64_t>(table.parent->row))
+                          .add(static_cast<std::uint64_t>(table.parent->column)).value;
+            }
+            tables.emplace(table.id, key);
             if (table.headerRows)
                 headerRows.emplace(table.id, table.headerRows);
         }
@@ -735,12 +743,14 @@ void LayoutEngine::keysOf(const Document &document, const std::vector<Local> &lo
         // Editing a header must therefore invalidate the entire table suffix.
         if (!headerRows.empty())
             for (std::size_t i = 0; i < locals.size(); ++i)
-                if (const auto &cell = locals[i].paragraph->cell) {
+                for (auto cell = locals[i].paragraph->cell; cell;) {
                     const auto header = headerRows.find(cell->tableId);
                     if (header != headerRows.end() && cell->row < header->second) {
                         auto &key = tables.at(cell->tableId);
                         key = Key{}.add(key).add(locals[i].key).value;
                     }
+                    const auto outer = parents.find(cell->tableId);
+                    cell = outer == parents.end() ? std::nullopt : std::optional(outer->second);
                 }
     }
     for (auto i = from; i < to; ++i) {
@@ -1499,6 +1509,449 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         }
     };
     std::size_t composedLines = 0; // where lines taken over on convergence start
+    // Tables inside cells. A row of one is laid out on its own first (its cells and lines
+    // from its top left corner), then stands in its cell as one or more "lines": the pieces
+    // it can be cut into at the end of a page. Pieces that stay together are drawn as one.
+    struct NestedRow {
+        std::vector<CellRectangle> cells;
+        std::vector<Line> lines; // `box` indexes `cells`
+        double height = 0;
+        double inset = 0; // above the text where the row goes on from an earlier page
+        double rule = 0;  // the part of it that is the line over the row
+    };
+    struct CellLine : Line {
+        std::shared_ptr<const NestedRow> nested; // null for a line of text
+        double from = 0, to = 0;                 // the piece of it
+        double below = 0; // for the row's lower rule, if a page ends here
+    };
+    // One box per visible cell; covered cells' paragraphs go into their merged cell,
+    // and empty ones overlay its last line so they add no height.
+    struct Box {
+        std::size_t row, column, rows = 1, columns = 1;
+        std::vector<CellLine> lines;
+        double height = 0;
+        CellPadding padding;
+        std::size_t first = 0, last = 0;
+        bool seen = false, afterTable = false;
+        std::optional<double> previousAfter;
+        std::size_t nextLine = 0, fragmentLast = 0;
+        double from = 0, fragmentEnd = 0;
+        // Room above the first line of a piece that starts inside a nested row.
+        double carry(std::size_t next) const {
+            return next < lines.size() && lines[next].nested && lines[next].from > 0
+                       ? lines[next].nested->inset : 0;
+        }
+    };
+    // Rows tied together by vertical merges, laid out from the group's top left corner.
+    struct RowGroup {
+        std::vector<double> rowTop, rowBottom, rules, heights;
+        std::map<std::pair<std::size_t, std::size_t>, Box> boxes;
+        std::vector<NoteBlock> notes;
+        std::size_t end = 0; // the first paragraph after it
+        double height = 0;
+        bool fixedHeights = false;
+    };
+    std::unordered_map<std::uint64_t, const Table *> tablesById;
+    for (const auto &table : document.tables)
+        tablesById.emplace(table.id, &table);
+    // The cell of table `id` holding paragraph `i`, directly or in a table inside it.
+    const auto cellOf = [&](std::size_t i, std::uint64_t id) {
+        auto cell = locals_[i].paragraph->cell;
+        while (cell && cell->tableId != id)
+            cell = tablesById.at(cell->tableId)->parent;
+        return cell;
+    };
+    const auto groupEndOf = [](const Table &table, std::size_t row) {
+        auto groupEnd = row + 1;
+        for (bool grown = true; grown;) {
+            grown = false;
+            for (const auto &merge : table.merges)
+                if (merge.row >= row && merge.row < groupEnd && merge.row + merge.rows > groupEnd) {
+                    groupEnd = merge.row + merge.rows;
+                    grown = true;
+                }
+        }
+        return groupEnd;
+    };
+    // A horizontal rule takes up its width above its row (and one ends the table), the
+    // thickest along the row counting for all of it, as measured in Word.
+    const auto ruleAboveRow = [](const Table &table, std::size_t r) {
+        double width = 0;
+        for (std::size_t c = 0; c < table.columns; ++c) {
+            const auto edge = r < table.rows ? r : table.rows - 1;
+            const auto *merge = table.mergeAt(edge, c);
+            if (merge && r < table.rows && merge->row != r)
+                continue; // inside a merged cell
+            width = std::max(width, table.borderAt(merge ? merge->row : edge,
+                                                   merge ? merge->column : c,
+                                                   r < table.rows ? CellSide::Top
+                                                                  : CellSide::Bottom).width);
+        }
+        return width;
+    };
+    const auto bordersOf = [](const Table &table, const Box &box) {
+        return std::array<TableBorder, 6>{
+            table.borderAt(box.row, box.column, CellSide::Top),
+            table.borderAt(box.row, box.column, CellSide::Right),
+            table.borderAt(box.row, box.column, CellSide::Bottom),
+            table.borderAt(box.row, box.column, CellSide::Left),
+            table.borderAt(box.row, box.column, CellSide::DiagonalDown),
+            table.borderAt(box.row, box.column, CellSide::DiagonalUp)};
+    };
+    // Adds lines [first, last) of a box, whose rectangle is cells[fragment], moved by dx, dy.
+    const auto placeLines = [](auto &cells, auto &lines, const Box &box, std::size_t first,
+                               std::size_t last, std::size_t fragment, double dx, double dy) {
+        const CellRectangle outer = cells[fragment];
+        for (auto i = first; i < last; ++i) {
+            const auto &source = box.lines[i];
+            if (!source.nested) {
+                Line line = source;
+                line.page = outer.page;
+                line.box = fragment;
+                line.x += dx;
+                line.markerX += dx;
+                line.baseline += dy;
+                lines.push_back(std::move(line));
+                continue;
+            }
+            const auto &row = *source.nested;
+            const double from = source.from;
+            while (i + 1 < last && box.lines[i + 1].nested == source.nested)
+                ++i;
+            const double to = box.lines[i].to;
+            const double left = source.x + dx, top = source.baseline + dy - from;
+            const auto base = cells.size();
+            for (auto cell : row.cells) {
+                double upper = cell.y, lower = cell.y + cell.height;
+                if (from > 0)
+                    upper = std::max(upper, from - row.inset + row.rule / 2);
+                if (to < row.height)
+                    lower = std::min(lower, to);
+                upper += top, lower += top;
+                if (outer.clipContent && lower > outer.y + outer.height) {
+                    lower = outer.y + outer.height;
+                    cell.clipContent = true;
+                }
+                if (lower <= upper) { // on another page, or cut off
+                    lower = upper = std::min(upper, outer.y + outer.height);
+                    cell.fill = 0;
+                    for (auto &border : cell.borders)
+                        border.width = 0;
+                }
+                cell.x += left;
+                cell.y = upper;
+                cell.height = lower - upper;
+                cell.page = outer.page;
+                cells.push_back(cell);
+            }
+            for (const auto &inner : row.lines) {
+                const double at = inner.baseline - inner.shaped.ascent;
+                if (at < from - 1e-7 || (to < row.height && at >= to - 1e-7))
+                    continue;
+                auto line = inner;
+                line.page = outer.page;
+                line.box += base;
+                line.x += left;
+                line.markerX += left;
+                line.baseline += top;
+                lines.push_back(std::move(line));
+            }
+        }
+    };
+    std::map<std::size_t, std::size_t> firstNotes; // of the row group's paragraphs
+    // Footnotes referred to by a cell's line.
+    const auto lineNotes = [&](const CellLine &line) {
+        if (!line.nested)
+            return notesIn(*locals_[line.paragraph].paragraph, firstNotes.at(line.paragraph),
+                           line.start, line.end);
+        std::vector<NoteBlock> blocks;
+        for (const auto &inner : line.nested->lines) {
+            const double at = inner.baseline - inner.shaped.ascent;
+            if (at < line.from - 1e-7 || (line.to < line.nested->height && at >= line.to - 1e-7))
+                continue;
+            for (auto &block : notesIn(*locals_[inner.paragraph].paragraph,
+                                       firstNotes.at(inner.paragraph), inner.start, inner.end))
+                blocks.push_back(std::move(block));
+        }
+        return blocks;
+    };
+    // Lays out table `table`, which starts at paragraph `start` inside a cell, `width` wide:
+    // its rows as lines from the top, none taller than `room`. Returns the paragraph after it.
+    std::function<std::size_t(const Table &, std::size_t, double, bool, double,
+                              std::vector<CellLine> &, bool &)> composeNested;
+    // Lays out the rows [cell.row, groupEnd) of a table, whose first paragraph is `start`.
+    // With `natural`, fixed line heights give way to the font's own. `room`: the height a
+    // page has for the group.
+    const auto composeGroup = [&](const Table &table, const std::vector<double> &edges,
+                                  std::size_t start, std::size_t firstRow, std::size_t groupEnd,
+                                  bool natural, double room) {
+        RowGroup group;
+        auto &[rowTop, rowBottom, rules, heights, boxes, groupNotes, end, groupHeight, fixedHeights] = group;
+        // Word shares the largest vertical insets across a row. Spanning cells
+        // contribute at their opening and closing row only.
+        rowTop.resize(groupEnd - firstRow);
+        rowBottom.resize(groupEnd - firstRow);
+        for (auto r = firstRow; r < groupEnd; ++r)
+            for (std::size_t c = 0; c < table.columns; ++c) {
+                const auto *merge = table.mergeAt(r, c);
+                if (merge && (merge->row != r || merge->column != c))
+                    continue;
+                const auto padding = table.paddingAt(r, c);
+                rowTop[r - firstRow] = std::max(rowTop[r - firstRow], padding.top);
+                const auto last = merge ? r + merge->rows - 1 : r;
+                rowBottom[last - firstRow] = std::max(rowBottom[last - firstRow], padding.bottom);
+            }
+        rules.resize(groupEnd - firstRow + 1);
+        for (auto r = firstRow; r <= groupEnd; ++r)
+            rules[r - firstRow] = ruleAboveRow(table, r);
+        for (auto r = firstRow; r < groupEnd; ++r)
+            rowTop[r - firstRow] += rules[r - firstRow];
+        for (end = start; end < document.paragraphs.size(); ++end) {
+            const auto &p = *locals_[end].paragraph;
+            const auto own = cellOf(end, table.id);
+            if (!own || own->row >= groupEnd)
+                break;
+            const auto *merge = table.mergeAt(own->row, own->column);
+            const auto row = merge ? merge->row : own->row;
+            const auto column = merge ? merge->column : own->column;
+            auto &box = boxes[{row, column}];
+            if (!box.seen) {
+                box.row = row;
+                box.column = column;
+                box.rows = merge ? merge->rows : 1;
+                box.columns = merge ? merge->columns : 1;
+                box.first = end;
+                box.padding = table.paddingAt(row, column);
+                box.padding.top = rowTop[row - firstRow];
+                box.padding.bottom = rowBottom[row + box.rows - 1 - firstRow];
+                box.height = box.padding.top;
+                box.seen = true;
+            }
+            box.first = std::min(box.first, end);
+            const double boxWidth = edges[column + box.columns] - edges[column];
+            double writingWidth = boxWidth - box.padding.left - box.padding.right;
+            const double inside = std::max(1.0, room - box.padding.top - box.padding.bottom);
+            if (p.cell->tableId != table.id) {
+                auto id = p.cell->tableId;
+                while (tablesById.at(id)->parent->tableId != table.id)
+                    id = tablesById.at(id)->parent->tableId;
+                std::vector<CellLine> rows;
+                end = composeNested(*tablesById.at(id), end, std::max(1.0, writingWidth), natural,
+                                    inside, rows, fixedHeights) - 1;
+                box.last = std::max(box.last, end);
+                for (auto &line : rows) {
+                    line.x += box.padding.left + edges[column];
+                    line.baseline += box.height;
+                    box.lines.push_back(std::move(line));
+                }
+                if (!rows.empty())
+                    box.height = box.lines.back().baseline + box.lines.back().height;
+                box.previousAfter.reset();
+                box.afterTable = true;
+                continue;
+            }
+            box.last = std::max(box.last, end);
+            // An empty paragraph after a nested table takes no height where it ends the cell.
+            const bool closing = box.afterTable && p.text().empty() && p.list == ListKind::None &&
+                                 end + 1 < document.paragraphs.size() &&
+                                 cellOf(end + 1, table.id) != own;
+            box.afterTable = false;
+            const bool ghost =
+                closing || ((row != own->row || column != own->column) && p.text().empty());
+            if (!ghost)
+                // Each visible cell has its own spacing predecessor. The cursor
+                // already includes its after spacing; overlap adjacent margins.
+                box.height += box.previousAfter
+                                  ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
+                                  : spaceBefore(end);
+            const auto firstNote = notesSoFar + 1;
+            firstNotes[end] = firstNote;
+            for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
+                groupNotes.push_back(std::move(block));
+            notesSoFar += countNotes(p);
+            const auto firstEndnote = endnoteIds.size() + 1;
+            collectEndnotes(p);
+            if (table.parent) {
+                // Text in a very narrow nested cell sticks out rather than refuse the document.
+                double picture = 0;
+                for (const auto &run : p.runs)
+                    if (run.image() && !run.image()->floating)
+                        picture = std::max(picture, run.image()->width + 1);
+                writingWidth = std::max(writingWidth,
+                                        std::max(0.0, p.indentLeft) + std::max(0.0, p.indentRight) +
+                                            std::abs(p.indentFirstLine) + std::max(12.0, picture) +
+                                            (p.list == ListKind::None ? 0 : 40));
+            }
+            if (writingWidth < 1)
+                throw std::runtime_error("Cell padding leaves no writing space");
+            const double lineRoom =
+                natural ? -1.0 : std::max(1.0, inside - spaceBefore(end));
+            fixedHeights = fixedHeights || p.lineHeight.rule != LineRule::Multiple;
+            for (auto &measured :
+                 measure(p, writingWidth, labels[end], firstNote, firstEndnote, 0, lineRoom)) {
+                CellLine line{measured};
+                line.paragraph = end;
+                line.x += box.padding.left + edges[column];
+                line.markerX += box.padding.left + edges[column];
+                if (ghost) {
+                    line.baseline =
+                        std::max(box.padding.top, box.height - line.height) + line.shaped.ascent;
+                } else {
+                    line.baseline = box.height + line.shaped.ascent;
+                    box.height += line.height;
+                }
+                box.lines.push_back(std::move(line));
+            }
+            if (!ghost) {
+                box.height += spaceAfter(end);
+                box.previousAfter = spaceAfter(end);
+            }
+        }
+        // Row heights: single-row cells first, then spanning cells stretch their last row.
+        const auto rowHeight = [&](std::size_t row) {
+            return table.rowHeights.empty() ? RowHeight{} : table.rowHeights[row];
+        };
+        heights.assign(groupEnd - firstRow, 0);
+        for (auto r = firstRow; r < groupEnd; ++r)
+            heights[r - firstRow] = table.minimumRowHeight + rules[r - firstRow];
+        for (auto r = firstRow; r < groupEnd; ++r) {
+            const auto rule = rowHeight(r);
+            if (rule.rule == RowHeightRule::Exact)
+                heights[r - firstRow] = std::min(rule.points, room);
+            else if (rule.rule == RowHeightRule::AtLeast)
+                heights[r - firstRow] =
+                    std::max(heights[r - firstRow], rule.points + rules[r - firstRow]);
+        }
+        for (const auto &[key, box] : boxes)
+            if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
+                heights[box.row - firstRow] =
+                    std::max(heights[box.row - firstRow], box.height + box.padding.bottom);
+        for (const auto &[key, box] : boxes) {
+            if (box.rows == 1)
+                continue;
+            double spanned = 0;
+            for (auto r = box.row; r < box.row + box.rows; ++r)
+                spanned += heights[r - firstRow];
+            // Exact rows never grow. A spanning cell stretches the last flexible row.
+            if (box.height + box.padding.bottom > spanned)
+                for (auto r = box.row + box.rows; r-- > box.row;)
+                    if (rowHeight(r).rule != RowHeightRule::Exact) {
+                        heights[r - firstRow] += box.height + box.padding.bottom - spanned;
+                        break;
+                    }
+        }
+        for (auto h : heights)
+            groupHeight += h;
+        return group;
+    };
+    // Places a whole row group's cells and lines from (left, top).
+    const auto placeGroup = [&](auto &cells, auto &lines, const Table &table,
+                                const std::vector<double> &edges, const RowGroup &group,
+                                std::size_t firstRow, double left, double top, std::size_t onPage) {
+        for (const auto &[key, box] : group.boxes) {
+            double at = top, height = 0;
+            for (auto r = firstRow; r < box.row; ++r)
+                at += group.heights[r - firstRow];
+            for (auto r = box.row; r < box.row + box.rows; ++r)
+                height += group.heights[r - firstRow];
+            // Half a rule lies on each side of the rectangle edge it is drawn on.
+            const double inset = group.rules[box.row - firstRow] / 2;
+            CellRectangle rectangle{left + edges[box.column], at + inset,
+                                    edges[box.column + box.columns] - edges[box.column],
+                                    height + group.rules[box.row + box.rows - firstRow] / 2 - inset,
+                                    onPage, box.first, box.last, table.fillAt(box.row, box.column),
+                                    bordersOf(table, box)};
+            rectangle.clipContent = box.height + box.padding.bottom > height;
+            const double spare = std::max(0.0, height - box.height - box.padding.bottom);
+            const auto alignment = table.alignmentAt(box.row, box.column);
+            const double offset = alignment == CellVerticalAlignment::Bottom ? spare
+                                  : alignment == CellVerticalAlignment::Center ? spare / 2 : 0;
+            cells.push_back(std::move(rectangle));
+            placeLines(cells, lines, box, 0, box.lines.size(), cells.size() - 1, left, at + offset);
+        }
+    };
+    composeNested = [&](const Table &table, std::size_t start, double width, bool natural,
+                        double room, std::vector<CellLine> &out, bool &fixedHeights) {
+        const auto edges = columnEdges(table, width);
+        double top = 0;
+        while (start < document.paragraphs.size()) {
+            const auto own = cellOf(start, table.id);
+            if (!own)
+                break;
+            const auto groupEnd = groupEndOf(table, own->row);
+            const auto group =
+                composeGroup(table, edges, start, own->row, groupEnd, natural, room);
+            fixedHeights = fixedHeights || group.fixedHeights;
+            auto row = std::make_shared<NestedRow>();
+            placeGroup(row->cells, row->lines, table, edges, group, own->row, 0, 0, 0);
+            row->height = group.height + (groupEnd == table.rows ? group.rules.back() : 0);
+            row->inset = group.rowTop.front();
+            row->rule = group.rules.front();
+            // Where a page may end: between lines, in every cell at once, with each of the
+            // first row's cells begun.
+            struct Extent {
+                double top, bottom;
+            };
+            std::vector<Extent> extents;
+            double begun = 0, tallest = 0;
+            for (const auto &[key, box] : group.boxes)
+                if (box.row == own->row && !box.lines.empty()) {
+                    const auto &line = box.lines.front();
+                    begun = std::max(begun, line.baseline - line.shaped.ascent + line.height);
+                }
+            for (const auto &line : row->lines) {
+                const double at = line.baseline - line.shaped.ascent;
+                extents.push_back({at, at + line.height});
+                tallest = std::max(tallest, line.height);
+            }
+            std::sort(extents.begin(), extents.end(),
+                      [](const Extent &a, const Extent &b) { return a.top < b.top; });
+            bool kept = false;
+            for (auto r = own->row; r < groupEnd; ++r)
+                kept = kept || table.rowKept(r);
+            std::vector<double> cuts{0};
+            constexpr double epsilon = 1e-7;
+            double bottom = 0;
+            for (const auto &extent : extents) {
+                if (!kept && extent.top > cuts.back() + epsilon && extent.top >= begun - epsilon &&
+                    bottom <= extent.top + epsilon)
+                    cuts.push_back(extent.top);
+                bottom = std::max(bottom, extent.bottom);
+            }
+            cuts.push_back(row->height);
+            // A piece taller than a page is cut at the line that sticks out least.
+            const double most = std::max(1.0, room - row->inset);
+            for (std::size_t i = 0; i + 1 < cuts.size(); ++i)
+                while (cuts[i + 1] - cuts[i] > most + epsilon) {
+                    const double latest = cuts[i] + std::max(most / 2, most - tallest);
+                    double best = cuts[i] + most, over = std::numeric_limits<double>::max(), low = 0;
+                    for (const auto &extent : extents) {
+                        if (extent.top > cuts[i] + most / 3 && extent.top <= latest &&
+                            low - extent.top <= over) {
+                            over = low - extent.top;
+                            best = extent.top;
+                        }
+                        low = std::max(low, extent.bottom);
+                    }
+                    cuts.insert(cuts.begin() + static_cast<std::ptrdiff_t>(i) + 1, best);
+                    ++i;
+                }
+            for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+                CellLine piece;
+                piece.paragraph = start;
+                piece.baseline = top + cuts[i]; // no ascent: this is its top
+                piece.height = cuts[i + 1] - cuts[i];
+                piece.nested = row;
+                piece.from = cuts[i];
+                piece.to = cuts[i + 1];
+                piece.below = piece.to < row->height || groupEnd < table.rows ? row->rule : 0;
+                out.push_back(std::move(piece));
+            }
+            top += row->height;
+            start = group.end;
+        }
+        return start;
+    };
     for (std::size_t index = resume; index < count; ++index) {
         composedLines = result.lines.size();
         if (converge(index)) {
@@ -1550,10 +2003,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             }
         }
         if (paragraph.cell) {
-            const auto cell = *paragraph.cell;
-            const auto &table =
-                *std::find_if(document.tables.begin(), document.tables.end(),
-                              [&](const auto &value) { return value.id == cell.tableId; });
+            auto cell = *paragraph.cell; // of the outermost table
+            while (const auto &outer = tablesById.at(cell.tableId)->parent)
+                cell = *outer;
+            const auto &table = *tablesById.at(cell.tableId);
             const auto edges = columnEdges(table, columnWidth);
             const auto repeatHeaders = [&](double bodyRoom) {
                 if (!table.headerRows || cell.row < table.headerRows)
@@ -1566,8 +2019,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     const auto &rectangle = result.cells[i];
                     if (rectangle.repeatedHeader)
                         continue;
-                    const auto &source = locals_[rectangle.firstParagraph].paragraph->cell;
-                    if (!source || source->tableId != table.id || source->row >= table.headerRows)
+                    const auto source = cellOf(rectangle.firstParagraph, table.id);
+                    if (!source || source->row >= table.headerRows)
                         continue;
                     const auto *merge = table.mergeAt(source->row, source->column);
                     if ((sourcePage && *sourcePage != rectangle.page) ||
@@ -1624,60 +2077,57 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     ? std::nullopt : std::optional{before};
             };
             // Rows tied together by a vertical merge are laid out (and paginated) together.
-            auto groupEnd = cell.row + 1;
-            for (bool grown = true; grown;) {
-                grown = false;
-                for (const auto &merge : table.merges)
-                    if (merge.row >= cell.row && merge.row < groupEnd &&
-                        merge.row + merge.rows > groupEnd) {
-                        groupEnd = merge.row + merge.rows;
-                        grown = true;
-                    }
-            }
-            // A horizontal rule takes up its width above its row (and one ends the table), the
-            // thickest along the row counting for all of it, as measured in Word.
-            const auto ruleAbove = [&](std::size_t r) {
-                double width = 0;
-                for (std::size_t c = 0; c < table.columns; ++c) {
-                    const auto edge = r < table.rows ? r : table.rows - 1;
-                    const auto *merge = table.mergeAt(edge, c);
-                    if (merge && r < table.rows && merge->row != r)
-                        continue; // inside a merged cell
-                    width = std::max(width, table.borderAt(merge ? merge->row : edge,
-                                                           merge ? merge->column : c,
-                                                           r < table.rows ? CellSide::Top
-                                                                          : CellSide::Bottom).width);
-                }
-                return width;
-            };
+            const auto groupEnd = groupEndOf(table, cell.row);
             // Word keeps a table's header rows together and with the start of the row below.
             if (table.headerRows && !cell.row && !cell.column && y > sectionTop) {
                 std::vector<double> need(std::min(table.headerRows + 1, table.rows));
                 std::map<std::pair<std::size_t, std::size_t>, double> contents;
                 const auto body = table.headerRows; // its index, if there is one
+                const auto notesBefore = notesSoFar;
+                const auto endnotesBefore = endnoteIds.size();
                 for (auto k = index; k < document.paragraphs.size(); ++k) {
                     const auto &p = *locals_[k].paragraph;
-                    if (!p.cell || p.cell->tableId != table.id || p.cell->row >= need.size())
+                    const auto own = cellOf(k, table.id);
+                    if (!own || own->row >= need.size())
                         break;
-                    const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
-                    if (merge && (merge->row != p.cell->row || merge->column != p.cell->column))
+                    const auto *merge = table.mergeAt(own->row, own->column);
+                    if (merge && (merge->row != own->row || merge->column != own->column))
                         continue;
-                    const auto padding = table.paddingAt(p.cell->row, p.cell->column);
-                    const double inner = edges[p.cell->column + (merge ? merge->columns : 1)] -
-                                         edges[p.cell->column] - padding.left - padding.right;
+                    const auto padding = table.paddingAt(own->row, own->column);
+                    const double inner = edges[own->column + (merge ? merge->columns : 1)] -
+                                         edges[own->column] - padding.left - padding.right;
                     if (inner < 1)
                         break; // refused below, with its reason
-                    const auto &lines = measure(p, inner, labels[k], notesSoFar + 1);
-                    const auto last = std::min(p.cell->row + (merge ? merge->rows : 1), need.size()) - 1;
+                    const auto last = std::min(own->row + (merge ? merge->rows : 1), need.size()) - 1;
                     const auto [found, first] =
-                        contents.try_emplace({last, p.cell->column}, padding.top + padding.bottom);
-                    const bool starts = p.cell->row == body && !table.rowKept(body);
+                        contents.try_emplace({last, own->column}, padding.top + padding.bottom);
+                    const bool starts = own->row == body && !table.rowKept(body);
+                    if (p.cell->tableId != table.id) {
+                        auto id = p.cell->tableId;
+                        while (tablesById.at(id)->parent->tableId != table.id)
+                            id = tablesById.at(id)->parent->tableId;
+                        std::vector<CellLine> rows;
+                        bool fixed = false;
+                        k = composeNested(*tablesById.at(id), k, inner, false, availableHeight, rows,
+                                          fixed) - 1;
+                        if (!starts || first)
+                            for (std::size_t n = 0; n < (starts ? 1 : rows.size()); ++n)
+                                found->second += rows[n].height;
+                        continue;
+                    }
                     if (starts && !first)
                         continue; // the body row only has to begin
+                    if (p.text().empty() && k > index && k + 1 < document.paragraphs.size() &&
+                        locals_[k - 1].paragraph->cell != p.cell && cellOf(k - 1, table.id) == own &&
+                        cellOf(k + 1, table.id) != own)
+                        continue; // closes the cell after a nested table
+                    const auto &lines = measure(p, inner, labels[k], notesSoFar + 1);
                     found->second += spaceBefore(k) + (starts ? 0 : spaceAfter(k));
                     for (std::size_t n = 0; n < (starts ? 1 : lines.size()); ++n)
                         found->second += lines[n].height;
                 }
+                notesSoFar = notesBefore;
+                endnoteIds.resize(endnotesBefore);
                 double block = 0;
                 for (std::size_t r = 0; r < need.size(); ++r) {
                     const auto rule = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[r];
@@ -1686,7 +2136,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     for (const auto &[key, height] : contents)
                         if (key.first == r)
                             need[r] = std::max(need[r], height);
-                    need[r] = rule.rule == RowHeightRule::Exact ? rule.points : need[r] + ruleAbove(r);
+                    need[r] = rule.rule == RowHeightRule::Exact ? rule.points : need[r] + ruleAboveRow(table, r);
                     block += need[r];
                 }
                 if (block <= availableHeight &&
@@ -1696,161 +2146,27 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                         newPage();
                 }
             }
-            // Word shares the largest vertical insets across a row. Spanning cells
-            // contribute at their opening and closing row only.
-            std::vector<double> rowTop(groupEnd - cell.row), rowBottom(groupEnd - cell.row);
-            for (auto r = cell.row; r < groupEnd; ++r)
-                for (std::size_t c = 0; c < table.columns; ++c) {
-                    const auto *merge = table.mergeAt(r, c);
-                    if (merge && (merge->row != r || merge->column != c))
-                        continue;
-                    const auto padding = table.paddingAt(r, c);
-                    rowTop[r - cell.row] = std::max(rowTop[r - cell.row], padding.top);
-                    const auto last = merge ? r + merge->rows - 1 : r;
-                    rowBottom[last - cell.row] = std::max(rowBottom[last - cell.row], padding.bottom);
-                }
-            std::vector<double> rules(groupEnd - cell.row + 1);
-            for (auto r = cell.row; r <= groupEnd; ++r)
-                rules[r - cell.row] = ruleAbove(r);
-            for (auto r = cell.row; r < groupEnd; ++r)
-                rowTop[r - cell.row] += rules[r - cell.row];
-            // Half a rule lies on each side of the rectangle edge it is drawn on.
-            const auto ruleInset = [&](std::size_t r) { return rules[r - cell.row] / 2; };
-            // One box per visible cell; covered cells' paragraphs go into their merged cell,
-            // and empty ones overlay its last line so they add no height.
-            struct Box {
-                std::size_t row, column, rows = 1, columns = 1;
-                std::vector<Line> lines;
-                double height = 0;
-                CellPadding padding;
-                std::size_t first = 0, last = 0;
-                bool seen = false;
-                std::optional<double> previousAfter;
-                std::size_t nextLine = 0, fragmentLast = 0;
-                double from = 0, fragmentEnd = 0;
-            };
-            std::map<std::pair<std::size_t, std::size_t>, Box> boxes;
-            std::vector<NoteBlock> groupNotes;
-            std::map<std::size_t, std::size_t> firstNotes;
-            auto end = index;
             const auto rowHeight = [&](std::size_t row) {
                 return table.rowHeights.empty() ? RowHeight{} : table.rowHeights[row];
             };
-            std::vector<double> heights;
-            double groupHeight = 0;
             // Rows that cannot be split (headers, merged rows) must fit on one page. If exact
             // or minimum line heights make them too tall, lay those lines out at the font's
             // own height rather than refuse the document.
             const auto notesBefore = notesSoFar;
             const auto endnotesBefore = endnoteIds.size();
             const bool splittable = cell.row >= table.headerRows;
+            RowGroup group;
             for (bool natural = false;; natural = true) {
-                bool fixedHeights = false;
-                boxes.clear();
-                groupNotes.clear();
                 firstNotes.clear();
-                end = index;
-                for (; end < document.paragraphs.size(); ++end) {
-                    const auto &p = *locals_[end].paragraph;
-                    if (!p.cell || p.cell->tableId != cell.tableId || p.cell->row >= groupEnd)
-                        break;
-                    const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
-                    const auto row = merge ? merge->row : p.cell->row;
-                    const auto column = merge ? merge->column : p.cell->column;
-                    auto &box = boxes[{row, column}];
-                    if (!box.seen) {
-                        box.row = row;
-                        box.column = column;
-                        box.rows = merge ? merge->rows : 1;
-                        box.columns = merge ? merge->columns : 1;
-                        box.first = end;
-                        box.padding = table.paddingAt(row, column);
-                        box.padding.top = rowTop[row - cell.row];
-                        box.padding.bottom = rowBottom[row + box.rows - 1 - cell.row];
-                        box.height = box.padding.top;
-                        box.seen = true;
-                    }
-                    box.first = std::min(box.first, end);
-                    box.last = std::max(box.last, end);
-                    const bool ghost =
-                        (row != p.cell->row || column != p.cell->column) && p.text().empty();
-                    const double boxWidth = edges[column + box.columns] - edges[column];
-                    if (!ghost)
-                        // Each visible cell has its own spacing predecessor. The cursor
-                        // already includes its after spacing; overlap adjacent margins.
-                        box.height += box.previousAfter
-                                          ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
-                                          : spaceBefore(end);
-                    const auto firstNote = notesSoFar + 1;
-                    firstNotes[end] = firstNote;
-                    for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
-                        groupNotes.push_back(std::move(block));
-                    notesSoFar += countNotes(p);
-                    const auto firstEndnote = endnoteIds.size() + 1;
-                    collectEndnotes(p);
-                    const double writingWidth = boxWidth - box.padding.left - box.padding.right;
-                    if (writingWidth < 1)
-                        throw std::runtime_error("Cell padding leaves no writing space");
-                    const double room = natural ? -1.0
-                                                : std::max(1.0, availableHeight - box.padding.top -
-                                                                    box.padding.bottom - spaceBefore(end));
-                    fixedHeights = fixedHeights || p.lineHeight.rule != LineRule::Multiple;
-                    for (auto line : measure(p, writingWidth, labels[end], firstNote, firstEndnote, 0, room)) {
-                        line.paragraph = end;
-                        line.x += box.padding.left + edges[column];
-                        line.markerX += box.padding.left + edges[column];
-                        if (ghost) {
-                            line.baseline =
-                                std::max(box.padding.top, box.height - line.height) + line.shaped.ascent;
-                        } else {
-                            line.baseline = box.height + line.shaped.ascent;
-                            box.height += line.height;
-                        }
-                        box.lines.push_back(std::move(line));
-                    }
-                    if (!ghost) {
-                        box.height += spaceAfter(end);
-                        box.previousAfter = spaceAfter(end);
-                    }
-                }
-                // Row heights: single-row cells first, then spanning cells stretch their last row.
-                heights.assign(groupEnd - cell.row, 0);
-                for (auto r = cell.row; r < groupEnd; ++r)
-                    heights[r - cell.row] = table.minimumRowHeight + rules[r - cell.row];
-                for (auto r = cell.row; r < groupEnd; ++r) {
-                    const auto rule = rowHeight(r);
-                    if (rule.rule == RowHeightRule::Exact)
-                        heights[r - cell.row] = std::min(rule.points, availableHeight);
-                    else if (rule.rule == RowHeightRule::AtLeast)
-                        heights[r - cell.row] =
-                            std::max(heights[r - cell.row], rule.points + rules[r - cell.row]);
-                }
-                for (const auto &[key, box] : boxes)
-                    if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
-                        heights[box.row - cell.row] =
-                            std::max(heights[box.row - cell.row], box.height + box.padding.bottom);
-                for (const auto &[key, box] : boxes) {
-                    if (box.rows == 1)
-                        continue;
-                    double spanned = 0;
-                    for (auto r = box.row; r < box.row + box.rows; ++r)
-                        spanned += heights[r - cell.row];
-                    // Exact rows never grow. A spanning cell stretches the last flexible row.
-                    if (box.height + box.padding.bottom > spanned)
-                        for (auto r = box.row + box.rows; r-- > box.row;)
-                            if (rowHeight(r).rule != RowHeightRule::Exact) {
-                                heights[r - cell.row] += box.height + box.padding.bottom - spanned;
-                                break;
-                            }
-                }
-                groupHeight = 0;
-                for (auto h : heights)
-                    groupHeight += h;
-                if (natural || splittable || !fixedHeights || groupHeight <= availableHeight)
+                group = composeGroup(table, edges, index, cell.row, groupEnd, natural, availableHeight);
+                if (natural || splittable || !group.fixedHeights || group.height <= availableHeight)
                     break;
                 notesSoFar = notesBefore;
                 endnoteIds.resize(endnotesBefore);
             }
+            auto &[rowTop, rowBottom, rules, heights, boxes, groupNotes, end, groupHeight, fixedHeights] = group;
+            // Half a rule lies on each side of the rectangle edge it is drawn on.
+            const auto ruleInset = [&](std::size_t r) { return rules[r - cell.row] / 2; };
             // A header is kept together and repeated, unless it is taller than a page: then it
             // starts on a fresh one, breaks like any other row and is not repeated (as in Word).
             const bool header = cell.row < table.headerRows;
@@ -1878,20 +2194,27 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     bool open = false, continued = false;
                 };
                 std::map<std::pair<std::size_t, std::size_t>, Piece> pieces;
-                const auto lineTop = [](const Line &line) {
+                const auto lineTop = [](const CellLine &line) {
                     return line.baseline - line.shaped.ascent;
                 };
                 // The distance from a piece's top to content at `at` in its cell.
                 const auto offsetOf = [](const Box &box, const Piece &piece, double at) {
-                    return (piece.continued ? box.padding.top : 0) + at - piece.from;
+                    return (piece.continued ? box.padding.top : 0) + box.carry(piece.next) + at -
+                           piece.from;
                 };
+                // The end of the page, while the row is cut there: a nested row cut or followed
+                // by another one also needs room for the rule below it.
+                double cutLimit = std::numeric_limits<double>::infinity();
                 // The first line of the piece that does not end by `limit` on the page.
                 const auto fitting = [&](const Box &box, const Piece &piece, double limit) {
                     auto line = piece.next;
-                    while (line < box.lines.size() &&
-                           piece.top + offsetOf(box, piece, lineTop(box.lines[line])) +
-                                   box.lines[line].height <= limit + epsilon)
-                        ++line;
+                    for (; line < box.lines.size(); ++line) {
+                        const auto &next = box.lines[line];
+                        const double bottom =
+                            piece.top + offsetOf(box, piece, lineTop(next)) + next.height;
+                        if (bottom > limit + epsilon || bottom + next.below > cutLimit + epsilon)
+                            break;
+                    }
                     return line;
                 };
                 // The row that grows to hold a merged cell's content: its last flexible one.
@@ -1911,12 +2234,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                         edges[box.column + box.columns] - edges[box.column],
                         bottom + below - piece.top - inset,
                         pageIndex, box.first, box.last, table.fillAt(box.row, box.column),
-                        {table.borderAt(box.row, box.column, CellSide::Top),
-                         table.borderAt(box.row, box.column, CellSide::Right),
-                         table.borderAt(box.row, box.column, CellSide::Bottom),
-                         table.borderAt(box.row, box.column, CellSide::Left),
-                         table.borderAt(box.row, box.column, CellSide::DiagonalDown),
-                         table.borderAt(box.row, box.column, CellSide::DiagonalUp)}};
+                        bordersOf(table, box)};
                     const double spare = bottom - piece.top -
                         offsetOf(box, piece, box.height) - box.padding.bottom;
                     rectangle.clipContent = finished && spare < -epsilon;
@@ -1926,15 +2244,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     const double shift = !finished || piece.continued || spare <= 0 ? 0
                         : alignment == CellVerticalAlignment::Bottom ? spare
                         : alignment == CellVerticalAlignment::Center ? spare / 2 : 0;
-                    for (auto i = piece.next; i < last; ++i) {
-                        auto line = box.lines[i];
-                        line.page = pageIndex;
-                        line.box = fragment;
-                        line.x += columnLeft();
-                        line.markerX += columnLeft();
-                        line.baseline += piece.top + offsetOf(box, piece, 0) + shift;
-                        result.lines.push_back(std::move(line));
-                    }
+                    placeLines(result.cells, result.lines, box, piece.next, last, fragment,
+                               columnLeft(), piece.top + offsetOf(box, piece, 0) + shift);
                     piece.next = last;
                     piece.from = last < box.lines.size() ? lineTop(box.lines[last]) : box.height;
                 };
@@ -1955,6 +2266,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             active.emplace_back(&box, &piece);
                         }
                     for (bool started = false, placed = false; !placed;) {
+                        cutLimit = std::numeric_limits<double>::infinity();
                         double height = least;
                         if (!exact)
                             for (const auto &[box, piece] : active)
@@ -1967,9 +2279,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             for (const auto &[box, piece] : active) {
                                 const auto last = fitting(*box, *piece, limit);
                                 for (auto i = piece->noted; i < last; ++i) {
-                                    const auto &line = box->lines[i];
-                                    for (auto &block : notesIn(*locals_[line.paragraph].paragraph,
-                                            firstNotes.at(line.paragraph), line.start, line.end))
+                                    for (auto &block : lineNotes(box->lines[i]))
                                         blocks.push_back(std::move(block));
                                 }
                                 if (commit)
@@ -1989,6 +2299,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                         if (!fits(y + height) && splits) {
                             double limit = pageBottom - notesHeight - rowBottom[r - cell.row];
                             for (;;) {
+                                cutLimit = limit;
                                 const double room = pageBottom - notesHeight - rowBottom[r - cell.row] -
                                                     notesNeed(notesBy(limit, false));
                                 if (room >= limit - epsilon)
@@ -2010,6 +2321,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                 cut = std::max(cut, std::min(limit, y + least));
                             if (cut <= y + epsilon || (!starts && !top) || (!any && !top && !started))
                                 cut = 0;
+                            if (cut <= 0)
+                                cutLimit = std::numeric_limits<double>::infinity();
                         }
                         if (cut > 0) {
                             pendingHeader.reset();
@@ -2106,12 +2419,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                         hasLine = more = false;
                         double firstNoteTop = capacity;
                         for (auto &[key, box] : boxes) {
-                            box.fragmentEnd = std::min(contentEnd, box.from + std::max(0.0, capacity));
+                            const double carry = box.carry(box.nextLine);
+                            box.fragmentEnd =
+                                std::min(contentEnd, box.from + std::max(0.0, capacity - carry));
+                            const double room = box.from + capacity - carry;
                             box.fragmentLast = box.nextLine;
                             while (box.fragmentLast < box.lines.size()) {
                                 const auto &line = box.lines[box.fragmentLast];
                                 const double top = line.baseline - line.shaped.ascent;
-                                if (top + line.height > box.fragmentEnd + epsilon) {
+                                if (top + line.height > box.fragmentEnd + epsilon ||
+                                    top + line.height + line.below > room + epsilon) {
                                     box.fragmentEnd = std::max(box.from, std::min(box.fragmentEnd, top));
                                     break;
                                 }
@@ -2119,14 +2436,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             }
                             for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
                                 const auto &line = box.lines[i];
-                                for (auto &block : notesIn(*locals_[line.paragraph].paragraph,
-                                        firstNotes.at(line.paragraph), line.start, line.end)) {
+                                for (auto &block : lineNotes(line)) {
                                     firstNoteTop = std::min(firstNoteTop,
-                                        line.baseline - line.shaped.ascent - box.from);
+                                        line.baseline - line.shaped.ascent - box.from + carry);
                                     fragmentNotes.push_back(std::move(block));
                                 }
                             }
-                            used = std::max(used, box.fragmentEnd - box.from);
+                            used = std::max(used, box.fragmentEnd - box.from + carry);
                             hasLine = hasLine || box.fragmentLast > box.nextLine;
                             more = more || box.fragmentEnd < contentEnd - epsilon;
                         }
@@ -2172,21 +2488,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             edges[box.column + box.columns] - edges[box.column],
                             fragmentHeight + (more ? 0 : ruleInset(box.row + 1) - inset),
                             pageIndex, box.first, box.last, table.fillAt(box.row, box.column),
-                            {table.borderAt(box.row, box.column, CellSide::Top),
-                             table.borderAt(box.row, box.column, CellSide::Right),
-                             table.borderAt(box.row, box.column, CellSide::Bottom),
-                             table.borderAt(box.row, box.column, CellSide::Left),
-                             table.borderAt(box.row, box.column, CellSide::DiagonalDown),
-                             table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
-                        for (auto i = box.nextLine; i < box.fragmentLast; ++i) {
-                            auto line = box.lines[i];
-                            line.page = pageIndex;
-                            line.box = fragment;
-                            line.x += columnLeft();
-                            line.markerX += columnLeft();
-                            line.baseline += y - box.from + topInset;
-                            result.lines.push_back(std::move(line));
-                        }
+                            bordersOf(table, box)});
+                        placeLines(result.cells, result.lines, box, box.nextLine, box.fragmentLast,
+                                   fragment, columnLeft(),
+                                   y - box.from + topInset + box.carry(box.nextLine));
                         box.nextLine = box.fragmentLast;
                         box.from = box.fragmentEnd;
                     }
@@ -2198,39 +2503,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     advanceTable();
                 }
             } else {
-            for (auto &[key, box] : boxes) {
-                double top = y, height = 0;
-                for (auto r = cell.row; r < box.row; ++r)
-                    top += heights[r - cell.row];
-                for (auto r = box.row; r < box.row + box.rows; ++r)
-                    height += heights[r - cell.row];
-                const double inset = ruleInset(box.row);
-                result.cells.push_back({columnLeft() + edges[box.column], top + inset,
-                                        edges[box.column + box.columns] - edges[box.column],
-                                        height + ruleInset(box.row + box.rows) - inset,
-                                        pageIndex, box.first, box.last,
-                                        table.fillAt(box.row, box.column),
-                                        {table.borderAt(box.row, box.column, CellSide::Top),
-                                         table.borderAt(box.row, box.column, CellSide::Right),
-                                         table.borderAt(box.row, box.column, CellSide::Bottom),
-                                         table.borderAt(box.row, box.column, CellSide::Left),
-                                         table.borderAt(box.row, box.column, CellSide::DiagonalDown),
-                                         table.borderAt(box.row, box.column, CellSide::DiagonalUp)}});
-                auto &rectangle = result.cells.edit(result.cells.size() - 1);
-                rectangle.clipContent = box.height + box.padding.bottom > height;
-                const double spare = std::max(0.0, height - box.height - box.padding.bottom);
-                const auto alignment = table.alignmentAt(box.row, box.column);
-                const double offset = alignment == CellVerticalAlignment::Bottom ? spare
-                                      : alignment == CellVerticalAlignment::Center ? spare / 2 : 0;
-                for (auto &line : box.lines) {
-                    line.page = pageIndex;
-                    line.box = result.cells.size() - 1;
-                    line.x += columnLeft();
-                    line.markerX += columnLeft();
-                    line.baseline += top + offset;
-                    result.lines.push_back(std::move(line));
-                }
-            }
+            placeGroup(result.cells, result.lines, table, edges, group, cell.row, columnLeft(), y,
+                       pageIndex);
             y += groupHeight;
             sectionBottom = std::max(sectionBottom, y);
             }
@@ -2882,8 +3156,11 @@ Position Layout::hitTest(double x, double y, std::size_t pageIndex) const {
         const auto &cell = cells[i];
         if (cell.page == pageIndex && x >= cell.x && x <= cell.x + cell.width && y >= cell.y &&
             y <= cell.y + cell.height) {
+            // A cell of a table inside this one comes after it.
+            if (targetCell != noBox && !(cell.firstParagraph >= cells[targetCell].firstParagraph &&
+                                         cell.lastParagraph < cells[targetCell].lastParagraph))
+                continue;
             targetCell = i;
-            break;
         }
     }
     for (const auto &line : lines) {

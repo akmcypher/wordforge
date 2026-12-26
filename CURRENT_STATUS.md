@@ -34,6 +34,13 @@ Published channels read WFG1–28. Previous release: 0.6.28 (4264d78), which can
 Release notes are in `docs/releases/v0.6.29.md`. Open items carry over to 0.6.30 (see
 `docs/compat/0.6.30.md`).
 
+## 0.6.30 (in development)
+
+- **Tables inside table cells:** read from Word, laid out as Word does, edited, and written back;
+  they used to be flattened. WFG29 stores them, only when used. HTML, Markdown, RTF, ODT and .doc
+  refuse to save them rather than lose them. See `docs/evidence/2026-12-27-nested-tables.md`.
+- **Blank lines** keep their paragraph mark's font size from DOCX, and with it their height.
+
 ## 0.6.29
 
 - 0.6.29 is released (2026-12-27); its open items carry over to 0.6.30, tracked in

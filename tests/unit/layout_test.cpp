@@ -8,6 +8,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <map>
+#include <random>
 using namespace wf;
 namespace {
 Editor widowFixture(Shaper &shaper, std::size_t leading, std::size_t words, double slots) {
@@ -1302,6 +1303,205 @@ TEST(TableFlow, IncrementalLayoutAgreesWithFullLayout) {
                 ASSERT_DOUBLE_EQ(layout.cells[n].y, full.cells[n].y) << n;
             expectWhole(e.document, layout);
         }
+}
+
+// Tables in cells: docs/evidence/2026-12-27-nested-tables.md.
+namespace {
+// `rows` rows of two cells, with a table of `inner` rows below the text of every left cell.
+Editor nestedFlow(std::size_t before, std::size_t rows, std::size_t inner) {
+    auto e = flowTable(before, rows, [](auto r, auto c) { return numbered(c ? u'r' : u'l', r); }, 0.5);
+    const auto outer = e.document.tables[0].id;
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
+            if (e.document.paragraphs[i].cell == TableCell{outer, r, 0}) {
+                const auto size = e.document.paragraphs[i].text().size();
+                e.selection = {{i, size}, {i, size}};
+                break;
+            }
+        e.insertTable(inner, 2);
+        for (std::size_t n = 0; n < inner * 2; ++n) {
+            e.replace(numbered(u'n', r * 1000 + n));
+            if (n + 1 < inner * 2)
+                e.nextCell();
+        }
+    }
+    e.selection = {{0, 0}, {e.document.paragraphs.size() - 1, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.setLineMultiple(1); });
+    for (std::size_t t = 0; t < e.document.tables.size(); ++t) {
+        auto &table = e.document.tables[t];
+        table.border.width = 0.5;
+        table.padding = {0, 5, 0, 5};
+        table.minimumRowHeight = 0;
+    }
+    return e;
+}
+void expectSameLayout(const Layout &a, const Layout &b) {
+    ASSERT_EQ(a.lines.size(), b.lines.size());
+    ASSERT_EQ(a.cells.size(), b.cells.size());
+    EXPECT_EQ(a.pageCount, b.pageCount);
+    for (std::size_t n = 0; n < b.lines.size(); ++n) {
+        ASSERT_EQ(a.lines[n].paragraph, b.lines[n].paragraph) << n;
+        ASSERT_EQ(a.lines[n].page, b.lines[n].page) << n;
+        ASSERT_DOUBLE_EQ(a.lines[n].baseline, b.lines[n].baseline) << n;
+        ASSERT_DOUBLE_EQ(a.lines[n].x, b.lines[n].x) << n;
+    }
+    for (std::size_t n = 0; n < b.cells.size(); ++n) {
+        ASSERT_DOUBLE_EQ(a.cells[n].y, b.cells[n].y) << n;
+        ASSERT_DOUBLE_EQ(a.cells[n].height, b.cells[n].height) << n;
+    }
+}
+} // namespace
+TEST(NestedTables, SitInsideTheirCellAndTheClosingBlankLineTakesNoRoom) {
+    auto e = nestedFlow(0, 1, 3);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    expectWhole(e.document, layout);
+    ASSERT_EQ(layout.cells.size(), 8u);
+    const auto &outer = layout.cells[0];
+    double bottom = 0;
+    for (const auto &cell : layout.cells)
+        if (e.document.paragraphs[cell.firstParagraph].cell->tableId == e.document.tables[1].id) {
+            EXPECT_GE(cell.x, outer.x + 5 - 0.01);
+            EXPECT_LE(cell.x + cell.width, outer.x + outer.width - 5 + 0.01);
+            EXPECT_GE(cell.y, outer.y);
+            bottom = std::max(bottom, cell.y + cell.height);
+        }
+    EXPECT_NEAR(bottom, outer.y + outer.height, 1.01);
+}
+TEST(NestedTables, BreakAcrossPagesBetweenRowsAndInsideTallOnes) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    for (const bool merged : {false, true}) {
+        auto e = nestedFlow(20, 2, 70);
+        if (merged)
+            e.document.tables[0].merges = {{0, 1, 2, 1}};
+        const auto layout = engine.compose(e.document);
+        EXPECT_GE(layout.pageCount, 3u);
+        expectWhole(e.document, layout);
+    }
+    // One nested row taller than a page.
+    auto e = nestedFlow(3, 1, 1);
+    for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
+        if (e.document.paragraphs[i].text() == u"n0") {
+            e.selection = {{i, 0}, {i, 2}};
+            e.replace(many(90));
+            break;
+        }
+    const auto layout = engine.compose(e.document);
+    EXPECT_GE(layout.pageCount, 2u);
+    expectWhole(e.document, layout);
+}
+TEST(NestedTables, ClicksFindTheInnermostCell) {
+    auto e = nestedFlow(1, 2, 2);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    for (const auto &line : layout.lines) {
+        if (line.box >= layout.cells.size() || line.start == line.end)
+            continue;
+        const auto at = layout.hitTest(line.x + 1, line.baseline - 2, line.page);
+        EXPECT_EQ(at.paragraph, line.paragraph);
+    }
+}
+TEST(NestedTables, FootnotesInThemStandOnTheirPage) {
+    auto e = nestedFlow(2, 1, 60);
+    for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
+        if (e.document.paragraphs[i].text() == u"n100") {
+            e.selection = {{i, 4}, {i, 4}};
+            break;
+        }
+    const auto holder = e.selection.focus.paragraph;
+    e.insertFootnote(u"A note.");
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.noteSeparators.size(), 1u);
+    const auto [notePage, separator] = layout.noteSeparators.front();
+    for (const auto &line : layout.lines)
+        if (line.paragraph == holder) {
+            EXPECT_EQ(line.page, notePage);
+        }
+    for (const auto &cell : layout.cells)
+        if (cell.page == notePage) {
+            EXPECT_LE(cell.y + cell.height, separator + 0.001);
+        }
+}
+TEST(NestedTables, IncrementalLayoutAgreesWithFullLayout) {
+    auto e = nestedFlow(30, 6, 14);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const std::u16string places[] = {u"before", u"n3", u"n2005", u"r4", u"l5", u"n5027"};
+    for (int round = 0; round < 2; ++round)
+        for (const auto &place : places) {
+            for (std::size_t n = 0; !round && n < e.document.paragraphs.size(); ++n)
+                if (e.document.paragraphs[n].text() == place) {
+                    e.selection = {{n, place.size()}, {n, place.size()}};
+                    break;
+                }
+            if (round)
+                e.undo();
+            else
+                e.replace(std::u16string(60, u'x') + u"\nmore\nlines");
+            layout = engine.compose(e.document, std::move(layout));
+            LayoutEngine fresh(shaper);
+            expectSameLayout(layout, fresh.compose(e.document));
+        }
+    // A row added to, and a table removed from, a cell further down.
+    for (std::size_t n = 0; n < e.document.paragraphs.size(); ++n)
+        if (e.document.paragraphs[n].text() == u"n3003")
+            e.selection = {{n, 0}, {n, 0}};
+    e.tableRow(true);
+    layout = engine.compose(e.document, std::move(layout));
+    LayoutEngine first(shaper);
+    expectSameLayout(layout, first.compose(e.document));
+    e.removeTable();
+    layout = engine.compose(e.document, std::move(layout));
+    LayoutEngine second(shaper);
+    expectSameLayout(layout, second.compose(e.document));
+}
+TEST(NestedTables, AnyMixOfEditsStaysValidAndLaysOutTheSame) {
+    auto e = nestedFlow(12, 3, 6);
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    std::mt19937 random(20261227);
+    const auto below = [&](std::size_t n) { return static_cast<std::size_t>(random() % n); };
+    std::size_t done = 0;
+    for (int step = 0; step < 160; ++step) {
+        SCOPED_TRACE(step);
+        const auto paragraph = below(e.document.paragraphs.size());
+        const auto size = e.document.paragraphs[paragraph].text().size();
+        const Position at{paragraph, size};
+        const auto near = std::min(paragraph + below(4), e.document.paragraphs.size() - 1);
+        e.selection = {at, at};
+        try {
+            switch (below(12)) {
+            case 0: e.insertTable(1 + below(3), 1 + below(3)); break;
+            case 1: e.tableRow(true, below(2)); break;
+            case 2: e.tableRow(false); break;
+            case 3: e.tableColumn(true, below(2)); break;
+            case 4: e.tableColumn(false); break;
+            case 5: if (!below(3)) e.removeTable(); break;
+            case 6: e.selection = {at, {near, 0}}; e.mergeCells(); break;
+            case 7: e.splitCell(); break;
+            case 8: e.undo(); break;
+            case 9: e.eraseBackward(); break;
+            case 10: e.selection = {at, {near, 0}}; e.replace(u"z"); break;
+            default: e.replace(many(1 + below(9))); break;
+            }
+            ++done;
+        } catch (const std::invalid_argument &) { // refused: nothing may have changed
+        }
+        ASSERT_NO_THROW(validateDocument(e.document));
+        layout = engine.compose(e.document, std::move(layout));
+        LayoutEngine fresh(shaper);
+        expectSameLayout(layout, fresh.compose(e.document));
+        if (HasFatalFailure())
+            return;
+    }
+    EXPECT_GT(done, 80u);
 }
 
 // Word 16.0.20625's rules for sections with their own headers: see

@@ -1,5 +1,14 @@
 # Native WFG schema and migration
 
+**WFG29 (tables inside table cells; 0.6.30, not yet released)** adds:
+- **Nested tables:** `inTable`, `inRow` and `inColumn` on `table`, always together: the cell of
+  another table that holds it, with zero-based indices. The other table comes first, and tables
+  are at most 8 deep. Its paragraphs name the inner table; they stand between those of the
+  outer cell, and the next paragraph after them belongs to the outer cell.
+
+WFG29 is written only for documents that use them; others still open in 0.6.29. It includes
+everything in WFG28. WFG1–28 reject the new attributes.
+
 **WFG28 (formatted headers and footers; 0.6.29)** adds:
 - **Formatted headers:** `p` elements inside `header`, `footer`, `evenHeader`, `evenFooter`,
   `firstHeader` and `firstFooter`, written like the document's paragraphs with every property

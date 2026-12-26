@@ -6,6 +6,11 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.30 is in development. Nested tables (`Table::parent`, WFG29) are implemented; WFG29 is
+  not frozen until 0.6.30 ships, so other format changes for 0.6.30 go into it. In
+  `Document::tables` an outer table comes before the ones inside it. Remaining items:
+  `docs/compat/0.6.30.md`.
+
 - 0.6.29 is released (2026-12-27, tag v0.6.29, commit 1d0e113): GitHub release with
   Windows x64/ARM64 installers (run 52010688415), and Snap stable amd64 200 / arm64 199
   (promotion run 52012983181). It adds WFG28 (formatted headers and footers), which is now
