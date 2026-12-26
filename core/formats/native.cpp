@@ -1,5 +1,6 @@
 #include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
+#include <functional>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -151,7 +152,12 @@ bool showsBands(const Document &document, const SectionBreak &end) {
     return end.ownBands ? end.page.anyBand() : document.page.anyBand();
 }
 void writePageNumbers(pugi::xml_node node, const PageStyle &page, const std::string &prefix,
-                      bool banded) {
+                      bool banded, bool formatted) {
+    // WFG28: a margin that a tall header or footer does not move.
+    if (formatted && page.fixedTop)
+        node.append_attribute((prefix + "FixedTop").c_str()) = true;
+    if (formatted && page.fixedBottom)
+        node.append_attribute((prefix + "FixedBottom").c_str()) = true;
     if (page.firstPageNumber)
         node.append_attribute((prefix + "FirstNumber").c_str()) = *page.firstPageNumber;
     if (page.pageNumberFormat != NumberFormat::Decimal)
@@ -163,6 +169,8 @@ void writePageNumbers(pugi::xml_node node, const PageStyle &page, const std::str
         node.append_attribute((prefix + "FooterDistance").c_str()) = page.footerDistance;
 }
 void readPageNumbers(pugi::xml_node node, PageStyle &page, const std::string &prefix) {
+    page.fixedTop = boolean(node, (prefix + "FixedTop").c_str());
+    page.fixedBottom = boolean(node, (prefix + "FixedBottom").c_str());
     if (const auto name = prefix + "FirstNumber"; node.attribute(name.c_str())) {
         const auto first = number(node, name.c_str(), 0, 0, 1000000);
         if (std::floor(first) != first)
@@ -185,7 +193,8 @@ constexpr std::pair<const char *, PageBand PageStyle::*> bandNames[] = {
     {"header", &PageStyle::header},           {"footer", &PageStyle::footer},
     {"evenHeader", &PageStyle::evenHeader},   {"evenFooter", &PageStyle::evenFooter},
     {"firstHeader", &PageStyle::firstHeader}, {"firstFooter", &PageStyle::firstFooter}};
-void writeBands(pugi::xml_node parent, const PageStyle &page) {
+using ParagraphWriter = std::function<void(pugi::xml_node, const Paragraph &)>;
+void writeBands(pugi::xml_node parent, const PageStyle &page, const ParagraphWriter &paragraphs) {
     for (const auto &[name, member] : bandNames) {
         const auto &band = page.*member;
         if (band.empty())
@@ -195,6 +204,11 @@ void writeBands(pugi::xml_node parent, const PageStyle &page) {
                                  std::pair{"right", &band.right}})
             if (!text->empty())
                 node.append_attribute(key) = utf8(*text).c_str();
+        if (band.content) // WFG28
+            for (auto paragraph : band.content->paragraphs) {
+                paragraph.id = 1; // not a paragraph of the document: the id says nothing
+                paragraphs(node, paragraph);
+            }
     }
 }
 // WFG27: a line height in twips, with `lineRule` exactly or atLeast.
@@ -479,6 +493,22 @@ std::string serializeNative(const Document &document) {
                     [&](const Paragraph &p) { return indented(p); }) ||
         std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
                     [&](const ParagraphStyle &s) { return indented(s.paragraph); });
+    bool formattedBands = false;
+    forEachBand(document, [&](const PageBand &band) {
+        if (!band.content)
+            return;
+        formattedBands = true;
+        for (const auto &paragraph : band.content->paragraphs)
+            for (const auto &run : paragraph.runs)
+                if (const auto *image = run.image())
+                    imageIds.insert(image->resourceId);
+    });
+    // So are margins that a tall header or footer does not move.
+    formattedBands = formattedBands || document.page.fixedTop || document.page.fixedBottom ||
+                     std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+                         return p.sectionBreak &&
+                                (p.sectionBreak->page.fixedTop || p.sectionBreak->page.fixedBottom);
+                     });
     const bool packaged = tables || !imageIds.empty() || preserving;
     // WFG6 only when styles were customized; built-in styles keep files readable by 0.6.0.
     const bool styled = document.styles != builtinStyles();
@@ -649,10 +679,10 @@ std::string serializeNative(const Document &document) {
                     (p.sectionBreak->ownBands ||
                      !plainNumbers(p.sectionBreak->page, showsBands(document, *p.sectionBreak))));
         });
-    const bool semantic = fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    const bool semantic = formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    root.append_attribute("version") = fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -705,7 +735,7 @@ std::string serializeNative(const Document &document) {
         root.append_attribute("protectionFormatting") = "true";
     if (document.protection.password)
         root.append_attribute("protectionPassword") = "true";
-    writePageNumbers(root, document.page, "page", document.page.anyBand());
+    writePageNumbers(root, document.page, "page", document.page.anyBand(), formattedBands);
     for (const auto &revision : document.revisions) {
         auto node = root.append_child("revision");
         node.append_attribute("id") = static_cast<unsigned long long>(revision.id);
@@ -713,7 +743,143 @@ std::string serializeNative(const Document &document) {
         if (!revision.date.empty())
             node.append_attribute("date") = revision.date.c_str();
     }
-    writeBands(root, document.page);
+    const ParagraphWriter writeParagraph = [&](pugi::xml_node parent, const Paragraph &p) {
+        auto paragraph = parent.append_child("p");
+        paragraph.append_attribute("id") = static_cast<unsigned long long>(p.id);
+        if (p.cell) {
+            paragraph.append_attribute("table") = static_cast<unsigned long long>(p.cell->tableId);
+            paragraph.append_attribute("row") = static_cast<unsigned long long>(p.cell->row);
+            paragraph.append_attribute("column") = static_cast<unsigned long long>(p.cell->column);
+        }
+        paragraph.append_attribute("align") = static_cast<int>(p.alignment);
+        paragraph.append_attribute("after") = p.spaceAfter;
+        if (p.list != ListKind::None)
+            paragraph.append_attribute("list") = static_cast<int>(p.list);
+        if (semantic) {
+            if (p.style != "Normal")
+                paragraph.append_attribute("style") = p.style.c_str();
+            if (p.direct)
+                paragraph.append_attribute("direct") = p.direct;
+        } else if (const auto preset = presetFor(p.style);
+                   preset && *preset != ParagraphPreset::Normal)
+            paragraph.append_attribute("preset") = static_cast<int>(*preset);
+        if (p.indentLeft)
+            paragraph.append_attribute("indent") = p.indentLeft;
+        if (p.indentFirstLine)
+            paragraph.append_attribute("firstLine") = p.indentFirstLine;
+        if (!p.tabs.empty())
+            paragraph.append_attribute("tabs") = writeTabs(p.tabs).c_str();
+        if (p.indentRight)
+            paragraph.append_attribute("rightIndent") = p.indentRight;
+        if (p.spaceBefore)
+            paragraph.append_attribute("before") = p.spaceBefore;
+        if (p.lineSpacing != 1.15)
+            paragraph.append_attribute("line") = p.lineSpacing;
+        writeLineHeight(paragraph, p.lineHeight);
+        if (p.pageBreakBefore)
+            paragraph.append_attribute("break") = true;
+        if (p.keepWithNext)
+            paragraph.append_attribute("keepNext") = true;
+        if (p.keepLines)
+            paragraph.append_attribute("keepLines") = true;
+        if (p.widowControl)
+            paragraph.append_attribute("widow") = true;
+        if (p.contextualSpacing)
+            paragraph.append_attribute("contextual") = true;
+        if (p.listId)
+            paragraph.append_attribute("listId") = static_cast<unsigned long long>(p.listId);
+        if (p.listLevel)
+            paragraph.append_attribute("level") = static_cast<unsigned>(p.listLevel);
+        if (const auto &end = p.sectionBreak) {
+            paragraph.append_attribute("section") = end->continuous ? "continuous" : "page";
+            paragraph.append_attribute("sectionWidth") = end->page.width;
+            paragraph.append_attribute("sectionHeight") = end->page.height;
+            paragraph.append_attribute("sectionMargin") = end->page.marginTop;
+            if (!end->page.uniformMargins()) {
+                paragraph.append_attribute("sectionMarginBottom") = end->page.marginBottom;
+                paragraph.append_attribute("sectionMarginLeft") = end->page.marginLeft;
+                paragraph.append_attribute("sectionMarginRight") = end->page.marginRight;
+            }
+            paragraph.append_attribute("sectionColumns") =
+                static_cast<unsigned long long>(end->page.columns);
+            paragraph.append_attribute("sectionGap") = end->page.columnGap;
+            writePageNumbers(paragraph, end->page, "section", showsBands(document, *end), formattedBands);
+        }
+        for (const auto &r : p.runs) {
+            const auto *image = r.image();
+            auto run = paragraph.append_child(image ? "image" : r.note() ? "note" : r.equation() ? "equation" : "r");
+            if (const auto *equation = r.equation()) {
+                run.append_attribute("linear") = utf8(equation->linear).c_str();
+                if (equation->display)
+                    run.append_attribute("display") = true;
+            }
+            if (r.note())
+                run.append_attribute("id") = static_cast<unsigned long long>(r.note()->id);
+            if (r.note() && r.note()->endnote)
+                run.append_attribute("endnote") = true;
+            if (image) {
+                run.append_attribute("resource") =
+                    static_cast<unsigned long long>(image->resourceId);
+                run.append_attribute("width") = image->width;
+                run.append_attribute("height") = image->height;
+                run.append_attribute("description") = image->description.c_str();
+                if (const auto &f = image->floating) {
+                    run.append_attribute("floatH") = static_cast<unsigned>(f->horizontal);
+                    run.append_attribute("floatV") = static_cast<unsigned>(f->vertical);
+                    run.append_attribute("floatX") = f->x;
+                    run.append_attribute("floatY") = f->y;
+                    run.append_attribute("wrap") = static_cast<unsigned>(f->wrap);
+                    run.append_attribute("behindText") = f->behindText;
+                    run.append_attribute("distT") = f->distanceTop;
+                    run.append_attribute("distB") = f->distanceBottom;
+                    run.append_attribute("distL") = f->distanceLeft;
+                    run.append_attribute("distR") = f->distanceRight;
+                    run.append_attribute("zOrder") = f->relativeHeight;
+                    run.append_attribute("overlap") = f->allowOverlap;
+                    run.append_attribute("inCell") = f->layoutInCell;
+                    run.append_attribute("locked") = f->locked;
+                }
+            }
+            run.append_attribute("family") = r.style.family.c_str();
+            writeThemeFont(run, r.style.themeFont, r.style.family);
+            run.append_attribute("size") = r.style.size;
+            run.append_attribute("bold") = r.style.bold;
+            run.append_attribute("italic") = r.style.italic;
+            run.append_attribute("underline") = r.style.underline;
+            if (r.style.underline && r.style.underlineStyle != UnderlineStyle::Single)
+                run.append_attribute("underlineStyle") =
+                    underlineStyleNames[static_cast<int>(r.style.underlineStyle)];
+            run.append_attribute("color") = static_cast<unsigned long long>(r.style.color);
+            if (activeTheme(r.style.theme, r.style.color))
+                run.append_attribute("theme") = themeColorText(r.style.theme).c_str();
+            if (r.style.strike)
+                run.append_attribute("strike") = true;
+            if (r.style.caps)
+                run.append_attribute("caps") = true;
+            if (r.style.smallCaps)
+                run.append_attribute("smallCaps") = true;
+            if (r.style.baseline != TextBaseline::Normal)
+                run.append_attribute("baseline") = static_cast<unsigned>(r.style.baseline);
+            if (r.style.spacing)
+                run.append_attribute("spacing") = r.style.spacing;
+            if (r.style.highlight)
+                run.append_attribute("highlight") =
+                    static_cast<unsigned long long>(r.style.highlight);
+            if (semantic && r.direct)
+                run.append_attribute("direct") = r.direct;
+            if (!r.characterStyle.empty())
+                run.append_attribute("cstyle") = r.characterStyle.c_str();
+            if (!r.link.empty())
+                run.append_attribute("link") = r.link.c_str();
+            if (r.inserted)
+                run.append_attribute("ins") = static_cast<unsigned long long>(r.inserted);
+            if (r.deleted)
+                run.append_attribute("del") = static_cast<unsigned long long>(r.deleted);
+            if (!image && !r.note() && !r.equation())
+                run.append_child(pugi::node_pcdata).set_value(utf8(r.text()).c_str());
+        }
+    };
+    writeBands(root, document.page, writeParagraph);
     // The headers and footers of sections that have their own, by the paragraph ending them.
     for (const auto &p : document.paragraphs)
         if (p.sectionBreak && p.sectionBreak->ownBands) {
@@ -721,7 +887,7 @@ std::string serializeNative(const Document &document) {
             node.append_attribute("paragraph") = static_cast<unsigned long long>(p.id);
             if (p.sectionBreak->page.differentFirstPage)
                 node.append_attribute("differentFirstPage") = true;
-            writeBands(node, p.sectionBreak->page);
+            writeBands(node, p.sectionBreak->page, writeParagraph);
         }
     if (semantic) // WFG6 and later always list the paragraph styles
         for (const auto &style : document.styles.paragraphStyles)
@@ -904,140 +1070,7 @@ std::string serializeNative(const Document &document) {
         }
     }
     for (const auto &p : document.paragraphs) {
-        auto paragraph = root.append_child("p");
-        paragraph.append_attribute("id") = static_cast<unsigned long long>(p.id);
-        if (p.cell) {
-            paragraph.append_attribute("table") = static_cast<unsigned long long>(p.cell->tableId);
-            paragraph.append_attribute("row") = static_cast<unsigned long long>(p.cell->row);
-            paragraph.append_attribute("column") = static_cast<unsigned long long>(p.cell->column);
-        }
-        paragraph.append_attribute("align") = static_cast<int>(p.alignment);
-        paragraph.append_attribute("after") = p.spaceAfter;
-        if (p.list != ListKind::None)
-            paragraph.append_attribute("list") = static_cast<int>(p.list);
-        if (semantic) {
-            if (p.style != "Normal")
-                paragraph.append_attribute("style") = p.style.c_str();
-            if (p.direct)
-                paragraph.append_attribute("direct") = p.direct;
-        } else if (const auto preset = presetFor(p.style);
-                   preset && *preset != ParagraphPreset::Normal)
-            paragraph.append_attribute("preset") = static_cast<int>(*preset);
-        if (p.indentLeft)
-            paragraph.append_attribute("indent") = p.indentLeft;
-        if (p.indentFirstLine)
-            paragraph.append_attribute("firstLine") = p.indentFirstLine;
-        if (!p.tabs.empty())
-            paragraph.append_attribute("tabs") = writeTabs(p.tabs).c_str();
-        if (p.indentRight)
-            paragraph.append_attribute("rightIndent") = p.indentRight;
-        if (p.spaceBefore)
-            paragraph.append_attribute("before") = p.spaceBefore;
-        if (p.lineSpacing != 1.15)
-            paragraph.append_attribute("line") = p.lineSpacing;
-        writeLineHeight(paragraph, p.lineHeight);
-        if (p.pageBreakBefore)
-            paragraph.append_attribute("break") = true;
-        if (p.keepWithNext)
-            paragraph.append_attribute("keepNext") = true;
-        if (p.keepLines)
-            paragraph.append_attribute("keepLines") = true;
-        if (p.widowControl)
-            paragraph.append_attribute("widow") = true;
-        if (p.contextualSpacing)
-            paragraph.append_attribute("contextual") = true;
-        if (p.listId)
-            paragraph.append_attribute("listId") = static_cast<unsigned long long>(p.listId);
-        if (p.listLevel)
-            paragraph.append_attribute("level") = static_cast<unsigned>(p.listLevel);
-        if (const auto &end = p.sectionBreak) {
-            paragraph.append_attribute("section") = end->continuous ? "continuous" : "page";
-            paragraph.append_attribute("sectionWidth") = end->page.width;
-            paragraph.append_attribute("sectionHeight") = end->page.height;
-            paragraph.append_attribute("sectionMargin") = end->page.marginTop;
-            if (!end->page.uniformMargins()) {
-                paragraph.append_attribute("sectionMarginBottom") = end->page.marginBottom;
-                paragraph.append_attribute("sectionMarginLeft") = end->page.marginLeft;
-                paragraph.append_attribute("sectionMarginRight") = end->page.marginRight;
-            }
-            paragraph.append_attribute("sectionColumns") =
-                static_cast<unsigned long long>(end->page.columns);
-            paragraph.append_attribute("sectionGap") = end->page.columnGap;
-            writePageNumbers(paragraph, end->page, "section", showsBands(document, *end));
-        }
-        for (const auto &r : p.runs) {
-            const auto *image = r.image();
-            auto run = paragraph.append_child(image ? "image" : r.note() ? "note" : r.equation() ? "equation" : "r");
-            if (const auto *equation = r.equation()) {
-                run.append_attribute("linear") = utf8(equation->linear).c_str();
-                if (equation->display)
-                    run.append_attribute("display") = true;
-            }
-            if (r.note())
-                run.append_attribute("id") = static_cast<unsigned long long>(r.note()->id);
-            if (r.note() && r.note()->endnote)
-                run.append_attribute("endnote") = true;
-            if (image) {
-                run.append_attribute("resource") =
-                    static_cast<unsigned long long>(image->resourceId);
-                run.append_attribute("width") = image->width;
-                run.append_attribute("height") = image->height;
-                run.append_attribute("description") = image->description.c_str();
-                if (const auto &f = image->floating) {
-                    run.append_attribute("floatH") = static_cast<unsigned>(f->horizontal);
-                    run.append_attribute("floatV") = static_cast<unsigned>(f->vertical);
-                    run.append_attribute("floatX") = f->x;
-                    run.append_attribute("floatY") = f->y;
-                    run.append_attribute("wrap") = static_cast<unsigned>(f->wrap);
-                    run.append_attribute("behindText") = f->behindText;
-                    run.append_attribute("distT") = f->distanceTop;
-                    run.append_attribute("distB") = f->distanceBottom;
-                    run.append_attribute("distL") = f->distanceLeft;
-                    run.append_attribute("distR") = f->distanceRight;
-                    run.append_attribute("zOrder") = f->relativeHeight;
-                    run.append_attribute("overlap") = f->allowOverlap;
-                    run.append_attribute("inCell") = f->layoutInCell;
-                    run.append_attribute("locked") = f->locked;
-                }
-            }
-            run.append_attribute("family") = r.style.family.c_str();
-            writeThemeFont(run, r.style.themeFont, r.style.family);
-            run.append_attribute("size") = r.style.size;
-            run.append_attribute("bold") = r.style.bold;
-            run.append_attribute("italic") = r.style.italic;
-            run.append_attribute("underline") = r.style.underline;
-            if (r.style.underline && r.style.underlineStyle != UnderlineStyle::Single)
-                run.append_attribute("underlineStyle") =
-                    underlineStyleNames[static_cast<int>(r.style.underlineStyle)];
-            run.append_attribute("color") = static_cast<unsigned long long>(r.style.color);
-            if (activeTheme(r.style.theme, r.style.color))
-                run.append_attribute("theme") = themeColorText(r.style.theme).c_str();
-            if (r.style.strike)
-                run.append_attribute("strike") = true;
-            if (r.style.caps)
-                run.append_attribute("caps") = true;
-            if (r.style.smallCaps)
-                run.append_attribute("smallCaps") = true;
-            if (r.style.baseline != TextBaseline::Normal)
-                run.append_attribute("baseline") = static_cast<unsigned>(r.style.baseline);
-            if (r.style.spacing)
-                run.append_attribute("spacing") = r.style.spacing;
-            if (r.style.highlight)
-                run.append_attribute("highlight") =
-                    static_cast<unsigned long long>(r.style.highlight);
-            if (semantic && r.direct)
-                run.append_attribute("direct") = r.direct;
-            if (!r.characterStyle.empty())
-                run.append_attribute("cstyle") = r.characterStyle.c_str();
-            if (!r.link.empty())
-                run.append_attribute("link") = r.link.c_str();
-            if (r.inserted)
-                run.append_attribute("ins") = static_cast<unsigned long long>(r.inserted);
-            if (r.deleted)
-                run.append_attribute("del") = static_cast<unsigned long long>(r.deleted);
-            if (!image && !r.note() && !r.equation())
-                run.append_child(pugi::node_pcdata).set_value(utf8(r.text()).c_str());
-        }
+        writeParagraph(root, p);
     }
     for (const auto &bookmark : document.bookmarks) {
         auto node = root.append_child("bookmark");
@@ -1098,7 +1131,7 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24" && version != "25" && version != "26" && version != "27"))
+         version != "24" && version != "25" && version != "26" && version != "27" && version != "28"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
@@ -1106,7 +1139,9 @@ Document parseNative(const std::string &input) {
     // WFG21 adds unequal page margins.
     // WFG26 adds theme font references.
     // WFG27 adds exact and minimum line heights.
-    const bool v27 = version == "27";
+    // WFG28 adds formatted headers and footers.
+    const bool v28 = version == "28";
+    const bool v27 = version == "27" || v28;
     const bool v26 = version == "26" || v27;
     const bool v25 = version == "25" || v26;
     const bool v24 = version == "24" || v25;
@@ -1142,7 +1177,8 @@ Document parseNative(const std::string &input) {
                           "protectionFormatting", "protectionPassword",
                           v27 ? "pageFirstNumber" : "version", v27 ? "pageNumberFormat" : "version",
                           v27 ? "pageHeaderDistance" : "version",
-                          v27 ? "pageFooterDistance" : "version"});
+                          v27 ? "pageFooterDistance" : "version",
+                          v28 ? "pageFixedTop" : "version", v28 ? "pageFixedBottom" : "version"});
     else if (v21)
         attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
                           "trackChanges", "columns", "columnGap", "differentOddEven",
@@ -1203,6 +1239,272 @@ Document parseNative(const std::string &input) {
         document.page.columns = static_cast<std::size_t>(columns);
         document.page.columnGap = number(root, "columnGap", 36, 0, 144);
     }
+    const auto readParagraph = [&](pugi::xml_node p) {
+        if (version == "1")
+            attributes(p,
+                       {"align", "after", "list", "preset", "indent", "before", "line", "break"});
+        else if (v11)
+            attributes(p, {"align",
+                           "after",
+                           "list",
+                           "style",
+                           "direct",
+                           "indent",
+                           "firstLine",
+                           "rightIndent",
+                           "before",
+                           "line",
+                           "break",
+                           "id",
+                           "table",
+                           "row",
+                           "column",
+                           v13 ? "section" : "id",
+                           v13 ? "sectionWidth" : "id",
+                           v13 ? "sectionHeight" : "id",
+                           v13 ? "sectionMargin" : "id",
+                           v13 ? "sectionColumns" : "id",
+                           v13 ? "sectionGap" : "id",
+                           v14 ? "tabs" : "id", v15 ? "keepNext" : "id",
+                           v15 ? "keepLines" : "id", v16 ? "widow" : "id",
+                           v18 ? "contextual" : "id", v18 ? "listId" : "id",
+                           v18 ? "level" : "id", v21 ? "sectionMarginBottom" : "id",
+                           v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id",
+                           v27 ? "lineRule" : "id", v27 ? "lineHeight" : "id",
+                           v27 ? "sectionFirstNumber" : "id", v27 ? "sectionNumberFormat" : "id",
+                           v27 ? "sectionHeaderDistance" : "id",
+                           v27 ? "sectionFooterDistance" : "id", v28 ? "sectionFixedTop" : "id",
+                           v28 ? "sectionFixedBottom" : "id"});
+        else if (v6)
+            attributes(p, {"align", "after", "list", "style", "direct", "indent", "before", "line",
+                           "break", "id", "table", "row", "column"});
+        else if (version == "5")
+            attributes(p, {"align", "after", "list", "preset", "indent", "before", "line", "break",
+                           "id", "table", "row", "column"});
+        else
+            attributes(
+                p, {"align", "after", "list", "preset", "indent", "before", "line", "break", "id"});
+        Paragraph paragraph;
+        paragraph.id = version == "1" ? document.allocateId() : identifier(p, "id");
+        if (p.attribute("table") || p.attribute("row") || p.attribute("column"))
+            paragraph.cell =
+                TableCell{identifier(p, "table"), index(p, "row", true), index(p, "column", true)};
+        auto alignment = number(p, "align", 0, 0, v11 ? 3 : 2);
+        if (std::floor(alignment) != alignment)
+            throw std::runtime_error("Invalid alignment");
+        paragraph.alignment = static_cast<Alignment>(static_cast<int>(alignment));
+        paragraph.spaceAfter = number(p, "after", 8, 0, 200);
+        const auto list = number(p, "list", 0, 0, 2), preset = number(p, "preset", 0, 0, 3);
+        if (std::floor(list) != list || std::floor(preset) != preset)
+            throw std::runtime_error("Invalid paragraph enum");
+        paragraph.list = static_cast<ListKind>(static_cast<int>(list));
+        if (v6) {
+            if (p.attribute("style"))
+                paragraph.style = p.attribute("style").value();
+            if (p.attribute("direct"))
+                paragraph.direct = mask(p, v18 ? AllParagraphFields : v16 ? 0x3ff : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
+        } else
+            paragraph.style = presetStyleId(static_cast<ParagraphPreset>(static_cast<int>(preset)));
+        if (p.attribute("tabs"))
+            paragraph.tabs = readTabs(p);
+        paragraph.indentLeft = number(p, "indent", 0, 0, 360);
+        paragraph.indentFirstLine = number(p, "firstLine", 0, -360, 360);
+        paragraph.indentRight = number(p, "rightIndent", 0, 0, 360);
+        paragraph.spaceBefore = number(p, "before", 0, 0, 200);
+        paragraph.lineSpacing = number(p, "line", 1.15, 1, 3);
+        paragraph.lineHeight = readLineHeight(p).value_or(LineHeight{});
+        paragraph.pageBreakBefore = boolean(p, "break");
+        paragraph.keepWithNext = boolean(p, "keepNext");
+        paragraph.keepLines = boolean(p, "keepLines");
+        paragraph.widowControl = boolean(p, "widow");
+        paragraph.contextualSpacing = boolean(p, "contextual");
+        if (p.attribute("listId"))
+            paragraph.listId = identifier(p, "listId");
+        const auto level = number(p, "level", 0, 0, listLevels - 1);
+        if (std::floor(level) != level)
+            throw std::runtime_error("Invalid list level");
+        paragraph.listLevel = static_cast<std::uint8_t>(level);
+        if (p.attribute("section")) {
+            const std::string_view kind = p.attribute("section").value();
+            if (kind != "page" && kind != "continuous")
+                throw std::runtime_error("Invalid section break");
+            SectionBreak end;
+            end.continuous = kind == "continuous";
+            end.page.width = number(p, "sectionWidth", 595.28, 72, 2880);
+            end.page.height = number(p, "sectionHeight", 841.89, 72, 2880);
+            end.page.setMargins(number(p, "sectionMargin", 56.7, 0, 1400));
+            if (v21) {
+                const auto top = end.page.marginTop;
+                end.page.marginBottom = number(p, "sectionMarginBottom", top, 0, 1400);
+                end.page.marginLeft = number(p, "sectionMarginLeft", top, 0, 1400);
+                end.page.marginRight = number(p, "sectionMarginRight", top, 0, 1400);
+            }
+            const auto columns = number(p, "sectionColumns", 1, 1, 6);
+            if (std::floor(columns) != columns)
+                throw std::runtime_error("Invalid column count");
+            end.page.columns = static_cast<std::size_t>(columns);
+            end.page.columnGap = number(p, "sectionGap", 36, 0, 144);
+            readPageNumbers(p, end.page, "section");
+            if (const auto bands = sectionBands.find(paragraph.id); bands != sectionBands.end()) {
+                end.ownBands = true;
+                end.page.setBands(bands->second);
+                sectionBands.erase(bands);
+            }
+            paragraph.sectionBreak = end;
+        }
+        paragraph.runs.clear();
+        for (auto r : p.children()) {
+            if (indentation(r))
+                continue;
+            const bool image =
+                (version == "4" || version == "5" || v6) && std::string_view(r.name()) == "image";
+            const bool note = v9 && std::string_view(r.name()) == "note";
+            const bool equation = v24 && std::string_view(r.name()) == "equation";
+            if (std::string_view(r.name()) != "r" && !image && !note && !equation)
+                throw std::runtime_error("Unknown inline content; refusing lossy import");
+            if (note)
+                attributes(r, {"id", "family", "size", "bold", "italic", "underline", "color",
+                               "strike", "highlight", "direct", "cstyle", v10 ? "ins" : "id",
+                               v10 ? "del" : "id", v12 ? "theme" : "id", v12 ? "endnote" : "id", v17 ? "baseline" : "id",
+                               v18 ? "spacing" : "id", v21 ? "underlineStyle" : "id",
+                               v21 ? "caps" : "id", v21 ? "smallCaps" : "id",
+                               v26 ? "themeFont" : "id"});
+            else if (image)
+                attributes(r, {"resource", "width", "height", "description", "family", "size",
+                               "bold", "italic", "underline", "color", "strike", "highlight",
+                               v6 ? "direct" : "resource", v7 ? "cstyle" : "resource",
+                               v10 ? "ins" : "resource", v10 ? "del" : "resource",
+                               v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource",
+                               v18 ? "spacing" : "resource", v21 ? "underlineStyle" : "resource",
+                               v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource",
+                               v26 ? "themeFont" : "resource",
+                               v23 ? "floatH" : "resource",
+                               v23 ? "floatV" : "resource",
+                               v23 ? "floatX" : "resource",
+                               v23 ? "floatY" : "resource",
+                               v23 ? "wrap" : "resource",
+                               v23 ? "behindText" : "resource",
+                               v23 ? "distT" : "resource",
+                               v23 ? "distB" : "resource",
+                               v23 ? "distL" : "resource",
+                               v23 ? "distR" : "resource",
+                               v23 ? "zOrder" : "resource",
+                               v23 ? "overlap" : "resource",
+                               v23 ? "inCell" : "resource",
+                               v23 ? "locked" : "resource"});
+            else if (equation)
+                attributes(r, {"linear", "display", "family", "size", "bold", "italic", "underline", "color",
+                               "strike", "highlight", "direct", "cstyle", "ins", "del", "theme", "link",
+                               "baseline", "spacing", "underlineStyle", "caps", "smallCaps",
+                               v26 ? "themeFont" : "family"});
+            else
+                attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
+                               "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
+                               v10 ? "ins" : "family", v10 ? "del" : "family",
+                               v12 ? "theme" : "family", v12 ? "link" : "family", v17 ? "baseline" : "family",
+                               v18 ? "spacing" : "family", v21 ? "underlineStyle" : "family",
+                               v21 ? "caps" : "family", v21 ? "smallCaps" : "family",
+                               v26 ? "themeFont" : "family"});
+            for (auto child : r.children())
+                if (image || note || equation
+                        ? !indentation(child)
+                          : child.type() != pugi::node_pcdata && child.type() != pugi::node_cdata)
+                    throw std::runtime_error("Unexpected nested inline content");
+            Run run;
+            if (!image && !note && !equation)
+                for (auto child : r.children())
+                    run.appendText(utf16(child.value()));
+            for (auto ch : run.text())
+                if (ch < 32 && ch != u'\t')
+                    throw std::runtime_error("Invalid character in paragraph");
+            run.style.family = r.attribute("family").as_string("Arial");
+            if (run.style.family.size() > 256)
+                throw std::runtime_error("Font family too long");
+            run.style.themeFont = readThemeFont(r, run.style.family);
+            run.style.size = number(r, "size", 12, 1, 200);
+            if (auto baseline = whole<unsigned>(r, "baseline", 2))
+                run.style.baseline = static_cast<TextBaseline>(*baseline);
+            run.style.spacing = number(r, "spacing", 0, -1584, 1584);
+            run.style.bold = boolean(r, "bold");
+            run.style.italic = boolean(r, "italic");
+            run.style.underline = boolean(r, "underline");
+            if (const auto drawn = underlineStyleAttribute(r)) {
+                if (!run.style.underline)
+                    throw std::runtime_error("An underline style needs an underline");
+                run.style.underlineStyle = *drawn;
+            }
+            run.style.strike = boolean(r, "strike");
+            run.style.caps = boolean(r, "caps");
+            run.style.smallCaps = boolean(r, "smallCaps");
+            run.style.highlight =
+                static_cast<std::uint32_t>(number(r, "highlight", 0, 0, 4294967295.0));
+            run.style.color =
+                static_cast<std::uint32_t>(number(r, "color", 0xff202631, 0, 4294967295.0));
+            if (r.attribute("theme"))
+                run.style.theme =
+                    parseThemeColorText(r.attribute("theme").value(), run.style.color);
+            if (note)
+                run = Run::fromNote({identifier(r, "id"), boolean(r, "endnote")}, run.style);
+            if (equation) {
+                try {
+                    run = Run::fromEquation({utf16(r.attribute("linear").value()), boolean(r, "display")}, run.style);
+                } catch (const std::invalid_argument &error) {
+                    throw std::runtime_error(std::string("Invalid equation: ") + error.what());
+                }
+            }
+            if (image) {
+                InlineImage value{identifier(r, "resource"), number(r, "width", 0, 0, 2880),
+                                  number(r, "height", 0, 0, 2880), r.attribute("description").value()};
+                const char *placement[] = {"floatH", "floatV", "floatX", "floatY", "wrap", "behindText",
+                    "distT", "distB", "distL", "distR", "zOrder", "overlap", "inCell", "locked"};
+                bool any = false, all = true;
+                for (auto key : placement) {
+                    any = any || bool(r.attribute(key));
+                    all = all && bool(r.attribute(key));
+                }
+                if (any && (!v23 || !all))
+                    throw std::runtime_error("Incomplete floating image placement");
+                if (any) {
+                    FloatingImage f;
+                    f.horizontal = static_cast<ImageHorizontalOrigin>(*whole<unsigned>(r, "floatH", 2));
+                    f.vertical = static_cast<ImageVerticalOrigin>(*whole<unsigned>(r, "floatV", 2));
+                    f.x = number(r, "floatX", 0, -2880, 2880);
+                    f.y = number(r, "floatY", 0, -2880, 2880);
+                    f.wrap = static_cast<ImageWrap>(*whole<unsigned>(r, "wrap", 2));
+                    f.behindText = boolean(r, "behindText");
+                    f.distanceTop = number(r, "distT", 0, 0, 2880);
+                    f.distanceBottom = number(r, "distB", 0, 0, 2880);
+                    f.distanceLeft = number(r, "distL", 0, 0, 2880);
+                    f.distanceRight = number(r, "distR", 0, 0, 2880);
+                    f.relativeHeight = *whole<std::uint32_t>(r, "zOrder", UINT32_MAX);
+                    f.allowOverlap = boolean(r, "overlap");
+                    f.layoutInCell = boolean(r, "inCell");
+                    f.locked = boolean(r, "locked");
+                    value.floating = f;
+                }
+                run = Run::fromImage(std::move(value), run.style);
+            }
+            if (v6 && r.attribute("direct"))
+                run.direct = mask(r, v21 ? AllCharacterFields : v18 ? 0x3ff : v17 ? 0x1ff : 0xff);
+            if (r.attribute("link")) {
+                run.link = r.attribute("link").value();
+                validateLink(run.link);
+            }
+            if (r.attribute("ins"))
+                run.inserted = identifier(r, "ins");
+            if (r.attribute("del"))
+                run.deleted = identifier(r, "del");
+            if (v7 && r.attribute("cstyle")) {
+                run.characterStyle = r.attribute("cstyle").value();
+                if (run.characterStyle.empty())
+                    throw std::runtime_error("Empty character style reference");
+            }
+            paragraph.runs.push_back(std::move(run));
+        }
+        if (paragraph.runs.empty())
+            paragraph.runs.push_back({u"", {}});
+        return paragraph;
+    };
     for (auto p : root.children()) {
         if (indentation(p))
             continue;
@@ -1351,14 +1653,23 @@ Document parseNative(const std::string &input) {
             if (kind == std::end(bandNames) || !(index < 2 ? v8 : index < 4 ? v19 : v20))
                 return false;
             attributes(node, {"left", "center", "right"});
-            for (auto nested : node.children())
-                if (!indentation(nested))
+            std::vector<Paragraph> paragraphs;
+            for (auto nested : node.children()) {
+                if (indentation(nested))
+                    continue;
+                if (!v28 || std::string_view(nested.name()) != "p" || nested.attribute("section") ||
+                    nested.attribute("table"))
                     throw std::runtime_error("Unexpected header or footer content");
+                paragraphs.push_back(readParagraph(nested));
+                paragraphs.back().id = 0;
+            }
             auto &band = page.*(kind->second);
             if (!band.empty())
                 throw std::runtime_error("Duplicate native header or footer");
             band = {utf16(node.attribute("left").value()), utf16(node.attribute("center").value()),
                     utf16(node.attribute("right").value())};
+            if (!paragraphs.empty())
+                band.content = std::make_shared<const BandContent>(BandContent{std::move(paragraphs)});
             if (band.empty())
                 throw std::runtime_error("Empty native header or footer");
             return true;
@@ -1589,269 +1900,7 @@ Document parseNative(const std::string &input) {
         }
         if (std::string_view(p.name()) != "p")
             throw std::runtime_error("Unknown native block; refusing lossy import");
-        if (version == "1")
-            attributes(p,
-                       {"align", "after", "list", "preset", "indent", "before", "line", "break"});
-        else if (v11)
-            attributes(p, {"align",
-                           "after",
-                           "list",
-                           "style",
-                           "direct",
-                           "indent",
-                           "firstLine",
-                           "rightIndent",
-                           "before",
-                           "line",
-                           "break",
-                           "id",
-                           "table",
-                           "row",
-                           "column",
-                           v13 ? "section" : "id",
-                           v13 ? "sectionWidth" : "id",
-                           v13 ? "sectionHeight" : "id",
-                           v13 ? "sectionMargin" : "id",
-                           v13 ? "sectionColumns" : "id",
-                           v13 ? "sectionGap" : "id",
-                           v14 ? "tabs" : "id", v15 ? "keepNext" : "id",
-                           v15 ? "keepLines" : "id", v16 ? "widow" : "id",
-                           v18 ? "contextual" : "id", v18 ? "listId" : "id",
-                           v18 ? "level" : "id", v21 ? "sectionMarginBottom" : "id",
-                           v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id",
-                           v27 ? "lineRule" : "id", v27 ? "lineHeight" : "id",
-                           v27 ? "sectionFirstNumber" : "id", v27 ? "sectionNumberFormat" : "id",
-                           v27 ? "sectionHeaderDistance" : "id",
-                           v27 ? "sectionFooterDistance" : "id"});
-        else if (v6)
-            attributes(p, {"align", "after", "list", "style", "direct", "indent", "before", "line",
-                           "break", "id", "table", "row", "column"});
-        else if (version == "5")
-            attributes(p, {"align", "after", "list", "preset", "indent", "before", "line", "break",
-                           "id", "table", "row", "column"});
-        else
-            attributes(
-                p, {"align", "after", "list", "preset", "indent", "before", "line", "break", "id"});
-        Paragraph paragraph;
-        paragraph.id = version == "1" ? document.allocateId() : identifier(p, "id");
-        if (p.attribute("table") || p.attribute("row") || p.attribute("column"))
-            paragraph.cell =
-                TableCell{identifier(p, "table"), index(p, "row", true), index(p, "column", true)};
-        auto alignment = number(p, "align", 0, 0, v11 ? 3 : 2);
-        if (std::floor(alignment) != alignment)
-            throw std::runtime_error("Invalid alignment");
-        paragraph.alignment = static_cast<Alignment>(static_cast<int>(alignment));
-        paragraph.spaceAfter = number(p, "after", 8, 0, 200);
-        const auto list = number(p, "list", 0, 0, 2), preset = number(p, "preset", 0, 0, 3);
-        if (std::floor(list) != list || std::floor(preset) != preset)
-            throw std::runtime_error("Invalid paragraph enum");
-        paragraph.list = static_cast<ListKind>(static_cast<int>(list));
-        if (v6) {
-            if (p.attribute("style"))
-                paragraph.style = p.attribute("style").value();
-            if (p.attribute("direct"))
-                paragraph.direct = mask(p, v18 ? AllParagraphFields : v16 ? 0x3ff : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
-        } else
-            paragraph.style = presetStyleId(static_cast<ParagraphPreset>(static_cast<int>(preset)));
-        if (p.attribute("tabs"))
-            paragraph.tabs = readTabs(p);
-        paragraph.indentLeft = number(p, "indent", 0, 0, 360);
-        paragraph.indentFirstLine = number(p, "firstLine", 0, -360, 360);
-        paragraph.indentRight = number(p, "rightIndent", 0, 0, 360);
-        paragraph.spaceBefore = number(p, "before", 0, 0, 200);
-        paragraph.lineSpacing = number(p, "line", 1.15, 1, 3);
-        paragraph.lineHeight = readLineHeight(p).value_or(LineHeight{});
-        paragraph.pageBreakBefore = boolean(p, "break");
-        paragraph.keepWithNext = boolean(p, "keepNext");
-        paragraph.keepLines = boolean(p, "keepLines");
-        paragraph.widowControl = boolean(p, "widow");
-        paragraph.contextualSpacing = boolean(p, "contextual");
-        if (p.attribute("listId"))
-            paragraph.listId = identifier(p, "listId");
-        const auto level = number(p, "level", 0, 0, listLevels - 1);
-        if (std::floor(level) != level)
-            throw std::runtime_error("Invalid list level");
-        paragraph.listLevel = static_cast<std::uint8_t>(level);
-        if (p.attribute("section")) {
-            const std::string_view kind = p.attribute("section").value();
-            if (kind != "page" && kind != "continuous")
-                throw std::runtime_error("Invalid section break");
-            SectionBreak end;
-            end.continuous = kind == "continuous";
-            end.page.width = number(p, "sectionWidth", 595.28, 72, 2880);
-            end.page.height = number(p, "sectionHeight", 841.89, 72, 2880);
-            end.page.setMargins(number(p, "sectionMargin", 56.7, 0, 1400));
-            if (v21) {
-                const auto top = end.page.marginTop;
-                end.page.marginBottom = number(p, "sectionMarginBottom", top, 0, 1400);
-                end.page.marginLeft = number(p, "sectionMarginLeft", top, 0, 1400);
-                end.page.marginRight = number(p, "sectionMarginRight", top, 0, 1400);
-            }
-            const auto columns = number(p, "sectionColumns", 1, 1, 6);
-            if (std::floor(columns) != columns)
-                throw std::runtime_error("Invalid column count");
-            end.page.columns = static_cast<std::size_t>(columns);
-            end.page.columnGap = number(p, "sectionGap", 36, 0, 144);
-            readPageNumbers(p, end.page, "section");
-            if (const auto bands = sectionBands.find(paragraph.id); bands != sectionBands.end()) {
-                end.ownBands = true;
-                end.page.setBands(bands->second);
-                sectionBands.erase(bands);
-            }
-            paragraph.sectionBreak = end;
-        }
-        paragraph.runs.clear();
-        for (auto r : p.children()) {
-            if (indentation(r))
-                continue;
-            const bool image =
-                (version == "4" || version == "5" || v6) && std::string_view(r.name()) == "image";
-            const bool note = v9 && std::string_view(r.name()) == "note";
-            const bool equation = v24 && std::string_view(r.name()) == "equation";
-            if (std::string_view(r.name()) != "r" && !image && !note && !equation)
-                throw std::runtime_error("Unknown inline content; refusing lossy import");
-            if (note)
-                attributes(r, {"id", "family", "size", "bold", "italic", "underline", "color",
-                               "strike", "highlight", "direct", "cstyle", v10 ? "ins" : "id",
-                               v10 ? "del" : "id", v12 ? "theme" : "id", v12 ? "endnote" : "id", v17 ? "baseline" : "id",
-                               v18 ? "spacing" : "id", v21 ? "underlineStyle" : "id",
-                               v21 ? "caps" : "id", v21 ? "smallCaps" : "id",
-                               v26 ? "themeFont" : "id"});
-            else if (image)
-                attributes(r, {"resource", "width", "height", "description", "family", "size",
-                               "bold", "italic", "underline", "color", "strike", "highlight",
-                               v6 ? "direct" : "resource", v7 ? "cstyle" : "resource",
-                               v10 ? "ins" : "resource", v10 ? "del" : "resource",
-                               v12 ? "theme" : "resource", v12 ? "link" : "resource", v17 ? "baseline" : "resource",
-                               v18 ? "spacing" : "resource", v21 ? "underlineStyle" : "resource",
-                               v21 ? "caps" : "resource", v21 ? "smallCaps" : "resource",
-                               v26 ? "themeFont" : "resource",
-                               v23 ? "floatH" : "resource",
-                               v23 ? "floatV" : "resource",
-                               v23 ? "floatX" : "resource",
-                               v23 ? "floatY" : "resource",
-                               v23 ? "wrap" : "resource",
-                               v23 ? "behindText" : "resource",
-                               v23 ? "distT" : "resource",
-                               v23 ? "distB" : "resource",
-                               v23 ? "distL" : "resource",
-                               v23 ? "distR" : "resource",
-                               v23 ? "zOrder" : "resource",
-                               v23 ? "overlap" : "resource",
-                               v23 ? "inCell" : "resource",
-                               v23 ? "locked" : "resource"});
-            else if (equation)
-                attributes(r, {"linear", "display", "family", "size", "bold", "italic", "underline", "color",
-                               "strike", "highlight", "direct", "cstyle", "ins", "del", "theme", "link",
-                               "baseline", "spacing", "underlineStyle", "caps", "smallCaps",
-                               v26 ? "themeFont" : "family"});
-            else
-                attributes(r, {"family", "size", "bold", "italic", "underline", "color", "strike",
-                               "highlight", v6 ? "direct" : "family", v7 ? "cstyle" : "family",
-                               v10 ? "ins" : "family", v10 ? "del" : "family",
-                               v12 ? "theme" : "family", v12 ? "link" : "family", v17 ? "baseline" : "family",
-                               v18 ? "spacing" : "family", v21 ? "underlineStyle" : "family",
-                               v21 ? "caps" : "family", v21 ? "smallCaps" : "family",
-                               v26 ? "themeFont" : "family"});
-            for (auto child : r.children())
-                if (image || note || equation
-                        ? !indentation(child)
-                          : child.type() != pugi::node_pcdata && child.type() != pugi::node_cdata)
-                    throw std::runtime_error("Unexpected nested inline content");
-            Run run;
-            if (!image && !note && !equation)
-                for (auto child : r.children())
-                    run.appendText(utf16(child.value()));
-            for (auto ch : run.text())
-                if (ch < 32 && ch != u'\t')
-                    throw std::runtime_error("Invalid character in paragraph");
-            run.style.family = r.attribute("family").as_string("Arial");
-            if (run.style.family.size() > 256)
-                throw std::runtime_error("Font family too long");
-            run.style.themeFont = readThemeFont(r, run.style.family);
-            run.style.size = number(r, "size", 12, 1, 200);
-            if (auto baseline = whole<unsigned>(r, "baseline", 2))
-                run.style.baseline = static_cast<TextBaseline>(*baseline);
-            run.style.spacing = number(r, "spacing", 0, -1584, 1584);
-            run.style.bold = boolean(r, "bold");
-            run.style.italic = boolean(r, "italic");
-            run.style.underline = boolean(r, "underline");
-            if (const auto drawn = underlineStyleAttribute(r)) {
-                if (!run.style.underline)
-                    throw std::runtime_error("An underline style needs an underline");
-                run.style.underlineStyle = *drawn;
-            }
-            run.style.strike = boolean(r, "strike");
-            run.style.caps = boolean(r, "caps");
-            run.style.smallCaps = boolean(r, "smallCaps");
-            run.style.highlight =
-                static_cast<std::uint32_t>(number(r, "highlight", 0, 0, 4294967295.0));
-            run.style.color =
-                static_cast<std::uint32_t>(number(r, "color", 0xff202631, 0, 4294967295.0));
-            if (r.attribute("theme"))
-                run.style.theme =
-                    parseThemeColorText(r.attribute("theme").value(), run.style.color);
-            if (note)
-                run = Run::fromNote({identifier(r, "id"), boolean(r, "endnote")}, run.style);
-            if (equation) {
-                try {
-                    run = Run::fromEquation({utf16(r.attribute("linear").value()), boolean(r, "display")}, run.style);
-                } catch (const std::invalid_argument &error) {
-                    throw std::runtime_error(std::string("Invalid equation: ") + error.what());
-                }
-            }
-            if (image) {
-                InlineImage value{identifier(r, "resource"), number(r, "width", 0, 0, 2880),
-                                  number(r, "height", 0, 0, 2880), r.attribute("description").value()};
-                const char *placement[] = {"floatH", "floatV", "floatX", "floatY", "wrap", "behindText",
-                    "distT", "distB", "distL", "distR", "zOrder", "overlap", "inCell", "locked"};
-                bool any = false, all = true;
-                for (auto key : placement) {
-                    any = any || bool(r.attribute(key));
-                    all = all && bool(r.attribute(key));
-                }
-                if (any && (!v23 || !all))
-                    throw std::runtime_error("Incomplete floating image placement");
-                if (any) {
-                    FloatingImage f;
-                    f.horizontal = static_cast<ImageHorizontalOrigin>(*whole<unsigned>(r, "floatH", 2));
-                    f.vertical = static_cast<ImageVerticalOrigin>(*whole<unsigned>(r, "floatV", 2));
-                    f.x = number(r, "floatX", 0, -2880, 2880);
-                    f.y = number(r, "floatY", 0, -2880, 2880);
-                    f.wrap = static_cast<ImageWrap>(*whole<unsigned>(r, "wrap", 2));
-                    f.behindText = boolean(r, "behindText");
-                    f.distanceTop = number(r, "distT", 0, 0, 2880);
-                    f.distanceBottom = number(r, "distB", 0, 0, 2880);
-                    f.distanceLeft = number(r, "distL", 0, 0, 2880);
-                    f.distanceRight = number(r, "distR", 0, 0, 2880);
-                    f.relativeHeight = *whole<std::uint32_t>(r, "zOrder", UINT32_MAX);
-                    f.allowOverlap = boolean(r, "overlap");
-                    f.layoutInCell = boolean(r, "inCell");
-                    f.locked = boolean(r, "locked");
-                    value.floating = f;
-                }
-                run = Run::fromImage(std::move(value), run.style);
-            }
-            if (v6 && r.attribute("direct"))
-                run.direct = mask(r, v21 ? AllCharacterFields : v18 ? 0x3ff : v17 ? 0x1ff : 0xff);
-            if (r.attribute("link")) {
-                run.link = r.attribute("link").value();
-                validateLink(run.link);
-            }
-            if (r.attribute("ins"))
-                run.inserted = identifier(r, "ins");
-            if (r.attribute("del"))
-                run.deleted = identifier(r, "del");
-            if (v7 && r.attribute("cstyle")) {
-                run.characterStyle = r.attribute("cstyle").value();
-                if (run.characterStyle.empty())
-                    throw std::runtime_error("Empty character style reference");
-            }
-            paragraph.runs.push_back(std::move(run));
-        }
-        if (paragraph.runs.empty())
-            paragraph.runs.push_back({u"", {}});
-        document.paragraphs.push_back(std::move(paragraph));
+        document.paragraphs.push_back(readParagraph(p));
     }
     if (!sectionBands.empty())
         throw std::runtime_error("Section headers without their section");

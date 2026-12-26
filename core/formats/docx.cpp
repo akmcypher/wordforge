@@ -1524,7 +1524,14 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     auto &warnings = result.warnings;
     bool sourceSafeToExport = true;
     bool opaqueContent = false;
+    // Headers and footers are read from their own part and never make the document opaque.
+    const std::string *bandPath = nullptr;
+    const PageStyle *bandSheet = nullptr;
     auto opaqueWarning = [&](const std::string &message) {
+        if (bandPath) {
+            warn(warnings, "Some pictures in headers and footers are simplified or omitted.");
+            return;
+        }
         opaqueContent = true;
         warn(warnings, message);
     };
@@ -1896,6 +1903,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // Inline and supported explicitly positioned pictures: PNG directly, other formats through
     // the converter. Sizes come from the drawing's extent and are fitted to the page later.
     std::size_t pictureBytes = 0;
+    std::map<std::string, std::uint64_t> bandPictures; // by target: every section shares its logo
     auto readPicture = [&](pugi::xml_node drawing,
                            const CharacterStyle &style) -> std::optional<Run> {
         auto frame = childIn(drawing, "inline", placementNs);
@@ -1909,6 +1917,32 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 const auto pos = childIn(frame, tag, placementNs);
                 const auto relative = std::string(pos.attribute("relativeFrom").value());
                 const auto node = childIn(pos, "posOffset", placementNs);
+                // In headers and footers, where logos are often aligned, an alignment to the
+                // page or its margins is worked out here.
+                if (const auto align = std::string(childIn(pos, "align", placementNs).text().get());
+                    bandSheet && !align.empty()) {
+                    const bool across = tag == std::string_view("positionH");
+                    const auto &sheet = *bandSheet;
+                    const bool wholePage = relative == "page";
+                    if (!wholePage && relative != "margin" && !(across && relative == "column")) {
+                        supported = false;
+                        return;
+                    }
+                    const auto extent = childIn(frame, "extent", placementNs);
+                    const double size = extent.attribute(across ? "cx" : "cy").as_double() / 12700;
+                    const double room = wholePage ? (across ? sheet.width : sheet.height)
+                                                  : (across ? sheet.contentWidth() : sheet.contentHeight());
+                    if (align != "left" && align != "right" && align != "center" && align != "top" &&
+                        align != "bottom") {
+                        supported = false;
+                        return;
+                    }
+                    origin = static_cast<std::remove_reference_t<decltype(origin)>>(wholePage ? 0 : 1);
+                    value = align == "left" || align == "top" ? 0
+                            : align == "center"               ? (room - size) / 2
+                                                              : room - size;
+                    return;
+                }
                 if (!pos || !node || childIn(pos, "align", placementNs) ||
                     (relative != "page" && relative != "margin" && relative != third)) {
                     supported = false;
@@ -2001,7 +2035,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             opaqueWarning("A drawing that is not a picture was omitted.");
             return std::nullopt;
         }
-        const auto target = relationship(parts, main, "image", embed);
+        const auto target = relationship(parts, bandPath ? *bandPath : main, "image", embed);
         if (target.empty() || !parts.contains(target)) {
             warn(warnings, "A picture whose data is missing was omitted.");
             return std::nullopt;
@@ -2035,6 +2069,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             warn(warnings, "A picture larger than the preview limits was omitted.");
             return std::nullopt;
         }
+        const auto shared = bandPath ? bandPictures.find(target) : bandPictures.end();
+        if (shared != bandPictures.end())
+            pictureBytes -= resource->png.size(); // counted already
         if (resource->png.size() > 64 * 1024 * 1024 - pictureBytes) {
             warn(warnings, "Pictures beyond the 64 MiB document limit were omitted.");
             return std::nullopt;
@@ -2057,8 +2094,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         for (auto &ch : description)
             if (static_cast<unsigned char>(ch) < 32)
                 ch = ' ';
-        const auto id = document.allocateId();
-        document.images[id] = std::move(resource);
+        const auto id = shared != bandPictures.end() ? shared->second : document.allocateId();
+        if (shared == bandPictures.end())
+            document.images[id] = std::move(resource);
+        if (bandPath)
+            bandPictures.emplace(target, id);
         return Run::fromImage(
             {id, std::max(1.0, width * scale), std::max(1.0, height * scale), description, placement}, style);
     };
@@ -2075,6 +2115,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             // distance is the same.
             page.marginTop = std::abs(twips(attr(margin, "top")) / 20);
             page.marginBottom = std::abs(twips(attr(margin, "bottom")) / 20);
+            page.fixedTop = twips(attr(margin, "top")) < 0;
+            page.fixedBottom = twips(attr(margin, "bottom")) < 0;
             page.marginLeft = twips(attr(margin, "left")) / 20;
             page.marginRight = twips(attr(margin, "right")) / 20;
             for (const auto &[name, distance] : {std::pair{"header", &page.headerDistance},
@@ -3140,9 +3182,184 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     document.paragraphs.push_back(emptyParagraph(cell));
             }
     };
-    // Headers and footers: the default one of each, as left/centre/right text split at
-    // tabs, with PAGE and NUMPAGES fields kept. Everything else is simplified with a warning.
-    auto readBand = [&](const std::string &id, bool header) {
+    // A header's or footer's paragraphs with their formatting, pictures and page numbers.
+    auto readBandContent = [&](pugi::xml_node root) {
+        auto content = std::make_shared<BandContent>();
+        bool shown = false; // more than blank lines
+        bool framed = false; // the last paragraph is in a frame, beside the one after it
+        std::function<void(pugi::xml_node)> readBlocks = [&](pugi::xml_node parent) {
+            for (auto block : parent.children()) {
+                if (block.type() != pugi::node_element || content->paragraphs.size() >= 200)
+                    continue;
+                if (is(block, "tbl") || is(block, "tr") || is(block, "tc") || is(block, "sdt") ||
+                    is(block, "sdtContent")) {
+                    if (is(block, "tbl"))
+                        warn(warnings, "Tables in headers and footers are shown as lines of text.");
+                    readBlocks(block);
+                    continue;
+                }
+                if (!is(block, "p"))
+                    continue;
+                Paragraph paragraph = defaultParagraph;
+                paragraph.id = paragraph.revision = 0;
+                paragraph.runs.clear();
+                auto base = defaultRun;
+                const auto properties = child(block, "pPr");
+                auto styleId = val(child(properties, "pStyle"));
+                std::set<std::string> seen;
+                applyStyle(styleId.empty() ? defaultStyle : styleId, paragraph, base, seen);
+                // Word's page number gallery puts the number in a frame, on the line of the
+                // paragraph after it, which is usually blank.
+                const auto frame = child(properties, "framePr");
+                const auto frameAlign = attr(frame, "xAlign");
+                const bool simpleFrame = frame && attr(frame, "dropCap").empty() &&
+                                         (frameAlign == "left" || frameAlign == "center" ||
+                                          frameAlign == "right");
+                if (simpleFrame) // read; nothing else needs the part
+                    pugi::xml_node(properties).remove_child(frame);
+                paragraphProperties(properties, paragraph, warnings);
+                if (simpleFrame)
+                    paragraph.alignment = frameAlign == "center" ? Alignment::Center
+                                          : frameAlign == "right" ? Alignment::Right
+                                                                  : Alignment::Left;
+                paragraph.style = "Normal";
+                paragraph.direct = AllParagraphFields;
+                paragraph.list = ListKind::None;
+                paragraph.listId = 0;
+                paragraph.listLevel = 0;
+                paragraph.pageBreakBefore = paragraph.keepWithNext = paragraph.keepLines = false;
+                paragraph.indentLeft = std::clamp(paragraph.indentLeft, 0.0, 360.0);
+                paragraph.indentRight = std::clamp(paragraph.indentRight, 0.0, 360.0);
+                paragraph.indentFirstLine =
+                    std::clamp(paragraph.indentFirstLine, -paragraph.indentLeft, 360.0);
+                const auto add = [&](std::u16string text, const CharacterStyle &style) {
+                    for (auto &c : text)
+                        if ((c < 0x20 && c != u'\t') || c == 0x7f || c == 0xfffc)
+                            c = u' ';
+                    shown = shown || text.find_first_not_of(u" \t") != std::u16string::npos;
+                    if (text.empty())
+                        return;
+                    if (!paragraph.runs.empty() && !paragraph.runs.back().atom() &&
+                        paragraph.runs.back().style == style)
+                        paragraph.runs.back().appendText(text);
+                    else
+                        paragraph.runs.push_back(Run(text, style)),
+                            paragraph.runs.back().direct = AllCharacterFields;
+                };
+                int fieldState = 0;       // 0 outside a complex field, 1 in its code, 2 in its result
+                bool numberField = false; // its result is a page number, written as a token
+                std::string instruction;
+                CharacterStyle fieldStyle;
+                const auto number = [&](const std::string &code, const CharacterStyle &style) {
+                    std::istringstream words(code);
+                    std::string word;
+                    words >> word;
+                    if (word != "PAGE" && word != "NUMPAGES")
+                        return false;
+                    add(word == "PAGE" ? u"{PAGE}" : u"{NUMPAGES}", style);
+                    return true;
+                };
+                std::function<void(pugi::xml_node)> readInline = [&](pugi::xml_node node) {
+                    for (auto item : node.children()) {
+                        if (item.type() != pugi::node_element)
+                            continue;
+                        if (is(item, "hyperlink") || is(item, "smartTag") || is(item, "sdt") ||
+                            is(item, "sdtContent") || is(item, "ins")) {
+                            readInline(item);
+                            continue;
+                        }
+                        const bool simple = is(item, "fldSimple");
+                        if (!simple && !is(item, "r"))
+                            continue;
+                        auto style = base;
+                        const auto run = simple ? child(item, "r") : item;
+                        const auto runFormat = child(run, "rPr");
+                        std::set<std::string> known;
+                        auto ignored = paragraph; // a character style has no paragraph formatting
+                        applyStyle(val(child(runFormat, "rStyle")), ignored, style, known);
+                        runProperties(runFormat, style, warnings);
+                        if (simple) {
+                            if (!number(attr(item, "instr"), style))
+                                readInline(item);
+                            continue;
+                        }
+                        for (auto part : run.children()) {
+                            if (is(part, "fldChar")) {
+                                const auto type = attr(part, "fldCharType");
+                                if (type == "begin") {
+                                    fieldState = 1;
+                                    instruction.clear();
+                                    fieldStyle = style;
+                                } else if (type == "separate") {
+                                    fieldState = 2;
+                                    numberField = number(instruction, fieldStyle);
+                                } else if (type == "end") {
+                                    if (fieldState == 1)
+                                        number(instruction, fieldStyle);
+                                    fieldState = 0;
+                                    numberField = false;
+                                }
+                            } else if (is(part, "instrText")) {
+                                if (fieldState == 1)
+                                    instruction += part.text().get();
+                            } else if (fieldState == 1 || (fieldState == 2 && numberField))
+                                continue;
+                            else if (is(part, "t"))
+                                add(utf16(part.text().get()), style);
+                            else if (is(part, "tab") || is(part, "ptab"))
+                                add(u"\t", style);
+                            else if (is(part, "noBreakHyphen"))
+                                add(u"\u2011", style);
+                            else if (is(part, "br") || is(part, "cr")) {
+                                // The rest goes on in a paragraph of its own, without a gap.
+                                auto rest = paragraph;
+                                rest.runs.clear();
+                                rest.spaceBefore = 0;
+                                rest.indentFirstLine = 0;
+                                if (paragraph.runs.empty())
+                                    paragraph.runs.push_back(Run(u"", style));
+                                paragraph.spaceAfter = 0;
+                                content->paragraphs.push_back(std::move(paragraph));
+                                paragraph = std::move(rest);
+                            } else if (is(part, "drawing")) {
+                                if (auto picture = readPicture(part, style)) {
+                                    picture->direct = AllCharacterFields;
+                                    paragraph.runs.push_back(std::move(*picture));
+                                    shown = true;
+                                }
+                            } else if (is(part, "pict") || is(part, "object") ||
+                                       local(part.name()) == "AlternateContent")
+                                opaqueWarning("");
+                        }
+                    }
+                };
+                const double spaceAfter = paragraph.spaceAfter;
+                readInline(block);
+                paragraph.spaceAfter = spaceAfter;
+                if (paragraph.runs.empty()) {
+                    runProperties(child(properties, "rPr"), base, warnings);
+                    paragraph.runs.push_back(Run(u"", base));
+                }
+                for (auto &run : paragraph.runs)
+                    run.direct = AllCharacterFields;
+                const bool blank = paragraph.runs.size() == 1 && !paragraph.runs[0].atom() &&
+                                   paragraph.runs[0].text().empty();
+                if (framed && !simpleFrame && blank) {
+                    framed = false;
+                    continue; // the frame's text is shown on this blank line
+                }
+                if (framed)
+                    warn(warnings, "Framed text in headers and footers is shown on a line of its own.");
+                framed = simpleFrame;
+                content->paragraphs.push_back(std::move(paragraph));
+            }
+        };
+        readBlocks(root);
+        return shown ? std::shared_ptr<const BandContent>(std::move(content)) : nullptr;
+    };
+    // Headers and footers: what they show, and beside it their text as left, centre and right
+    // parts split at tabs, for editing as plain text.
+    auto readBand = [&](const std::string &id, bool header, const PageStyle &sheet) {
         PageBand band;
         const auto path = relationship(parts, main, header ? "header" : "footer", id);
         if (path.empty() || !parts.contains(path)) {
@@ -3152,7 +3369,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         auto part = xml(parts.at(path));
         std::vector<std::u16string> segments{u""};
         std::optional<Alignment> alignment;
-        bool joined = false, omitted = false, skipResult = false;
+        bool skipResult = false;
         std::string instruction;
         int fieldState = 0; // 0 outside a complex field, 1 in its code, 2 in its result
         auto field = [&](const std::string &code) {
@@ -3180,8 +3397,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         walk(item);
                         if (segments.size() == count && segments.back().size() == size + 2)
                             segments.back().resize(size);
-                        else
-                            joined = true;
                     } else {
                         const auto jc = val(child(child(item, "pPr"), "jc"));
                         alignment = jc == "center"                 ? Alignment::Center
@@ -3217,17 +3432,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 } else if (is(item, "r") || is(item, "hyperlink") || is(item, "smartTag") ||
                            is(item, "sdt") || is(item, "sdtContent") || is(item, "ins")) {
                     walk(item);
-                } else if (is(item, "drawing") || is(item, "pict") || is(item, "tbl") ||
-                           is(item, "object")) {
-                    omitted = true;
+                } else if (is(item, "tbl") || is(item, "tr") || is(item, "tc")) {
+                    walk(item);
                 }
             }
         };
         walk(part.document_element());
-        if (joined)
-            warn(warnings, "Header and footer paragraphs are joined into one line.");
-        if (omitted)
-            warn(warnings, "Pictures and tables in headers and footers are omitted.");
         for (auto &segment : segments) {
             for (auto &c : segment)
                 if (c < 0x20 || c == 0x7f || c == 0xfffc)
@@ -3252,6 +3462,13 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         for (auto *text : {&band.left, &band.center, &band.right})
             if (text->find_first_not_of(u' ') == std::u16string::npos)
                 text->clear();
+        bandPath = &path;
+        bandSheet = &sheet;
+        band.content = readBandContent(part.document_element());
+        bandPath = nullptr;
+        bandSheet = nullptr;
+        if (!band.content)
+            band = {};
         return band;
     };
     // Headers and footers of every section in order: a section goes on with the ones of the
@@ -3260,7 +3477,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         PageStyle bands;
         std::vector<PageStyle> sections;
         std::map<std::string, PageBand> parts; // by relationship, as sections share them
-        for (const auto &section : sectionNodes) {
+        for (std::size_t n = 0; n < sectionNodes.size(); ++n) {
+            const auto &section = sectionNodes[n];
+            const auto &sheet = n < breakParagraphs.size()
+                                    ? document.paragraphs[breakParagraphs[n]].sectionBreak->page
+                                    : document.page;
             const auto titlePage = child(section, "titlePg");
             bands.differentFirstPage = titlePage && enabled(titlePage);
             for (auto reference : section.children()) {
@@ -3271,7 +3492,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 const auto id = attrIn(reference, "id", relationshipsNs);
                 auto [found, first] = parts.try_emplace(id + (header ? " h" : " f"));
                 if (first)
-                    found->second = readBand(id, header);
+                    found->second = readBand(id, header, sheet);
                 (type == "even"    ? (header ? bands.evenHeader : bands.evenFooter)
                  : type == "first" ? (header ? bands.firstHeader : bands.firstFooter)
                                    : (header ? bands.header : bands.footer)) = found->second;
@@ -3348,6 +3569,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             document.page.pageNumberFormat = page.pageNumberFormat;
             document.page.headerDistance = page.headerDistance;
             document.page.footerDistance = page.footerDistance;
+            document.page.fixedTop = page.fixedTop;
+            document.page.fixedBottom = page.fixedBottom;
             sectionNodes.push_back(node);
             sectionStarts.push_back(val(child(node, "type")));
             continue;
@@ -4166,6 +4389,178 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
     // final section creates), how it starts, size, margins, columns and first-page setting.
     bool previousContinuous = false; // how the section being written starts
     bool wroteSection = false;
+    // A picture in run `r`; `ids` collects the images its part has to name.
+    const auto writeDrawing = [&](pugi::xml_node r, const InlineImage &value,
+                                  std::set<std::uint64_t> &ids) {
+        const auto *image = &value;
+        ids.insert(image->resourceId);
+        const auto width =
+            static_cast<unsigned long long>(std::llround(image->width * 12700));
+        const auto height =
+            static_cast<unsigned long long>(std::llround(image->height * 12700));
+        const auto name = "Picture " + std::to_string(++drawingId);
+        auto inlinePicture = element(r, "drawing").append_child(image->floating ? "wp:anchor" : "wp:inline");
+        const auto emu = [](double points) { return static_cast<long long>(std::llround(points * 12700)); };
+        if (const auto &f = image->floating) {
+            inlinePicture.append_attribute("distT") = emu(f->distanceTop);
+            inlinePicture.append_attribute("distB") = emu(f->distanceBottom);
+            inlinePicture.append_attribute("distL") = emu(f->distanceLeft);
+            inlinePicture.append_attribute("distR") = emu(f->distanceRight);
+            inlinePicture.append_attribute("simplePos") = "0";
+            inlinePicture.append_attribute("relativeHeight") = f->relativeHeight;
+            inlinePicture.append_attribute("behindDoc") = f->behindText;
+            inlinePicture.append_attribute("locked") = f->locked;
+            inlinePicture.append_attribute("layoutInCell") = f->layoutInCell;
+            inlinePicture.append_attribute("allowOverlap") = f->allowOverlap;
+            auto simple = inlinePicture.append_child("wp:simplePos");
+            simple.append_attribute("x") = 0;
+            simple.append_attribute("y") = 0;
+            const char *horizontal[] = {"page", "margin", "column"};
+            const char *vertical[] = {"page", "margin", "paragraph"};
+            auto h = inlinePicture.append_child("wp:positionH");
+            h.append_attribute("relativeFrom") = horizontal[static_cast<unsigned>(f->horizontal)];
+            h.append_child("wp:posOffset").text() = emu(f->x);
+            auto v = inlinePicture.append_child("wp:positionV");
+            v.append_attribute("relativeFrom") = vertical[static_cast<unsigned>(f->vertical)];
+            v.append_child("wp:posOffset").text() = emu(f->y);
+        } else
+            for (const auto *side : {"distT", "distB", "distL", "distR"})
+                inlinePicture.append_attribute(side) = 0;
+        auto extent = inlinePicture.append_child("wp:extent");
+        extent.append_attribute("cx") = width;
+        extent.append_attribute("cy") = height;
+        if (const auto &f = image->floating) {
+            auto wrap = inlinePicture.append_child(f->wrap == ImageWrap::None ? "wp:wrapNone" :
+                f->wrap == ImageWrap::TopBottom ? "wp:wrapTopAndBottom" : "wp:wrapSquare");
+            if (f->wrap == ImageWrap::Square) wrap.append_attribute("wrapText") = "bothSides";
+        }
+        auto properties = inlinePicture.append_child("wp:docPr");
+        properties.append_attribute("id") = drawingId;
+        properties.append_attribute("name") = name.c_str();
+        properties.append_attribute("descr") = image->description.c_str();
+        auto locks = inlinePicture.append_child("wp:cNvGraphicFramePr")
+                         .append_child("a:graphicFrameLocks");
+        locks.append_attribute("noChangeAspect") = 1;
+        auto data = inlinePicture.append_child("a:graphic").append_child("a:graphicData");
+        data.append_attribute("uri") =
+            "http://schemas.openxmlformats.org/drawingml/2006/picture";
+        auto picture = data.append_child("pic:pic");
+        auto nonVisual = picture.append_child("pic:nvPicPr");
+        auto pictureProperties = nonVisual.append_child("pic:cNvPr");
+        pictureProperties.append_attribute("id") = drawingId;
+        pictureProperties.append_attribute("name") = name.c_str();
+        pictureProperties.append_attribute("descr") = image->description.c_str();
+        nonVisual.append_child("pic:cNvPicPr");
+        auto fill = picture.append_child("pic:blipFill");
+        fill.append_child("a:blip").append_attribute("r:embed") =
+            ("image" + std::to_string(image->resourceId)).c_str();
+        fill.append_child("a:stretch").append_child("a:fillRect");
+        auto shape = picture.append_child("pic:spPr");
+        auto transform = shape.append_child("a:xfrm");
+        auto offset = transform.append_child("a:off");
+        offset.append_attribute("x") = 0;
+        offset.append_attribute("y") = 0;
+        auto dimensions = transform.append_child("a:ext");
+        dimensions.append_attribute("cx") = width;
+        dimensions.append_attribute("cy") = height;
+        auto geometry = shape.append_child("a:prstGeom");
+        geometry.append_attribute("prst") = "rect";
+        geometry.append_child("a:avLst");
+    };
+    // A header or footer as formatted paragraphs, every property written out.
+    const auto contentPart = [&](bool header, const BandContent &content,
+                                 std::set<std::uint64_t> &ids) {
+        pugi::xml_document part;
+        auto root = part.append_child(header ? "w:hdr" : "w:ftr");
+        for (const auto &[name, uri] :
+             {std::pair{"xmlns:w", wordNs},
+              {"xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"},
+              {"xmlns:wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"},
+              {"xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main"},
+              {"xmlns:pic", "http://schemas.openxmlformats.org/drawingml/2006/picture"}})
+            root.append_attribute(name) = uri;
+        const auto normal = resolveStyle(document.styles, "Normal");
+        const auto flag = [](bool on) { return std::string(on ? "1" : "0"); };
+        for (const auto &paragraph : content.paragraphs) {
+            auto p = element(root, "p");
+            auto ppr = element(p, "pPr");
+            property(ppr, "keepNext", flag(false));
+            property(ppr, "keepLines", flag(false));
+            property(ppr, "widowControl", flag(paragraph.widowControl));
+            auto spacing = pugi::xml_node();
+            writeTabs(ppr, paragraph.tabs, normal.paragraph.tabs);
+            spacing = element(ppr, "spacing");
+            set(spacing, "before", paragraph.spaceBefore * 20);
+            set(spacing, "after", paragraph.spaceAfter * 20);
+            writeLine(spacing, paragraph);
+            writeIndent(element(ppr, "ind"), paragraph);
+            property(ppr, "contextualSpacing", flag(paragraph.contextualSpacing));
+            property(ppr, "jc", jcValue(paragraph.alignment));
+            const auto format = [&](pugi::xml_node rpr, const CharacterStyle &style) {
+                writeFonts(rpr, style.family, style.themeFont);
+                for (const auto &[name, on] :
+                     {std::pair{"b", style.bold}, {"bCs", style.bold}, {"i", style.italic},
+                      {"iCs", style.italic}, {"caps", style.caps}, {"smallCaps", style.smallCaps},
+                      {"strike", style.strike}})
+                    property(rpr, name, flag(on));
+                writeColor(rpr, style.color, activeTheme(style.theme, style.color), true);
+                property(rpr, "spacing", style.spacing * 20);
+                property(rpr, "sz", style.size * 2);
+                property(rpr, "szCs", style.size * 2);
+                if (!style.highlight)
+                    property(rpr, "highlight", std::string("none"));
+                property(rpr, "u", underlineName(style.underline, style.underlineStyle));
+                if (style.highlight) {
+                    auto shading = element(rpr, "shd");
+                    set(shading, "val", std::string("clear"));
+                    set(shading, "fill", hex(style.highlight));
+                }
+                property(rpr, "vertAlign", baselineName(style.baseline));
+            };
+            format(element(ppr, "rPr"), paragraph.runs.back().style);
+            for (const auto &run : paragraph.runs) {
+                const auto newRun = [&](pugi::xml_node parent) {
+                    auto r = element(parent, "r");
+                    format(element(r, "rPr"), run.style);
+                    return r;
+                };
+                if (const auto *image = run.image()) {
+                    writeDrawing(newRun(p), *image, ids);
+                    continue;
+                }
+                const auto &value = run.text();
+                for (std::size_t at = 0; at < value.size();) {
+                    const auto next = std::min({value.find(u'\t', at), value.find(u"{PAGE}", at),
+                                                value.find(u"{NUMPAGES}", at), value.size()});
+                    if (next > at) {
+                        auto t = element(newRun(p), "t");
+                        t.append_attribute("xml:space") = "preserve";
+                        t.text().set(utf8(value.substr(at, next - at)).c_str());
+                    }
+                    at = next;
+                    if (at == value.size())
+                        break;
+                    if (value[at] == u'\t') {
+                        element(newRun(p), "tab");
+                        ++at;
+                        continue;
+                    }
+                    const bool page = value.compare(at, 6, u"{PAGE}") == 0;
+                    // Not fldSimple: Word drops its formatting when it updates the number.
+                    set(element(newRun(p), "fldChar"), "fldCharType", std::string("begin"));
+                    auto code = element(newRun(p), "instrText");
+                    code.append_attribute("xml:space") = "preserve";
+                    code.text().set(page ? " PAGE " : " NUMPAGES ");
+                    set(element(newRun(p), "fldChar"), "fldCharType", std::string("separate"));
+                    element(newRun(p), "t").text().set("1");
+                    set(element(newRun(p), "fldChar"), "fldCharType", std::string("end"));
+                    at += page ? 6 : 10;
+                }
+            }
+        }
+        return saved(part);
+    };
+    std::map<std::string, std::set<std::uint64_t>> bandImages; // by part name
     std::vector<std::pair<std::string, std::string>> bandParts; // name, XML
     // Sections with their own headers and footers name a part of their own for each kind;
     // otherwise every section names the document's.
@@ -4194,7 +4589,9 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 if (ownBands || bandParts.empty() ||
                     std::none_of(bandParts.begin(), bandParts.end(),
                                  [&](const auto &written) { return written.first == part; }))
-                    bandParts.emplace_back(part, bandPart(header, band, page.contentWidth()));
+                    bandParts.emplace_back(part, band.content
+                                                     ? contentPart(header, *band.content, bandImages[part])
+                                                     : bandPart(header, band, page.contentWidth()));
             };
             reference(true, "default", "", page.header);
             reference(false, "default", "", page.footer);
@@ -4215,8 +4612,8 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         if (page.width > page.height)
             set(size, "orient", std::string("landscape"));
         auto margin = element(section, "pgMar");
-        set(margin, "top", page.marginTop * 20);
-        set(margin, "bottom", page.marginBottom * 20);
+        set(margin, "top", page.marginTop * (page.fixedTop ? -20 : 20));
+        set(margin, "bottom", page.marginBottom * (page.fixedBottom ? -20 : 20));
         set(margin, "left", page.marginLeft * 20);
         set(margin, "right", page.marginRight * 20);
         // Centred in the margin by default: half a 10 pt line above its middle.
@@ -4618,79 +5015,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 set(shading, "fill", hex(run.style.highlight));
             }
             if (const auto *image = run.image()) {
-                imageIds.insert(image->resourceId);
-                const auto width =
-                    static_cast<unsigned long long>(std::llround(image->width * 12700));
-                const auto height =
-                    static_cast<unsigned long long>(std::llround(image->height * 12700));
-                const auto name = "Picture " + std::to_string(++drawingId);
-                auto inlinePicture = element(r, "drawing").append_child(image->floating ? "wp:anchor" : "wp:inline");
-                const auto emu = [](double points) { return static_cast<long long>(std::llround(points * 12700)); };
-                if (const auto &f = image->floating) {
-                    inlinePicture.append_attribute("distT") = emu(f->distanceTop);
-                    inlinePicture.append_attribute("distB") = emu(f->distanceBottom);
-                    inlinePicture.append_attribute("distL") = emu(f->distanceLeft);
-                    inlinePicture.append_attribute("distR") = emu(f->distanceRight);
-                    inlinePicture.append_attribute("simplePos") = "0";
-                    inlinePicture.append_attribute("relativeHeight") = f->relativeHeight;
-                    inlinePicture.append_attribute("behindDoc") = f->behindText;
-                    inlinePicture.append_attribute("locked") = f->locked;
-                    inlinePicture.append_attribute("layoutInCell") = f->layoutInCell;
-                    inlinePicture.append_attribute("allowOverlap") = f->allowOverlap;
-                    auto simple = inlinePicture.append_child("wp:simplePos");
-                    simple.append_attribute("x") = 0;
-                    simple.append_attribute("y") = 0;
-                    const char *horizontal[] = {"page", "margin", "column"};
-                    const char *vertical[] = {"page", "margin", "paragraph"};
-                    auto h = inlinePicture.append_child("wp:positionH");
-                    h.append_attribute("relativeFrom") = horizontal[static_cast<unsigned>(f->horizontal)];
-                    h.append_child("wp:posOffset").text() = emu(f->x);
-                    auto v = inlinePicture.append_child("wp:positionV");
-                    v.append_attribute("relativeFrom") = vertical[static_cast<unsigned>(f->vertical)];
-                    v.append_child("wp:posOffset").text() = emu(f->y);
-                } else
-                    for (const auto *side : {"distT", "distB", "distL", "distR"})
-                        inlinePicture.append_attribute(side) = 0;
-                auto extent = inlinePicture.append_child("wp:extent");
-                extent.append_attribute("cx") = width;
-                extent.append_attribute("cy") = height;
-                if (const auto &f = image->floating) {
-                    auto wrap = inlinePicture.append_child(f->wrap == ImageWrap::None ? "wp:wrapNone" :
-                        f->wrap == ImageWrap::TopBottom ? "wp:wrapTopAndBottom" : "wp:wrapSquare");
-                    if (f->wrap == ImageWrap::Square) wrap.append_attribute("wrapText") = "bothSides";
-                }
-                auto properties = inlinePicture.append_child("wp:docPr");
-                properties.append_attribute("id") = drawingId;
-                properties.append_attribute("name") = name.c_str();
-                properties.append_attribute("descr") = image->description.c_str();
-                auto locks = inlinePicture.append_child("wp:cNvGraphicFramePr")
-                                 .append_child("a:graphicFrameLocks");
-                locks.append_attribute("noChangeAspect") = 1;
-                auto data = inlinePicture.append_child("a:graphic").append_child("a:graphicData");
-                data.append_attribute("uri") =
-                    "http://schemas.openxmlformats.org/drawingml/2006/picture";
-                auto picture = data.append_child("pic:pic");
-                auto nonVisual = picture.append_child("pic:nvPicPr");
-                auto pictureProperties = nonVisual.append_child("pic:cNvPr");
-                pictureProperties.append_attribute("id") = drawingId;
-                pictureProperties.append_attribute("name") = name.c_str();
-                pictureProperties.append_attribute("descr") = image->description.c_str();
-                nonVisual.append_child("pic:cNvPicPr");
-                auto fill = picture.append_child("pic:blipFill");
-                fill.append_child("a:blip").append_attribute("r:embed") =
-                    ("image" + std::to_string(image->resourceId)).c_str();
-                fill.append_child("a:stretch").append_child("a:fillRect");
-                auto shape = picture.append_child("pic:spPr");
-                auto transform = shape.append_child("a:xfrm");
-                auto offset = transform.append_child("a:off");
-                offset.append_attribute("x") = 0;
-                offset.append_attribute("y") = 0;
-                auto dimensions = transform.append_child("a:ext");
-                dimensions.append_attribute("cx") = width;
-                dimensions.append_attribute("cy") = height;
-                auto geometry = shape.append_child("a:prstGeom");
-                geometry.append_attribute("prst") = "rect";
-                geometry.append_child("a:avLst");
+                writeDrawing(r, *image, imageIds);
                 continue;
             }
             if (const auto *note = run.note()) {
@@ -4902,17 +5227,37 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         }
         parts["word/_rels/document.xml.rels"] = saved(relationships);
     }
-    if (!imageIds.empty()) {
+    // Each header or footer names its own pictures; their data is stored once.
+    auto storedImages = imageIds;
+    for (const auto &[part, ids] : bandImages) {
+        if (ids.empty())
+            continue;
+        storedImages.insert(ids.begin(), ids.end());
+        pugi::xml_document relationships;
+        auto root = relationships.append_child("Relationships");
+        root.append_attribute("xmlns") = relNs;
+        for (const auto id : ids) {
+            auto relation = root.append_child("Relationship");
+            relation.append_attribute("Id") = ("image" + std::to_string(id)).c_str();
+            relation.append_attribute("Type") =
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+            relation.append_attribute("Target") = ("media/image" + std::to_string(id) + ".png").c_str();
+        }
+        parts["word/_rels/" + part + ".xml.rels"] = saved(relationships);
+    }
+    if (!storedImages.empty()) {
         pugi::xml_document types, relationships;
         types.load_string(parts.at("[Content_Types].xml").c_str());
         auto png = types.document_element().append_child("Default");
         png.append_attribute("Extension") = "png";
         png.append_attribute("ContentType") = "image/png";
         relationships.load_string(parts.at("word/_rels/document.xml.rels").c_str());
-        for (const auto id : imageIds) {
+        for (const auto id : storedImages) {
             const auto &resource = document.images.at(id);
             const auto filename = "image" + std::to_string(id) + ".png";
             parts.emplace("word/media/" + filename, resource->png);
+            if (!imageIds.contains(id))
+                continue; // only headers and footers name it
             auto relation = relationships.document_element().append_child("Relationship");
             relation.append_attribute("Id") = ("image" + std::to_string(id)).c_str();
             relation.append_attribute("Type") =

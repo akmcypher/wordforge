@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <gtest/gtest.h>
 #include <map>
 #include <sstream>
@@ -875,8 +876,13 @@ TEST(Docx, HeadersAndFootersRoundTripWithPageFields) {
     const auto imported = parseDocx(opc::write(parts));
     EXPECT_TRUE(imported.warnings.empty());
     const auto &page = imported.document.page; // geometry is rounded to twips
-    EXPECT_EQ(page.header, document.page.header);
-    EXPECT_EQ(page.footer, document.page.footer);
+    for (const auto &[read, written] : {std::pair{&page.header, &document.page.header},
+                                        {&page.footer, &document.page.footer}}) {
+        EXPECT_EQ(read->left, written->left);
+        EXPECT_EQ(read->center, written->center);
+        EXPECT_EQ(read->right, written->right);
+        EXPECT_TRUE(read->content); // Word files hold formatted ones
+    }
     EXPECT_TRUE(page.differentFirstPage);
 }
 TEST(Docx, ImportsWordHeadersAndFootersWithComplexFields) {
@@ -935,7 +941,8 @@ TEST(Docx, ImportsWordHeadersAndFootersWithComplexFields) {
     EXPECT_FALSE(warned("even-page"));
     EXPECT_FALSE(page.differentOddEven);
     EXPECT_TRUE(page.evenHeader.empty());
-    EXPECT_TRUE(warned("Pictures and tables in headers"));
+    EXPECT_TRUE(warned("Some pictures in headers and footers"));
+    EXPECT_FALSE(imported.document.docxSource); // the body can still be edited
     EXPECT_FALSE(warned("Section features"));
     EXPECT_NO_THROW(validateDocument(imported.document));
 }
@@ -1655,7 +1662,7 @@ TEST(SectionHeaders, EverySectionKeepsItsOwnThroughWordAndNativeFiles) {
     check(imported.document);
     check(parseDocx(serializeDocx(imported.document)).document);
     const auto native = serializeNative(imported.document);
-    EXPECT_NE(native.find("version=\"27\""), std::string::npos);
+    EXPECT_NE(native.find("version=\"28\""), std::string::npos);
     check(parseNative(native));
     // An unrelated edit leaves every section's headers alone.
     Editor e;
@@ -1663,6 +1670,122 @@ TEST(SectionHeaders, EverySectionKeepsItsOwnThroughWordAndNativeFiles) {
     e.selection = {{0, 1}, {0, 1}};
     e.replace(u" edited");
     check(parseDocx(serializeDocx(e.document)).document);
+}
+namespace {
+const PageBand &headerOf(const Document &document) { return document.page.header; }
+}
+TEST(FormattedHeaders, FormattingPicturesAndNumbersSurviveWordAndNativeFiles) {
+    auto word = sectionDocument();
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                           "fixtures/red-blue.png", std::ios::binary);
+    const std::string png((std::istreambuf_iterator<char>(file)), {});
+    ASSERT_FALSE(png.empty());
+    word["word/media/logo.png"] = png;
+    word["word/_rels/hB.xml.rels"] =
+        "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>"
+        "<Relationship Id='logo' Type='http://schemas.openxmlformats.org/officeDocument/2006/"
+        "relationships/image' Target='media/logo.png'/></Relationships>";
+    word["word/hB.xml"] =
+        "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main' "
+        "xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' "
+        "xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' "
+        "xmlns:pic='http://schemas.openxmlformats.org/drawingml/2006/picture' "
+        "xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+        "<w:p><w:pPr><w:jc w:val='center'/></w:pPr>" + drawing("inline", "logo", 635000, 254000) +
+        "<w:r><w:rPr><w:b/><w:color w:val='C00000'/><w:sz w:val='36'/></w:rPr><w:t>Acme</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:tabs><w:tab w:val='right' w:pos='9026'/></w:tabs></w:pPr><w:r><w:t>Page</w:t>"
+        "</w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:i/></w:rPr><w:fldChar w:fldCharType='begin'/></w:r><w:r>"
+        "<w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r>"
+        "<w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r></w:p></w:hdr>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto check = [&](const Document &document) {
+        const auto &band = headerOf(document); // the last section goes on with B's
+        ASSERT_TRUE(band.content);
+        const auto &p = band.content->paragraphs;
+        ASSERT_EQ(p.size(), 2u);
+        EXPECT_EQ(p[0].alignment, Alignment::Center);
+        ASSERT_EQ(p[0].runs.size(), 2u);
+        ASSERT_TRUE(p[0].runs[0].image());
+        EXPECT_DOUBLE_EQ(p[0].runs[0].image()->width, 50);
+        EXPECT_EQ(document.images.at(p[0].runs[0].image()->resourceId)->png, png);
+        EXPECT_EQ(p[0].runs[1].text(), u"Acme");
+        EXPECT_TRUE(p[0].runs[1].style.bold);
+        EXPECT_DOUBLE_EQ(p[0].runs[1].style.size, 18);
+        EXPECT_EQ(p[0].runs[1].style.color, 0xffc00000u);
+        ASSERT_EQ(p[1].tabs.size(), 1u);
+        EXPECT_EQ(p[1].runs.back().text(), u"{PAGE}"); // not the number Word last showed
+        EXPECT_TRUE(p[1].runs.back().style.italic);
+        // What it reads, for editing as plain text.
+        EXPECT_NE((band.left + band.center + band.right).find(u"Acme"), std::u16string::npos);
+        EXPECT_EQ(sectionPage(document, 1).header, band);
+        EXPECT_NE(sectionPage(document, 0).header, band);
+    };
+    check(imported.document);
+    const auto saved = serializeDocx(imported.document);
+    check(parseDocx(saved).document);
+    const auto native = serializeNative(imported.document);
+    const auto text = opc::read(native).at("document.xml");
+    EXPECT_NE(text.find("version=\"28\""), std::string::npos);
+    check(parseNative(native));
+    EXPECT_EQ(parseNative(native).page, imported.document.page);
+    // Editing the text of the document leaves them alone.
+    Editor e;
+    e.reset(imported.document);
+    e.selection = {{0, 1}, {0, 1}};
+    e.replace(u" edited");
+    check(parseDocx(serializeDocx(e.document)).document);
+    // A picture a header names must exist.
+    auto broken = imported.document;
+    broken.images.clear();
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+}
+TEST(FormattedHeaders, WordsFramedPageNumberIsOnItsBlankLine) {
+    auto word = sectionDocument();
+    const std::string number =
+        "<w:p><w:pPr><w:framePr w:wrap='around' w:vAnchor='text' w:hAnchor='margin' w:xAlign='center' "
+        "w:y='1'/></w:pPr><w:fldSimple w:instr=' PAGE '><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>";
+    const std::string open = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>";
+    word["word/hB.xml"] = open + number + "<w:p/></w:hdr>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto &content = headerOf(imported.document).content;
+    ASSERT_TRUE(content);
+    ASSERT_EQ(content->paragraphs.size(), 1u);
+    EXPECT_EQ(content->paragraphs[0].alignment, Alignment::Center);
+    EXPECT_EQ(content->paragraphs[0].text(), u"{PAGE}");
+    // Beside other text it takes a line of its own, and that is said.
+    word["word/hB.xml"] = open + number + "<w:p><w:r><w:t>Report</w:t></w:r></w:p></w:hdr>";
+    const auto beside = parseDocx(opc::write(word));
+    EXPECT_EQ(beside.warnings.size(), 1u);
+    EXPECT_EQ(headerOf(beside.document).content->paragraphs.size(), 2u);
+}
+TEST(FormattedHeaders, FixedMarginsTablesAndBlankHeaders) {
+    auto word = sectionDocument();
+    auto &body = word["word/document.xml"];
+    for (std::size_t at = 0; (at = body.find("w:top='1440'", at)) != std::string::npos; at += 13)
+        body.replace(at, 12, "w:top='-1440'");
+    word["word/hA.xml"] = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+                          "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>left cell</w:t></w:r></w:p></w:tc><w:tc><w:p>"
+                          "<w:r><w:t>right cell</w:t><w:br/><w:t>below</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                          "<w:p/></w:hdr>";
+    word["word/hF.xml"] = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+                          "<w:p/></w:hdr>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_EQ(imported.warnings.size(), 1u); // the table's cells are lines of text
+    const auto first = sectionPage(imported.document, 0);
+    ASSERT_TRUE(first.header.content);
+    std::vector<std::u16string> lines;
+    for (const auto &p : first.header.content->paragraphs)
+        lines.push_back(p.text());
+    EXPECT_EQ(lines, (std::vector<std::u16string>{u"left cell", u"right cell", u"below", u""}));
+    EXPECT_TRUE(sectionPage(imported.document, 1).firstHeader.empty());
+    for (const auto &document : {imported.document, parseDocx(serializeDocx(imported.document)).document,
+                                 parseNative(serializeNative(imported.document))}) {
+        EXPECT_TRUE(sectionPage(document, 0).fixedTop); // text does not move for a tall header
+        EXPECT_FALSE(sectionPage(document, 0).fixedBottom);
+        EXPECT_DOUBLE_EQ(sectionPage(document, 0).marginTop, 72);
+    }
 }
 TEST(SectionHeaders, SharedHeadersNeedNoneOfTheirOwn) {
     auto word = sectionDocument();
@@ -2610,7 +2733,7 @@ TEST(CellBorders, WordCellAndStyleBordersShowSideBySideAndRoundTrip) {
 
 TEST(PageMargins, WordUnequalMarginsRoundTrip) {
     // Word 2003's default: 1 in top and bottom, 1.25 in left and right; a negative top
-    // margin keeps its distance.
+    // margin keeps its distance and its meaning, that a tall header does not move the text.
     const auto imported = parseDocx(opc::write(wordDocument(
         "<w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:pgSz w:w='12240' w:h='15840'/>"
         "<w:pgMar w:top='-1440' w:bottom='1080' w:left='1800' w:right='1700' w:header='720' "
@@ -2625,7 +2748,7 @@ TEST(PageMargins, WordUnequalMarginsRoundTrip) {
 
     const auto saved = opc::read(serializeDocx(imported.document));
     const auto &xml = saved.at("word/document.xml");
-    EXPECT_NE(xml.find("w:top=\"1440\""), std::string::npos);
+    EXPECT_NE(xml.find("w:top=\"-1440\""), std::string::npos);
     EXPECT_NE(xml.find("w:left=\"1800\""), std::string::npos);
     EXPECT_NE(xml.find("w:right=\"1700\""), std::string::npos);
     // Kept though there is no header or footer to place.

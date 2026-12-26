@@ -163,6 +163,14 @@ void Document::pruneUnusedImages() {
                 used.insert(run.image()->resourceId);
             else if (run.note())
                 used.insert(run.note()->id);
+    if (!images.empty())
+        forEachBand(*this, [&](const PageBand &band) {
+            if (band.content)
+                for (const auto &paragraph : band.content->paragraphs)
+                    for (const auto &run : paragraph.runs)
+                        if (run.image())
+                            used.insert(run.image()->resourceId);
+        });
     std::erase_if(images, [&](const auto &entry) { return !used.contains(entry.first); });
     std::erase_if(footnotes, [&](const Footnote &note) { return !used.contains(note.id); });
 }

@@ -1,5 +1,18 @@
 # Native WFG schema and migration
 
+**WFG28 (formatted headers and footers; 0.6.29, not yet released)** adds:
+- **Formatted headers:** `p` elements inside `header`, `footer`, `evenHeader`, `evenFooter`,
+  `firstHeader` and `firstFooter`, written like the document's paragraphs with every property
+  marked as direct. Their `id` is always 1 and means nothing. `{PAGE}` and `{NUMPAGES}` in the
+  text stand for the numbers. The attributes `left`, `center` and `right` then only repeat the
+  text, for editing as plain text. Pictures use the document's `imageResource` elements.
+- **Fixed margins:** `pageFixedTop` and `pageFixedBottom` on the root, `sectionFixedTop` and
+  `sectionFixedBottom` on a paragraph that ends a section: a tall header or footer does not
+  move the text (a negative margin in Word).
+
+WFG28 is written only for documents that use them; others still open in 0.6.28. It includes
+everything in WFG27. WFG1–27 reject the new content.
+
 **WFG27 (fixed line heights, section headers and page numbers; 0.6.28)** adds:
 - **Line heights:** `lineRule` (`exactly` or `atLeast`) and `lineHeight` (whole twips,
   1–31680) on paragraphs and paragraph styles, always together and with `line="1"`. Absent,

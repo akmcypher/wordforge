@@ -812,6 +812,7 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
     std::vector<QWidget *> firstRows; // enabled with a different first page
     QLineEdit *focused = nullptr;
     int row = 1;
+    bool formatted[6] = {};
     struct BandRow {
         const char *label, *id;
         PageBand *band;
@@ -822,7 +823,8 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
                                   BandRow{"Even-page footer", "evenFooter", &page.evenFooter},
                                   BandRow{"First-page header", "firstHeader", &page.firstHeader},
                                   BandRow{"First-page footer", "firstFooter", &page.firstFooter}}) {
-        auto *label = new QLabel(name);
+        formatted[row - 1] = band->content != nullptr;
+        auto *label = new QLabel(band->content ? QString(name) + " *" : QString(name));
         layout->addWidget(label, row, 0);
         auto &group = band == &page.firstHeader || band == &page.firstFooter ? firstRows
                                                                              : evenRows;
@@ -844,6 +846,13 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
                              [&focused, edit] { focused = edit; });
         }
         ++row;
+    }
+    if (std::any_of(std::begin(formatted), std::end(formatted), [](bool on) { return on; })) {
+        auto *note = new QLabel("Headers and footers marked * are formatted. They keep their "
+                                "formatting and pictures unless you change their text here.");
+        note->setObjectName("formattedNote");
+        note->setWordWrap(true);
+        layout->addWidget(note, row++, 1, 1, 3);
     }
     // Field buttons insert at the last edited box (the footer centre by default).
     focused = edits[4];
@@ -936,7 +945,15 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
         for (auto &character : text)
             if (character < 0x20 || character == 0x7f || character == 0xfffc)
                 character = u' ';
-        *targets[i] = text.find_first_not_of(u' ') == std::u16string::npos ? u"" : text;
+        if (text.find_first_not_of(u' ') == std::u16string::npos)
+            text.clear();
+        // Plain text typed here replaces a formatted header; one left alone is kept as it is.
+        PageBand *bands[] = {&page.header,     &page.footer,      &page.evenHeader,
+                             &page.evenFooter, &page.firstHeader, &page.firstFooter};
+        if (text != *targets[i])
+            bands[i / 3]->content.reset();
+        if (!bands[i / 3]->content)
+            *targets[i] = text;
     }
     page.differentFirstPage = first->isChecked();
     page.differentOddEven = oddEven->isChecked();

@@ -116,7 +116,7 @@ directive's production-grade model, layout, interoperability or feature scope.
 | `pictures.inline` | yes | yes | yes | yes | yes | ? | — | stored as PNG |
 | `pictures.floating` | partial | partial | partial | partial | partial | partial | — | explicit offsets and basic body square, top/bottom and overlay modes; other anchors display inline and retain the source package |
 | `sections` | yes | yes | yes | yes | yes | partial | — | size, orientation, four margins, equal columns, next-page and continuous starts, page number start and format, header and footer distances; generated sections measured; balanced columns not kept, odd- and even-page starts begin the next page |
-| `headers-footers` | partial | partial | partial | partial | partial | partial | — | per section with default, even and first kinds; plain text with PAGE/NUMPAGES, not formatted; no pictures or tables; generated sections measured |
+| `headers-footers` | partial | partial | partial | partial | partial | partial | — | per section with default, even and first kinds; formatted paragraphs, PNG pictures and PAGE/NUMPAGES; tables become lines of text, VML watermarks and other fields' updating are not kept; edited only as plain text; generated headers measured |
 | `notes` | partial | partial | yes | yes | partial | ? | — | plain text only |
 | `comments` | partial | partial | partial | yes | partial | ? | — | plain text; no replies |
 | `revisions.text` | yes | yes | yes | yes | yes | ? | — |  |

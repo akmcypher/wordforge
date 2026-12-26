@@ -335,12 +335,17 @@ constexpr double minimumColumnWidth = 44;
 std::vector<double> columnEdges(const Table &, double width);
 // Text repeated at the top or bottom of every page, in three tab-like positions.
 // "{PAGE}" and "{NUMPAGES}" are replaced by the page number and the page count.
+struct BandContent;
 struct PageBand {
     std::u16string left, center, right;
+    // Formatted paragraphs and pictures, as read from Word. They are what is shown and saved;
+    // the three texts then only say what they read, for editing as plain text (which replaces
+    // them). Shared, as every page of a section has the same.
+    std::shared_ptr<const BandContent> content;
     bool empty() const {
-        return left.empty() && center.empty() && right.empty();
+        return left.empty() && center.empty() && right.empty() && !content;
     }
-    bool operator==(const PageBand &) const = default;
+    bool operator==(const PageBand &) const;
 };
 struct PageStyle {
     double width = 595.28, height = 841.89;
@@ -373,6 +378,9 @@ struct PageStyle {
     // From the page's top edge to its header and from its footer to the bottom edge;
     // negative (Wordforge's default) centres them in the margins.
     double headerDistance = -1, footerDistance = -1;
+    // A formatted header or footer taller than its margin moves the text on its page, unless
+    // the margin is fixed (a negative margin in Word).
+    bool fixedTop = false, fixedBottom = false;
     bool operator==(const PageStyle &) const = default;
     // Copies the header and footer settings (bands and switches) from `from`.
     void setBands(const PageStyle &from);
@@ -387,6 +395,8 @@ struct PageStyle {
 };
 // The band's text on the page numbered `number` of `count` pages, fields substituted.
 std::u16string bandText(const std::u16string &, const std::u16string &number, std::size_t count);
+std::u16string bandText(const std::u16string &, const std::u16string &number,
+                        const std::u16string &count);
 void validatePage(const PageStyle &);
 // Ends a section at the end of its paragraph. The section (from the previous break, or the
 // document's start) uses `page`'s size, margins, columns and page numbers. Unless it has its
@@ -411,6 +421,12 @@ struct Paragraph : ParagraphFormat {
     std::u16string text() const;
     std::vector<std::size_t> boundaries() const;
     bool operator==(const Paragraph &) const = default;
+};
+// A header's or footer's paragraphs. Their formatting is complete, not inherited from the
+// document's styles; "{PAGE}" and "{NUMPAGES}" in a run's text stand for the numbers.
+struct BandContent {
+    std::vector<Paragraph> paragraphs;
+    bool operator==(const BandContent &) const = default;
 };
 // The paragraphs of a document, copy-on-write: copying a list shares the paragraphs (and
 // the list itself) until one of the copies changes. Reading (operator[], iteration) never
@@ -835,6 +851,8 @@ PageStyle sectionPage(const Document &, std::size_t index);
 // Whether sections have headers and footers of their own. If so each one's first page is its
 // title page; if not, only the document's is.
 bool sectionBands(const Document &);
+// Calls `use` with each header and footer of the document and its sections.
+void forEachBand(const Document &, const std::function<void(const PageBand &)> &use);
 // Opaque immutable provenance, constructed by validated DOCX import.
 struct DocxSource;
 struct Document {

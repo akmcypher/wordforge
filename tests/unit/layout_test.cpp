@@ -1433,6 +1433,111 @@ TEST(SectionHeaders, IncrementalLayoutAgreesWithFullLayout) {
     EXPECT_TRUE(sectionBands(e.document));
 }
 
+namespace {
+PageBand tallBand(std::size_t lines, const std::u16string &text) {
+    BandContent content;
+    for (std::size_t n = 0; n < lines; ++n) {
+        Paragraph p;
+        p.spaceBefore = p.spaceAfter = 0;
+        p.setLineHeight(LineRule::Exactly, 20);
+        p.runs = {Run(text, {})};
+        content.paragraphs.push_back(std::move(p));
+    }
+    PageBand band;
+    band.left = text;
+    band.content = std::make_shared<const BandContent>(std::move(content));
+    return band;
+}
+}
+TEST(FormattedHeaders, ATallOneMovesTheTextOnItsOwnPagesOnly) {
+    // As Word 16.0.20625: docs/evidence/2026-12-28-formatted-headers.md.
+    Shaper shaper(systemFontFiles());
+    const auto tops = [&](const Document &document) {
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(document);
+        std::vector<double> result(layout.pageCount, -1);
+        for (const auto &line : layout.lines)
+            if (result[line.page] < 0)
+                result[line.page] = line.baseline - line.shaped.ascent;
+        return result;
+    };
+    auto e = sections({4});
+    const double margin = e.document.page.marginTop;
+    e.document.page.headerDistance = 30;
+    e.document.page.footerDistance = 30;
+    e.document.page.header = tallBand(1, u"short {PAGE}");
+    e.document.page.firstHeader = tallBand(6, u"letterhead");
+    e.document.page.differentFirstPage = true;
+    EXPECT_EQ(tops(e.document), (std::vector<double>{150, margin, margin, margin}));
+    e.document.page.evenHeader = tallBand(4, u"even");
+    e.document.page.differentOddEven = true;
+    EXPECT_EQ(tops(e.document), (std::vector<double>{150, 110, margin, 110}));
+    auto fixed = e.document;
+    fixed.page.fixedTop = true;
+    EXPECT_EQ(tops(fixed), (std::vector<double>{margin, margin, margin, margin}));
+    // A tall footer ends the text above it.
+    e.document.page.footer = tallBand(10, u"foot");
+    e.document.paragraphs.edit(2).runs = {wf::Run(std::u16string(9000, u'x'), {})};
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    for (const auto &line : layout.lines)
+        if (line.page == 2)
+            EXPECT_LE(line.baseline + line.shaped.descent, e.document.page.height - 230 + 0.01);
+    // One too tall for the page still leaves room for text.
+    e.document.page.header = tallBand(100, u"endless");
+    EXPECT_NO_THROW(LayoutEngine(shaper).compose(e.document));
+}
+TEST(FormattedHeaders, IncrementalLayoutAgreesWithFullLayout) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({3, 6});
+    auto &first = *e.document.paragraphs.edit(2).sectionBreak;
+    first.page.header = tallBand(2, u"A {PAGE}");
+    e.document.page.header = tallBand(5, u"odd {PAGE}");
+    e.document.page.evenHeader = tallBand(9, u"even {PAGE} of {NUMPAGES}");
+    e.document.page.differentOddEven = true;
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto check = [&] {
+        layout = engine.compose(e.document, std::move(layout));
+        const auto full = LayoutEngine(shaper).compose(e.document);
+        ASSERT_EQ(layout.pageCount, full.pageCount);
+        ASSERT_EQ(layout.lines.size(), full.lines.size());
+        for (std::size_t n = 0; n < full.lines.size(); ++n) {
+            ASSERT_EQ(layout.lines[n].page, full.lines[n].page) << n;
+            ASSERT_DOUBLE_EQ(layout.lines[n].baseline, full.lines[n].baseline) << n;
+        }
+        EXPECT_EQ(headers(layout), headers(full));
+    };
+    // One page more turns every odd page after it even.
+    for (const std::size_t at : {4u, 1u, 7u}) {
+        e.selection = {{at, 1}, {at, 1}};
+        e.replace(std::u16string(4500, u'x'));
+        check();
+    }
+    for (int n = 0; n < 3; ++n) {
+        e.undo();
+        check();
+    }
+    auto page = e.sectionPage();
+    page.evenHeader = tallBand(3, u"changed");
+    e.setPage(page);
+    check();
+}
+TEST(LineBreaking, ARightTabAtTheMarginStaysOnItsLine) {
+    // Word's Header style: 9026 twips on A4 with 1 in margins, exactly the text's width.
+    Shaper shaper(systemFontFiles());
+    Editor e;
+    e.replace(u"left\tcentre\tright");
+    e.document.page = PageStyle::uniform(595.3, 841.9, 72);
+    e.formatParagraph([](auto &p) {
+        p.tabs = {{225.65, TabAlignment::Center, TabLeader::None}, {451.3, TabAlignment::Right, TabLeader::None}};
+    });
+    for (const double size : {8.0, 9.0, 11.0, 12.0}) {
+        e.selection = {{0, 0}, {0, 17}};
+        e.format([&](auto &s) { s.size = size; });
+        EXPECT_EQ(LayoutEngine(shaper).compose(e.document).lines.size(), 1u) << size;
+    }
+}
 TEST(Layout, FootnotesSitAtTheBottomOfTheirPageNumberedInOrder) {
     Editor e;
     // Enough text for several pages, with a footnote every few paragraphs.

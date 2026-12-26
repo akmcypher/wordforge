@@ -408,75 +408,8 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
                 SkSamplingOptions(SkFilterMode::kLinear), nullptr);
         }
     };
-    paintFloating(true);
-    // Cell fills first, then every border over them.
-    for (const auto &cell : layout.cellsOnPage(page))
-        if (cell.fill) {
-            SkPaint fill;
-            fill.setColor(cell.fill);
-            canvas->drawRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height), fill);
-        }
-    // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
-    // the corners by half their width so that sides meet like a rectangle's.
-    for (const auto &cell : layout.cellsOnPage(page))
-        if (cell.page == page)
-            for (int side = 0; side < 6; ++side) {
-                const auto &line = cell.borders[side];
-                if (line.width <= 0)
-                    continue;
-                const auto width = static_cast<float>(line.width);
-                SkPaint border;
-                border.setAntiAlias(true);
-                border.setColor(line.color);
-                border.setStyle(SkPaint::kStroke_Style);
-                border.setStrokeWidth(width);
-                // Diagonals end at the corners; sides reach past them to meet.
-                border.setStrokeCap(side < 4 ? SkPaint::kSquare_Cap : SkPaint::kButt_Cap);
-                // Dashes and dots as Word draws them: dashes three widths long (at
-                // least 3 points), dots one width apart. Their ends are cut square.
-                if (line.style == BorderStyle::Dashed ||
-                    line.style == BorderStyle::Dotted) {
-                    const bool dashed = line.style == BorderStyle::Dashed;
-                    const float intervals[] = {
-                        dashed ? std::max(3.0f, 3 * width) : width,
-                        dashed ? std::max(2.0f, 2 * width) : width};
-                    border.setStrokeCap(SkPaint::kButt_Cap);
-                    border.setPathEffect(SkDashPathEffect::Make(intervals, 0));
-                }
-                // A double line: two lines a third of the width each, a third apart.
-                const bool twin = line.style == BorderStyle::Double;
-                if (twin)
-                    border.setStrokeWidth(width / 3);
-                for (const float offset :
-                     {twin ? -width / 3 : 0.0f, twin ? width / 3 : 0.0f}) {
-                    const auto left = static_cast<float>(cell.x),
-                               top = static_cast<float>(cell.y),
-                               right = static_cast<float>(cell.x + cell.width),
-                               bottom = static_cast<float>(cell.y + cell.height);
-                    switch (side) {
-                    case 0: canvas->drawLine(left, top + offset, right, top + offset, border); break;
-                    case 1: canvas->drawLine(right + offset, top, right + offset, bottom, border); break;
-                    case 2: canvas->drawLine(left, bottom + offset, right, bottom + offset, border); break;
-                    case 4: canvas->drawLine(left, top + offset, right, bottom + offset, border); break;
-                    case 5: canvas->drawLine(left, bottom + offset, right, top + offset, border); break;
-                    default: canvas->drawLine(left + offset, top, left + offset, bottom, border); break;
-                    }
-                    if (!twin)
-                        break;
-                }
-            }
-    for (const auto &[notePage, noteY] : layout.noteSeparators)
-        if (notePage == page) {
-            SkPaint rule;
-            rule.setAntiAlias(true);
-            rule.setColor(0xff8a8f99);
-            rule.setStrokeWidth(0.6f);
-            const auto left = static_cast<float>(layout.pageStyle(page).marginLeft);
-            canvas->drawLine(left, static_cast<float>(noteY), left + 120,
-                             static_cast<float>(noteY), rule);
-        }
-    for (const auto *source : {&layout.lines, &layout.notes, &layout.bands})
-    for (const auto &line : pageLines(*source, page)) {
+    const auto paintLines = [&](const auto &source) {
+    for (const auto &line : pageLines(source, page)) {
         const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
         SkAutoCanvasRestore restore(canvas, clip);
         if (clip) {
@@ -558,6 +491,78 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
             }
         });
     }
+    };
+    // Headers and footers are behind everything else on the page, as in Word.
+    paintLines(layout.bands);
+    paintFloating(true);
+    // Cell fills first, then every border over them.
+    for (const auto &cell : layout.cellsOnPage(page))
+        if (cell.fill) {
+            SkPaint fill;
+            fill.setColor(cell.fill);
+            canvas->drawRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height), fill);
+        }
+    // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
+    // the corners by half their width so that sides meet like a rectangle's.
+    for (const auto &cell : layout.cellsOnPage(page))
+        if (cell.page == page)
+            for (int side = 0; side < 6; ++side) {
+                const auto &line = cell.borders[side];
+                if (line.width <= 0)
+                    continue;
+                const auto width = static_cast<float>(line.width);
+                SkPaint border;
+                border.setAntiAlias(true);
+                border.setColor(line.color);
+                border.setStyle(SkPaint::kStroke_Style);
+                border.setStrokeWidth(width);
+                // Diagonals end at the corners; sides reach past them to meet.
+                border.setStrokeCap(side < 4 ? SkPaint::kSquare_Cap : SkPaint::kButt_Cap);
+                // Dashes and dots as Word draws them: dashes three widths long (at
+                // least 3 points), dots one width apart. Their ends are cut square.
+                if (line.style == BorderStyle::Dashed ||
+                    line.style == BorderStyle::Dotted) {
+                    const bool dashed = line.style == BorderStyle::Dashed;
+                    const float intervals[] = {
+                        dashed ? std::max(3.0f, 3 * width) : width,
+                        dashed ? std::max(2.0f, 2 * width) : width};
+                    border.setStrokeCap(SkPaint::kButt_Cap);
+                    border.setPathEffect(SkDashPathEffect::Make(intervals, 0));
+                }
+                // A double line: two lines a third of the width each, a third apart.
+                const bool twin = line.style == BorderStyle::Double;
+                if (twin)
+                    border.setStrokeWidth(width / 3);
+                for (const float offset :
+                     {twin ? -width / 3 : 0.0f, twin ? width / 3 : 0.0f}) {
+                    const auto left = static_cast<float>(cell.x),
+                               top = static_cast<float>(cell.y),
+                               right = static_cast<float>(cell.x + cell.width),
+                               bottom = static_cast<float>(cell.y + cell.height);
+                    switch (side) {
+                    case 0: canvas->drawLine(left, top + offset, right, top + offset, border); break;
+                    case 1: canvas->drawLine(right + offset, top, right + offset, bottom, border); break;
+                    case 2: canvas->drawLine(left, bottom + offset, right, bottom + offset, border); break;
+                    case 4: canvas->drawLine(left, top + offset, right, bottom + offset, border); break;
+                    case 5: canvas->drawLine(left, bottom + offset, right, top + offset, border); break;
+                    default: canvas->drawLine(left + offset, top, left + offset, bottom, border); break;
+                    }
+                    if (!twin)
+                        break;
+                }
+            }
+    for (const auto &[notePage, noteY] : layout.noteSeparators)
+        if (notePage == page) {
+            SkPaint rule;
+            rule.setAntiAlias(true);
+            rule.setColor(0xff8a8f99);
+            rule.setStrokeWidth(0.6f);
+            const auto left = static_cast<float>(layout.pageStyle(page).marginLeft);
+            canvas->drawLine(left, static_cast<float>(noteY), left + 120,
+                             static_cast<float>(noteY), rule);
+        }
+    paintLines(layout.lines);
+    paintLines(layout.notes);
     paintFloating(false);
     auto picture = recorder.finishRecordingAsPicture();
     const auto bytes = picture->approximateBytesUsed() + textBytes;

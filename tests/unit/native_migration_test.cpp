@@ -1,4 +1,4 @@
-// Native documents of every version WFG1-27 keep opening the same way. Each version has a
+// Native documents of every version WFG1-28 keep opening the same way. Each version has a
 // frozen file in tests/fixtures/native (written once by the version's own rules and never
 // regenerated), and the current serialization of what it opens as is kept beside it. A
 // change to how an old version is read changes that serialization and fails here.
@@ -23,7 +23,7 @@
 using namespace wf;
 namespace {
 const std::filesystem::path fixtures = std::filesystem::path(WORDFORGE_FIXTURES) / "native";
-constexpr int newest = 27;
+constexpr int newest = 28;
 std::string readFile(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), {}};
@@ -217,6 +217,21 @@ std::map<int, std::function<Document()>> builders() {
     b[27] = [] {
         auto e = text(u"Exact line height");
         e.formatParagraph([](auto &p) { p.setLineHeight(LineRule::Exactly, 14.35); });
+        return e.document;
+    };
+    b[28] = [] {
+        auto e = text(u"Formatted header");
+        Paragraph paragraph;
+        CharacterStyle bold;
+        bold.bold = true;
+        paragraph.alignment = Alignment::Center;
+        paragraph.runs = {Run(u"Page ", bold), Run(u"{PAGE}", {})};
+        for (auto &run : paragraph.runs)
+            run.direct = AllCharacterFields;
+        paragraph.direct = AllParagraphFields;
+        e.document.page.header.center = u"Page {PAGE}";
+        e.document.page.header.content =
+            std::make_shared<const BandContent>(BandContent{{paragraph}});
         return e.document;
     };
     return b;

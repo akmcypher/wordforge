@@ -26,19 +26,22 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.27 | 8244bfc | Published 2026-12-27 with tag v0.6.27 (run 51991580149), checksums verified |
-| Snap edge (amd64 190 / arm64 191) | 0.6.27-preview | 8244bfc | Publication run 51991570649 passed |
-| Snap stable (amd64 190 / arm64 191) | 0.6.27-preview | 8244bfc | Verified promotion run 51994271444 |
+| GitHub release (Windows x64/ARM64) | 0.6.28 | 4264d78 | Published 2026-12-27 with tag v0.6.28 (run 52002213747), checksums verified |
+| Snap edge (amd64 197 / arm64 196) | 0.6.28-preview | 4264d78 | Publication run 52002201343 passed |
+| Snap stable (amd64 197 / arm64 196) | 0.6.28-preview | 4264d78 | Verified promotion run 52004910171 |
 
-Published channels read WFG1–26. Previous release: 0.6.26 (51fd1d9), which cannot open WFG26.
-Release notes are in `docs/releases/v0.6.27.md`. Open items carry over to 0.6.28 (see
-`docs/compat/0.6.28.md`).
+Published channels read WFG1–27. Previous release: 0.6.27 (8244bfc), which cannot open WFG27.
+Release notes are in `docs/releases/v0.6.28.md`. Open items carry over to 0.6.29 (see
+`docs/compat/0.6.29.md`).
+
+## 0.6.29 (in development)
+
+- **Formatted headers and footers:** fonts, sizes, colours, alignment, tabs, several lines
+  and pictures are read from Word, shown, and written back; they used to become plain text. A
+  tall one moves the text on the pages that show it, as in Word. WFG28 (not released) stores
+  them, only when used. See `docs/evidence/2026-12-27-formatted-headers.md`.
 
 ## 0.6.28
-
-- 0.6.28 is prepared (`docs/releases/v0.6.28.md`); its open items carry over to 0.6.29,
-  tracked in `docs/compat/0.6.29.md`. The release state table is updated once the tag's
-  installers, edge snaps and stable promotion are verified.
 
 - **Fixed line heights:** Word's "Exactly" and "At least" line spacing are laid out as Word
   does and kept in DOCX, .doc, RTF, ODT and natively (WFG27, written only for documents that

@@ -143,6 +143,13 @@ void validateDocument(const Document &document, const Document *validated) {
         if (!table.id || table.id >= document.nextId || !ids.insert(table.id).second)
             throw std::invalid_argument("Invalid table identifier");
     std::size_t imageBytes = 0;
+    forEachBand(document, [&](const PageBand &band) {
+        if (band.content)
+            for (const auto &paragraph : band.content->paragraphs)
+                for (const auto &run : paragraph.runs)
+                    if (const auto *image = run.image(); image && !document.images.contains(image->resourceId))
+                        throw std::invalid_argument("Missing image resource");
+    });
     for (const auto &[id, resource] : document.images) {
         if (!id || id >= document.nextId || !resource || !ids.insert(id).second)
             throw std::invalid_argument("Invalid image resource identifier");
@@ -483,15 +490,46 @@ void validatePage(const PageStyle &page) {
                 if (c < 0x20 || c == 0x7f || c == 0xfffc)
                     throw std::invalid_argument("Header or footer text has control characters");
         }
+    for (const auto *band : {&page.header, &page.footer, &page.evenHeader, &page.evenFooter,
+                             &page.firstHeader, &page.firstFooter})
+        if (band->content) {
+            const auto &paragraphs = band->content->paragraphs;
+            if (paragraphs.empty() || paragraphs.size() > 200)
+                throw std::invalid_argument("Invalid header or footer content");
+            for (const auto &paragraph : paragraphs) {
+                validateParagraphFormat(paragraph);
+                if (paragraph.cell || paragraph.sectionBreak || paragraph.pageBreakBefore ||
+                    paragraph.list != ListKind::None || paragraph.runs.empty())
+                    throw std::invalid_argument("Invalid header or footer paragraph");
+                for (const auto &run : paragraph.runs) {
+                    validateCharacterStyle(run.style);
+                    if (run.note() || run.equation() || run.tracked() || !run.link.empty())
+                        throw std::invalid_argument("Invalid header or footer text");
+                    if (const auto *image = run.image())
+                        validateInlineImage(*image);
+                    for (const auto c : run.text())
+                        if (c < 0x20 && c != u'\t')
+                            throw std::invalid_argument("Header or footer text has control characters");
+                }
+            }
+        }
+}
+bool PageBand::operator==(const PageBand &other) const {
+    return left == other.left && center == other.center && right == other.right &&
+           (content == other.content || (content && other.content && *content == *other.content));
 }
 std::u16string bandText(const std::u16string &text, const std::u16string &number, std::size_t count) {
+    return bandText(text, number, utf16(std::to_string(count)));
+}
+std::u16string bandText(const std::u16string &text, const std::u16string &number,
+                        const std::u16string &count) {
     std::u16string result;
     for (std::size_t i = 0; i < text.size();) {
         if (text.compare(i, 6, u"{PAGE}") == 0) {
             result += number;
             i += 6;
         } else if (text.compare(i, 10, u"{NUMPAGES}") == 0) {
-            result += utf16(std::to_string(count));
+            result += count;
             i += 10;
         } else
             result += text[i++];
@@ -525,6 +563,17 @@ PageStyle sectionPage(const Document &document, std::size_t index) {
             return page;
         }
     return document.page;
+}
+void forEachBand(const Document &document, const std::function<void(const PageBand &)> &use) {
+    const auto page = [&](const PageStyle &style) {
+        for (const auto *band : {&style.header, &style.footer, &style.evenHeader, &style.evenFooter,
+                                 &style.firstHeader, &style.firstFooter})
+            use(*band);
+    };
+    page(document.page);
+    for (const auto &paragraph : document.paragraphs)
+        if (paragraph.sectionBreak && paragraph.sectionBreak->ownBands)
+            page(paragraph.sectionBreak->page);
 }
 bool sectionBands(const Document &document) {
     return std::any_of(document.paragraphs.begin(), document.paragraphs.end(),

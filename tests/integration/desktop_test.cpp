@@ -2916,6 +2916,46 @@ class DesktopTest : public QObject {
         for (std::size_t n = 0; n < expected.size(); ++n)
             QVERIFY(furniture[n].shaped.runs[0].text == expected[n].shaped.runs[0].text);
     }
+    void headerDialogKeepsFormattedHeadersUntilTheirTextChanges() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        wf::Editor e;
+        e.replace(u"text");
+        wf::Paragraph paragraph;
+        wf::CharacterStyle style;
+        style.bold = true;
+        paragraph.runs = {wf::Run(u"Acme", style)};
+        for (auto *band : {&e.document.page.header, &e.document.page.footer}) {
+            band->left = u"Acme";
+            band->content = std::make_shared<const wf::BandContent>(wf::BandContent{{paragraph}});
+        }
+        view->setDocument(e.document);
+        auto *action = window.findChild<QAction *>("headerFooterAction");
+        bool noted = false;
+        const auto edit = [&](const QString &header, bool first) {
+            QTimer::singleShot(0, &window, [&noted, header, first] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                noted = dialog->findChild<QLabel *>("formattedNote") != nullptr;
+                dialog->findChild<QLineEdit *>("headerLeft")->setText(header);
+                dialog->findChild<QCheckBox *>("differentFirstPage")->setChecked(first);
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+            });
+            action->trigger();
+        };
+        edit("Acme", true); // another setting changed: both stay formatted
+        QVERIFY(noted);
+        QVERIFY(view->document().page.differentFirstPage);
+        QVERIFY(view->document().page.header.content && view->document().page.footer.content);
+        edit("Plain", true);
+        QVERIFY(!view->document().page.header.content);
+        QCOMPARE(QString::fromStdU16String(view->document().page.header.left), QString("Plain"));
+        QVERIFY(view->document().page.footer.content);
+        view->undo();
+        QVERIFY(view->document().page.header.content);
+    }
     void marginsDialogSetsEachSide() {
         wf::MainWindow window;
         window.show();

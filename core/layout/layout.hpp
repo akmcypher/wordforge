@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <limits>
 #include <array>
 #include "core/layout/chunked_vector.hpp"
@@ -231,6 +232,8 @@ class LayoutEngine {
         std::size_t pageIndex = 0, column = 0, notesSoFar = 0, endnotes = 0;
         double y = 0, sectionTop = 0, sectionBottom = 0, notesHeight = 0;
         std::vector<NoteBlock> pageNotes; // footnotes waiting for the bottom of this page
+        // Which header the page shows: its section's title page, or one with an even number.
+        bool title = true, even = false;
     };
     // A State as a checkpoint keeps it. A long document has a checkpoint per paragraph, so
     // counts are 32 bits (a document's pages, lines and notes stay far below 2^32) and the
@@ -238,7 +241,8 @@ class LayoutEngine {
     // heap.
     struct SavedState {
         double y = 0, sectionTop = 0, sectionBottom = 0, notesHeight = 0;
-        std::uint32_t pageIndex = 0, column = 0, notesSoFar = 0, endnotes = 0;
+        std::uint32_t pageIndex = 0, column : 30 = 0, title : 1 = 0, even : 1 = 0, notesSoFar = 0,
+                      endnotes = 0;
         HeapOptional<std::vector<NoteBlock>> pageNotes;
         SavedState() = default;
         SavedState(const State &);
@@ -263,6 +267,15 @@ class LayoutEngine {
     std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;
     std::uint64_t uses_ = 0;
     void forget(std::uint64_t id);
+    // A formatted header's or footer's lines from its top at 0, and its height.
+    struct BandLines {
+        std::vector<Line> lines;
+        double height = 0;
+    };
+    BandLines composeBand(const BandContent &, double width, const std::u16string &number,
+                          const std::u16string &pages);
+    // Heights of the bands in use, kept from one composition to the next.
+    std::map<std::pair<std::shared_ptr<const BandContent>, double>, double> bandHeights_;
     // Drops least recently used measurements until at most `target` bytes remain.
     void trimCache(std::size_t target);
     // Retained from the latest composition: each paragraph's pagination key and id, the

@@ -578,6 +578,28 @@ TEST(Rendering, FloatingPicturesUseExplicitPageCoordinatesAndInvalidateWithoutSt
     EXPECT_EQ(color(15,20), 0xffffff);
     EXPECT_EQ(color(105,20), 0xff0000);
 }
+TEST(Rendering, HeaderPicturesAreBehindThePage) {
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path()/"fixtures/red-blue.png", std::ios::binary);
+    auto resource = std::make_shared<const ImageResource>(ImageResource{4,2,std::string((std::istreambuf_iterator<char>(file)), {})});
+    Editor e; e.insertImage(resource, 72, 36, "body");
+    FloatingImage f; f.horizontal = ImageHorizontalOrigin::Page; f.vertical = ImageVerticalOrigin::Page;
+    f.x = 46; f.y = 10;
+    e.setImagePlacement(f);
+    // The same picture placed by the header, further left: its blue half meets the body's red.
+    auto logo = *e.document.paragraphs[0].runs[0].image();
+    logo.floating->x = 10;
+    BandContent content;
+    content.paragraphs.emplace_back();
+    content.paragraphs[0].runs = {Run::fromImage(logo, {})};
+    e.document.page.header.content = std::make_shared<const BandContent>(std::move(content));
+    Shaper shaper(systemFontFiles()); const auto layout = LayoutEngine(shaper).compose(e.document);
+    PageRenderer renderer; renderer.synchronize(layout);
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600,850));
+    renderer.drawPage(*surface->getCanvas(),0);
+    SkPixmap pixels; surface->peekPixels(&pixels);
+    EXPECT_EQ(pixels.getColor(20,20) & 0xffffff, 0xff0000); // the header's
+    EXPECT_EQ(pixels.getColor(60,20) & 0xffffff, 0xff0000); // the body's covers its blue half
+}
 TEST(Rendering, FloatingBehindTextLayerIsBelowForegroundImage) {
     std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path()/"fixtures/red-blue.png", std::ios::binary);
     auto resource = std::make_shared<const ImageResource>(ImageResource{4,2,std::string((std::istreambuf_iterator<char>(file)), {})});
