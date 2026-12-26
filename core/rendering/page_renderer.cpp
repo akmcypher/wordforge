@@ -192,6 +192,10 @@ template <class Callback> void paintRuns(const Line &line, Callback callback) {
     for (const auto &run : line.shaped.runs)
         callback(run, line.x + run.x);
 }
+// Whether a picture is taller than its line, which only an exact line height allows.
+bool cutOff(const GlyphRun &run, const Line &line) {
+    return run.image && run.image->height > line.shaped.ascent + 0.01;
+}
 std::string pageKey(const Layout &layout, std::size_t page) {
     std::string key;
     keyValue(key, layout.pageStyle(page).width);
@@ -253,6 +257,7 @@ std::string pageKey(const Layout &layout, std::size_t page) {
                 keyValue(key, run.image->resourceId);
                 keyValue(key, run.image->width);
                 keyValue(key, run.image->height);
+                keyValue(key, cutOff(run, line) ? line.shaped.ascent : 0.0);
                 const auto found = layout.images.find(run.image->resourceId);
                 if (found == layout.images.end() || !found->second)
                     throw std::runtime_error("Missing picture resource");
@@ -493,10 +498,15 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
         paintRuns(line, [&](const GlyphRun &run, double x) {
             if (run.image) {
                 auto bitmap = image(run.image->resourceId, layout.images);
-                canvas->drawImageRect(bitmap.get(),
-                                      SkRect::MakeXYWH(x, line.baseline - run.image->height,
-                                                       run.image->width, run.image->height),
-                                      SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+                const auto place = SkRect::MakeXYWH(x, line.baseline - run.image->height,
+                                                    run.image->width, run.image->height);
+                // Taller than an exact line height: cut off at the top of the line, as in Word.
+                SkAutoCanvasRestore restore(canvas, true);
+                if (cutOff(run, line))
+                    canvas->clipRect(SkRect::MakeLTRB(place.left(), line.baseline - line.shaped.ascent,
+                                                      place.right(), place.bottom()));
+                canvas->drawImageRect(bitmap.get(), place, SkSamplingOptions(SkFilterMode::kLinear),
+                                      nullptr);
                 return;
             }
             if (!run.rules.empty()) {

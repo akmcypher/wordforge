@@ -1,3 +1,4 @@
+#include "core/formats/document_file.hpp"
 #include "core/rendering/page_export.hpp"
 #include "core/rendering/page_renderer.hpp"
 #include <algorithm>
@@ -386,6 +387,60 @@ TEST(Rendering, IncrementalEditsRerecordOnlyChangedPagesAndMatchAFreshRenderer) 
     check(layout.pageCount);
 }
 
+TEST(FixedLineFiles, EveryFormatOpensALineTallerThanThePage) {
+    wf::Editor e;
+    e.replace(u"before\nhuge\nafter");
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.setLineHeight(wf::LineRule::Exactly, 750); });
+    wf::Shaper shaper(wf::systemFontFiles());
+    for (const auto format : {wf::DocumentFormat::Native, wf::DocumentFormat::Docx, wf::DocumentFormat::Rtf,
+                              wf::DocumentFormat::Odt, wf::DocumentFormat::Doc}) {
+        SCOPED_TRACE(static_cast<int>(format));
+        const auto opened = wf::readDocumentFile(format, wf::writeDocumentFile(format, e.document));
+        EXPECT_EQ(opened.document.paragraphs[1].lineHeight, (wf::LineHeight{wf::LineRule::Exactly, 15000}));
+        wf::LayoutEngine engine(shaper);
+        EXPECT_EQ(engine.compose(opened.document).pageCount, 3u);
+        // A native file is itself; an imported copy says what it shows differently.
+        EXPECT_EQ(std::ranges::count(opened.warnings, std::string(wf::tallLineWarning)),
+                  format == wf::DocumentFormat::Native ? 0 : 1);
+    }
+}
+TEST(FixedLines, PicturesTallerThanAnExactLineAreCutOffAtItsTop) {
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                           "fixtures/red-blue.png",
+                       std::ios::binary);
+    auto resource = std::make_shared<const ImageResource>(
+        ImageResource{4, 2, std::string((std::istreambuf_iterator<char>(file)), {})});
+    Shaper shaper(systemFontFiles());
+    // Whether the page is inked `up` points above the picture's baseline.
+    auto inked = [&](LineRule rule, double up) {
+        Editor e;
+        e.replace(u"above\n\n");
+        e.selection = {{1, 0}, {1, 0}};
+        e.insertImage(resource, 100, 80, "");
+        e.formatParagraph([&](auto &p) {
+            p.setLineMultiple(1);
+            if (rule != LineRule::Multiple)
+                p.setLineHeight(rule, 20);
+        });
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        PageRenderer renderer;
+        renderer.synchronize(layout);
+        auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(600, 850));
+        renderer.drawPage(*surface->getCanvas(), 0);
+        SkPixmap pixels;
+        surface->peekPixels(&pixels);
+        const auto &line = layout.lines[1];
+        return (pixels.getColor(static_cast<int>(line.x + 90), static_cast<int>(line.baseline - up)) &
+                0xffffff) != 0xffffff;
+    };
+    // An exact 20 pt line has 16 pt above its baseline, as Word's PDF shows of the picture.
+    EXPECT_TRUE(inked(LineRule::Exactly, 14));
+    EXPECT_FALSE(inked(LineRule::Exactly, 19));
+    for (const auto rule : {LineRule::Multiple, LineRule::AtLeast}) // the line grows instead
+        EXPECT_TRUE(inked(rule, 70));
+}
 TEST(Rendering, UnderlineStylesDrawTheirPatterns) {
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);

@@ -609,7 +609,7 @@ private:
         if (state().line != 0) {
             if (state().lineMultiple && state().line >= 240 && state().line <= 720)
                 format.setLineMultiple(state().line / 240.0);
-            else if (!state().lineMultiple && std::abs(state().line) <= 31680)
+            else if (!state().lineMultiple && state().line >= -31680 && state().line <= 31680)
                 format.setLineHeight(state().line < 0 ? LineRule::Exactly : LineRule::AtLeast,
                                      std::abs(state().line) / 20.0);
             else

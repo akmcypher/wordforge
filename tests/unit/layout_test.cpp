@@ -1440,6 +1440,98 @@ TEST(Layout, FixedLineHeightsPlaceTextAsWordDoes) {
     EXPECT_NEAR(high[0].height, 30, 1e-6);
     EXPECT_NEAR(high[0].baseline, top + 30 - natural[0].shaped.descent, 1e-6);
 }
+namespace {
+Editor fixedLines(std::u16string text, double points, LineRule rule = LineRule::Exactly) {
+    Editor e;
+    e.replace(text);
+    e.selection = {{0, 0}, {e.document.paragraphs.size() - 1, 1}};
+    e.formatParagraph([&](auto &p) {
+        p.spaceBefore = p.spaceAfter = 0;
+        p.setLineHeight(rule, points);
+    });
+    return e;
+}
+}
+TEST(FixedLines, TallerThanThePageFillItAndKeepTheirValue) {
+    Shaper shaper(systemFontFiles());
+    for (const auto rule : {LineRule::Exactly, LineRule::AtLeast}) {
+        LayoutEngine engine(shaper);
+        const auto e = fixedLines(u"one\ntwo", 750, rule);
+        const auto layout = engine.compose(e.document);
+        ASSERT_EQ(layout.lines.size(), 2u);
+        const auto &page = e.document.page;
+        for (std::size_t n = 0; n < 2; ++n) {
+            EXPECT_EQ(layout.lines[n].page, n);
+            EXPECT_DOUBLE_EQ(layout.lines[n].height, page.contentHeight());
+            EXPECT_LT(layout.lines[n].baseline, page.height - page.marginBottom); // still visible
+        }
+        // Word's 800 pt line has its baseline 640 pt down; this one 600.
+        if (rule == LineRule::Exactly)
+            EXPECT_NEAR(layout.lines[0].baseline, page.marginTop + 600, 1e-6);
+        EXPECT_EQ(e.document.paragraphs[0].lineHeight.twips, 15000);
+    }
+}
+TEST(FixedLines, EachSectionLimitsItsOwnLines) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto e = fixedLines(u"tall\nshort", 400);
+    // The first section ends with (and owns) its last paragraph; the second is shorter.
+    e.document.paragraphs.edit(0).sectionBreak = SectionBreak{e.document.page, false};
+    e.document.page.height = 251 + e.document.page.marginTop + e.document.page.marginBottom;
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.lines.size(), 2u);
+    EXPECT_DOUBLE_EQ(layout.lines[0].height, 400);
+    EXPECT_NEAR(layout.lines[1].height, 251, 1e-9);
+}
+TEST(FixedLines, TableCellsOfEveryKindStillOpen) {
+    Shaper shaper(systemFontFiles());
+    auto table = [&](auto change) {
+        Editor e;
+        e.insertTable(3, 2);
+        e.document.paragraphs.editEach([](Paragraph &p) {
+            if (p.cell && p.cell->row == 1 && p.cell->column == 0) {
+                p.setLineHeight(LineRule::Exactly, 750);
+                p.direct |= LineSpacingField;
+            }
+        });
+        change(e);
+        validateDocument(e.document);
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        EXPECT_EQ(layout.lines.size() > 5, true);
+        for (const auto &line : layout.lines)
+            EXPECT_LE(line.height, e.document.page.contentHeight());
+        return layout.pageCount;
+    };
+    EXPECT_GE(table([](Editor &) {}), 2u); // the row fills a page of its own
+    table([](Editor &e) { e.document.tables[0].headerRows = 1; });       // below a repeated header
+    table([](Editor &e) { e.document.tables[0].headerRows = 2; });       // in a repeated header
+    table([](Editor &e) { e.document.tables[0].rowCantSplit = {false, true, false}; });
+    table([](Editor &e) { e.document.tables[0].merges = {{0, 1, 2, 1}}; }); // merged rows
+    table([](Editor &e) { e.document.tables[0].padding = {60, 5, 60, 5}; });
+}
+TEST(FixedLines, IncrementalLayoutAgreesWhenAPageShrinks) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper), fresh(shaper);
+    auto e = fixedLines(u"one\ntwo\nthree", 400);
+    auto layout = engine.compose(e.document);
+    EXPECT_DOUBLE_EQ(layout.lines[0].height, 400);
+    for (const double height : {300.0, 841.89}) {
+        auto page = e.document.page;
+        page.height = height;
+        e.setPage(page);
+        layout = engine.compose(e.document, std::move(layout));
+        const auto full = fresh.compose(e.document);
+        ASSERT_EQ(layout.lines.size(), full.lines.size());
+        for (std::size_t n = 0; n < full.lines.size(); ++n) {
+            EXPECT_DOUBLE_EQ(layout.lines[n].height, full.lines[n].height) << height;
+            EXPECT_DOUBLE_EQ(layout.lines[n].baseline, full.lines[n].baseline) << height;
+            EXPECT_EQ(layout.lines[n].page, full.lines[n].page) << height;
+        }
+        fresh.clear();
+    }
+    EXPECT_DOUBLE_EQ(layout.lines[0].height, 400);
+}
 TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
     auto editor = threePages();
     Shaper shaper(systemFontFiles());

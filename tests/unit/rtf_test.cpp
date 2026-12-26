@@ -134,6 +134,19 @@ TEST(Rtf, ExactAndMinimumLineHeightsRoundTrip) {
     EXPECT_EQ(again.paragraphs[0].lineHeight, p[0].lineHeight);
     EXPECT_EQ(again.paragraphs[1].lineHeight, p[1].lineHeight);
 }
+TEST(Rtf, LineHeightsAtTheNumericLimits) {
+    auto read = [](const std::string &sl) {
+        return parseRtf("{\\rtf1\\ansi\\pard\\sl" + sl + "\\slmult0 a\\par}");
+    };
+    EXPECT_EQ(read("-31680").document.paragraphs[0].lineHeight, (LineHeight{LineRule::Exactly, 31680}));
+    EXPECT_EQ(read("31680").document.paragraphs[0].lineHeight, (LineHeight{LineRule::AtLeast, 31680}));
+    for (const auto *beyond : {"-31681", "31681", "2147483647", "-2147483647", "-2147483648"}) {
+        const auto imported = read(beyond);
+        EXPECT_EQ(imported.document.paragraphs[0].lineHeight, LineHeight{}) << beyond;
+        EXPECT_DOUBLE_EQ(imported.document.paragraphs[0].lineSpacing, 1) << beyond;
+        EXPECT_FALSE(imported.warnings.empty()) << beyond;
+    }
+}
 TEST(Rtf, RefusesExportWithActionableErrors) {
     auto refusal = [](Document document, std::string_view reason) {
         adoptStyles(document);

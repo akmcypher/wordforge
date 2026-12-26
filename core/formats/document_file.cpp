@@ -58,7 +58,19 @@ const DocumentFormatInfo *documentFormatForExtension(std::string_view extension)
     return nullptr;
 }
 
-DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &bytes,
+namespace {
+bool taller(const Document &document) {
+    double room = document.page.contentHeight(); // of the section holding the paragraph
+    for (auto i = document.paragraphs.size(); i-- > 0;) {
+        const auto &paragraph = document.paragraphs[i];
+        if (paragraph.sectionBreak)
+            room = paragraph.sectionBreak->page.contentHeight();
+        if (paragraph.lineHeight.points() > room)
+            return true;
+    }
+    return false;
+}
+DocumentFileImport readFormat(DocumentFormat format, const std::string &bytes,
                                     const PictureConverter &convertPicture, std::string_view textEncoding) {
     switch (format) {
     case DocumentFormat::Native:
@@ -115,6 +127,15 @@ DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &by
     }
     }
     throw std::invalid_argument("Unsupported document format");
+}
+
+} // namespace
+DocumentFileImport readDocumentFile(DocumentFormat format, const std::string &bytes,
+                                    const PictureConverter &convertPicture, std::string_view textEncoding) {
+    auto imported = readFormat(format, bytes, convertPicture, textEncoding);
+    if (format != DocumentFormat::Native && taller(imported.document))
+        imported.warnings.emplace_back(tallLineWarning);
+    return imported;
 }
 
 std::string writeDocumentFile(DocumentFormat format, const Document &document,

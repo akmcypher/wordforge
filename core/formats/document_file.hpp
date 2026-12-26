@@ -23,6 +23,11 @@ struct DocumentFileImport {
     std::optional<PlainTextFormat> textFormat;
 };
 
+// Said when an imported document has an exact or minimum line height taller than the page
+// section it is in. The height is kept and saved; layout limits it to the page.
+inline constexpr std::string_view tallLineWarning =
+    "Lines set taller than their page are shown at the page's height.";
+
 std::span<const DocumentFormatInfo> documentFormats();
 const DocumentFormatInfo *documentFormatForExtension(std::string_view extension);
 DocumentFileImport readDocumentFile(DocumentFormat, const std::string &bytes,

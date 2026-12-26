@@ -92,6 +92,50 @@ TEST(Odt, ExactAndMinimumLineHeightsRoundTrip) {
     EXPECT_EQ(read.paragraphs[0].lineHeight, (wf::LineHeight{wf::LineRule::Exactly, 287}));
     EXPECT_EQ(read.paragraphs[1].lineHeight, (wf::LineHeight{wf::LineRule::AtLeast, 600}));
 }
+TEST(Odt, AChildStyleReplacesItsParentsLineHeightWhicheverKind) {
+    const std::string ns =
+        R"(xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" )"
+        R"(xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" )"
+        R"(xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" )"
+        R"(xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0")";
+    struct Kind { std::string attribute; wf::LineHeight height; double multiple; };
+    const Kind kinds[] = {
+        {R"(fo:line-height="20pt")", {wf::LineRule::Exactly, 400}, 1},
+        {R"(style:line-height-at-least="30pt")", {wf::LineRule::AtLeast, 600}, 1},
+        {R"(fo:line-height="150%")", {}, 1.5},
+        {R"(fo:line-height="normal")", {}, 1}};
+    const auto style = [](const std::string &name, const std::string &parent, const std::string &line) {
+        return "<style:style style:name=\"" + name + "\" style:family=\"paragraph\"" +
+               (parent.empty() ? "" : " style:parent-style-name=\"" + parent + "\"") +
+               "><style:paragraph-properties " + line + "/></style:style>";
+    };
+    for (const auto &outer : kinds)
+        for (const auto &inner : kinds) {
+            SCOPED_TRACE(outer.attribute + " then " + inner.attribute);
+            const std::string styles =
+                "<office:document-styles " + ns + "><office:styles>"
+                "<style:default-style style:family=\"paragraph\"><style:paragraph-properties " +
+                outer.attribute + "/></style:default-style>" + style("Parent", "", outer.attribute) +
+                style("Child", "Parent", inner.attribute) + style("Plain", "", "") +
+                "</office:styles></office:document-styles>";
+            const std::string content =
+                "<office:document-content " + ns + "><office:automatic-styles>" +
+                style("P1", "Parent", inner.attribute) + style("P2", "Child", "") +
+                style("P3", "", inner.attribute) + style("P4", "", "") +
+                "</office:automatic-styles><office:body><office:text>"
+                "<text:p text:style-name=\"Child\">a</text:p><text:p text:style-name=\"P1\">b</text:p>"
+                "<text:p text:style-name=\"P2\">c</text:p><text:p text:style-name=\"P3\">d</text:p>"
+                "<text:p text:style-name=\"P4\">e</text:p></office:text></office:body>"
+                "</office:document-content>";
+            const auto document = wf::parseOdt(package(content, odt, styles)).document;
+            ASSERT_EQ(document.paragraphs.size(), 5u);
+            for (std::size_t n = 0; n < 5; ++n) {
+                const auto &expected = n < 4 ? inner : outer; // the last has only the default
+                EXPECT_EQ(document.paragraphs[n].lineHeight, expected.height) << n;
+                EXPECT_DOUBLE_EQ(document.paragraphs[n].lineSpacing, expected.multiple) << n;
+            }
+        }
+}
 TEST(Odt, ImportsEditableBulletAndDecimalLists) {
     const auto result = wf::parseOdt(package(content(R"(
       <list t:style-name="Numbered">

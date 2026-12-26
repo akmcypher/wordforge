@@ -243,9 +243,14 @@ Layout LayoutEngine::compose(const Document &document, Layout &&previous,
 const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, double width,
                                                 const std::u16string &label,
                                                 std::size_t firstNote, std::size_t firstEndnote,
-                                                std::size_t from, std::size_t &measured) {
+                                                std::size_t from, std::size_t &measured,
+                                                double room) {
+    const double fixedHeight = paragraph.lineHeight.rule == LineRule::Multiple || room < 0
+                                   ? 0
+                                   : std::min(paragraph.lineHeight.points(), std::max(1.0, room));
     auto found = cache_.find(paragraph.id);
     if (found == cache_.end() || found->second.revision != paragraph.revision ||
+        found->second.fixedHeight != fixedHeight ||
         found->second.width != width || found->second.start != from || found->second.label != label ||
         found->second.firstNote != firstNote || found->second.firstEndnote != firstEndnote) {
         ++measured;
@@ -371,14 +376,22 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
             line.shaped = std::move(fitted);
             // Fixed heights as Word 16 lays them out (measured from its PDFs): an exact line
             // has its baseline four fifths down whatever its font, and a minimum height adds
-            // its extra room above the text.
-            if (const auto fixed = paragraph.lineHeight; fixed.rule == LineRule::Exactly) {
-                line.shaped.ascent = fixed.points() * 0.8;
-                line.shaped.descent = fixed.points() * 0.2;
-            } else if (fixed.rule == LineRule::AtLeast)
-                line.shaped.ascent =
-                    std::max(line.shaped.ascent, fixed.points() - line.shaped.descent);
+            // its extra room above the text. A line taller than its writing area fills it; the
+            // baseline stays where Word has it as long as the text is still inside.
             line.height = (line.shaped.ascent + line.shaped.descent) * paragraph.lineSpacing;
+            if (fixedHeight > 0 && paragraph.lineHeight.rule == LineRule::Exactly) {
+                const double wanted = paragraph.lineHeight.points() * 0.8;
+                line.shaped.ascent =
+                    fixedHeight == paragraph.lineHeight.points()
+                        ? wanted
+                        : std::max(fixedHeight * 0.8,
+                                   std::min(wanted, fixedHeight - line.shaped.descent));
+                line.shaped.descent = fixedHeight - line.shaped.ascent;
+                line.height = fixedHeight;
+            } else if (fixedHeight > line.height) {
+                line.shaped.ascent = fixedHeight - line.shaped.descent;
+                line.height = fixedHeight;
+            }
             const double remaining = std::max(0.0, available - visibleWidth(line.shaped, text, fit));
             if (paragraph.alignment == Alignment::Justify && fit < text.size()) {
                 // The space ending the line hangs past the right edge (visibleWidth).
@@ -409,7 +422,7 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
         forget(paragraph.id);
         const auto bytes = approximateBytes(lines);
         found = cache_.emplace(paragraph.id, Cached{paragraph.revision, width, from,
-                                                    std::move(lines), label, firstNote,
+                                                    fixedHeight, std::move(lines), label, firstNote,
                                                     firstEndnote, bytes})
                     .first;
         cacheBytes_ += bytes;
@@ -1009,11 +1022,12 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         validateTables(document);
     auto measure = [&](const Paragraph &paragraph, double width, const std::u16string &label,
                        std::size_t firstNote,
-                       std::size_t firstEndnote = 1, std::size_t from = 0) -> const std::vector<Line> & {
+                       std::size_t firstEndnote = 1, std::size_t from = 0,
+                       std::optional<double> room = {}) -> const std::vector<Line> & {
         validateParagraphFormat(paragraph);
         liveIds.insert(paragraph.id);
         return this->measure(paragraph, width, label, firstNote, firstEndnote, from,
-                             result.measuredParagraphs);
+                             result.measuredParagraphs, room.value_or(availableHeight));
     };
     // Footnotes: numbered in reference order, laid out at the bottom of the page holding
     // their reference, below a short rule. Pagination keeps room for them.
@@ -1441,98 +1455,121 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             std::vector<NoteBlock> groupNotes;
             std::map<std::size_t, std::size_t> firstNotes;
             auto end = index;
-            for (; end < document.paragraphs.size(); ++end) {
-                const auto &p = *locals_[end].paragraph;
-                if (!p.cell || p.cell->tableId != cell.tableId || p.cell->row >= groupEnd)
-                    break;
-                const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
-                const auto row = merge ? merge->row : p.cell->row;
-                const auto column = merge ? merge->column : p.cell->column;
-                auto &box = boxes[{row, column}];
-                if (!box.seen) {
-                    box.row = row;
-                    box.column = column;
-                    box.rows = merge ? merge->rows : 1;
-                    box.columns = merge ? merge->columns : 1;
-                    box.first = end;
-                    box.padding = table.paddingAt(row, column);
-                    box.padding.top = rowTop[row - cell.row];
-                    box.padding.bottom = rowBottom[row + box.rows - 1 - cell.row];
-                    box.height = box.padding.top;
-                    box.seen = true;
-                }
-                box.first = std::min(box.first, end);
-                box.last = std::max(box.last, end);
-                const bool ghost =
-                    (row != p.cell->row || column != p.cell->column) && p.text().empty();
-                const double boxWidth = edges[column + box.columns] - edges[column];
-                if (!ghost)
-                    // Each visible cell has its own spacing predecessor. The cursor
-                    // already includes its after spacing; overlap adjacent margins.
-                    box.height += box.previousAfter
-                                      ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
-                                      : spaceBefore(end);
-                const auto firstNote = notesSoFar + 1;
-                firstNotes[end] = firstNote;
-                for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
-                    groupNotes.push_back(std::move(block));
-                notesSoFar += countNotes(p);
-                const auto firstEndnote = endnoteIds.size() + 1;
-                collectEndnotes(p);
-                const double writingWidth = boxWidth - box.padding.left - box.padding.right;
-                if (writingWidth < 1)
-                    throw std::runtime_error("Cell padding leaves no writing space");
-                for (auto line : measure(p, writingWidth, labels[end], firstNote, firstEndnote)) {
-                    line.paragraph = end;
-                    line.x += box.padding.left + edges[column];
-                    line.markerX += box.padding.left + edges[column];
-                    if (ghost) {
-                        line.baseline =
-                            std::max(box.padding.top, box.height - line.height) + line.shaped.ascent;
-                    } else {
-                        line.baseline = box.height + line.shaped.ascent;
-                        box.height += line.height;
-                    }
-                    box.lines.push_back(std::move(line));
-                }
-                if (!ghost) {
-                    box.height += spaceAfter(end);
-                    box.previousAfter = spaceAfter(end);
-                }
-            }
-            // Row heights: single-row cells first, then spanning cells stretch their last row.
             const auto rowHeight = [&](std::size_t row) {
                 return table.rowHeights.empty() ? RowHeight{} : table.rowHeights[row];
             };
-            std::vector<double> heights(groupEnd - cell.row, table.minimumRowHeight);
-            for (auto r = cell.row; r < groupEnd; ++r) {
-                const auto rule = rowHeight(r);
-                if (rule.rule == RowHeightRule::Exact)
-                    heights[r - cell.row] = rule.points;
-                else if (rule.rule == RowHeightRule::AtLeast)
-                    heights[r - cell.row] = std::max(heights[r - cell.row], rule.points);
-            }
-            for (const auto &[key, box] : boxes)
-                if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
-                    heights[box.row - cell.row] =
-                        std::max(heights[box.row - cell.row], box.height + box.padding.bottom);
-            for (const auto &[key, box] : boxes) {
-                if (box.rows == 1)
-                    continue;
-                double spanned = 0;
-                for (auto r = box.row; r < box.row + box.rows; ++r)
-                    spanned += heights[r - cell.row];
-                // Exact rows never grow. A spanning cell stretches the last flexible row.
-                if (box.height + box.padding.bottom > spanned)
-                    for (auto r = box.row + box.rows; r-- > box.row;)
-                        if (rowHeight(r).rule != RowHeightRule::Exact) {
-                            heights[r - cell.row] += box.height + box.padding.bottom - spanned;
-                            break;
-                        }
-            }
+            std::vector<double> heights;
             double groupHeight = 0;
-            for (auto h : heights)
-                groupHeight += h;
+            // Rows that cannot be split (headers, merged rows) must fit on one page. If exact
+            // or minimum line heights make them too tall, lay those lines out at the font's
+            // own height rather than refuse the document.
+            const auto notesBefore = notesSoFar;
+            const auto endnotesBefore = endnoteIds.size();
+            const bool splittable = groupEnd == cell.row + 1 && cell.row >= table.headerRows;
+            for (bool natural = false;; natural = true) {
+                bool fixedHeights = false;
+                boxes.clear();
+                groupNotes.clear();
+                firstNotes.clear();
+                end = index;
+                for (; end < document.paragraphs.size(); ++end) {
+                    const auto &p = *locals_[end].paragraph;
+                    if (!p.cell || p.cell->tableId != cell.tableId || p.cell->row >= groupEnd)
+                        break;
+                    const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
+                    const auto row = merge ? merge->row : p.cell->row;
+                    const auto column = merge ? merge->column : p.cell->column;
+                    auto &box = boxes[{row, column}];
+                    if (!box.seen) {
+                        box.row = row;
+                        box.column = column;
+                        box.rows = merge ? merge->rows : 1;
+                        box.columns = merge ? merge->columns : 1;
+                        box.first = end;
+                        box.padding = table.paddingAt(row, column);
+                        box.padding.top = rowTop[row - cell.row];
+                        box.padding.bottom = rowBottom[row + box.rows - 1 - cell.row];
+                        box.height = box.padding.top;
+                        box.seen = true;
+                    }
+                    box.first = std::min(box.first, end);
+                    box.last = std::max(box.last, end);
+                    const bool ghost =
+                        (row != p.cell->row || column != p.cell->column) && p.text().empty();
+                    const double boxWidth = edges[column + box.columns] - edges[column];
+                    if (!ghost)
+                        // Each visible cell has its own spacing predecessor. The cursor
+                        // already includes its after spacing; overlap adjacent margins.
+                        box.height += box.previousAfter
+                                          ? std::max(0.0, spaceBefore(end) - *box.previousAfter)
+                                          : spaceBefore(end);
+                    const auto firstNote = notesSoFar + 1;
+                    firstNotes[end] = firstNote;
+                    for (auto &block : notesIn(p, firstNote, 0, p.text().size()))
+                        groupNotes.push_back(std::move(block));
+                    notesSoFar += countNotes(p);
+                    const auto firstEndnote = endnoteIds.size() + 1;
+                    collectEndnotes(p);
+                    const double writingWidth = boxWidth - box.padding.left - box.padding.right;
+                    if (writingWidth < 1)
+                        throw std::runtime_error("Cell padding leaves no writing space");
+                    const double room = natural ? -1.0
+                                                : std::max(1.0, availableHeight - box.padding.top -
+                                                                    box.padding.bottom - spaceBefore(end));
+                    fixedHeights = fixedHeights || p.lineHeight.rule != LineRule::Multiple;
+                    for (auto line : measure(p, writingWidth, labels[end], firstNote, firstEndnote, 0, room)) {
+                        line.paragraph = end;
+                        line.x += box.padding.left + edges[column];
+                        line.markerX += box.padding.left + edges[column];
+                        if (ghost) {
+                            line.baseline =
+                                std::max(box.padding.top, box.height - line.height) + line.shaped.ascent;
+                        } else {
+                            line.baseline = box.height + line.shaped.ascent;
+                            box.height += line.height;
+                        }
+                        box.lines.push_back(std::move(line));
+                    }
+                    if (!ghost) {
+                        box.height += spaceAfter(end);
+                        box.previousAfter = spaceAfter(end);
+                    }
+                }
+                // Row heights: single-row cells first, then spanning cells stretch their last row.
+                heights.assign(groupEnd - cell.row, table.minimumRowHeight);
+                for (auto r = cell.row; r < groupEnd; ++r) {
+                    const auto rule = rowHeight(r);
+                    if (rule.rule == RowHeightRule::Exact)
+                        heights[r - cell.row] = rule.points;
+                    else if (rule.rule == RowHeightRule::AtLeast)
+                        heights[r - cell.row] = std::max(heights[r - cell.row], rule.points);
+                }
+                for (const auto &[key, box] : boxes)
+                    if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
+                        heights[box.row - cell.row] =
+                            std::max(heights[box.row - cell.row], box.height + box.padding.bottom);
+                for (const auto &[key, box] : boxes) {
+                    if (box.rows == 1)
+                        continue;
+                    double spanned = 0;
+                    for (auto r = box.row; r < box.row + box.rows; ++r)
+                        spanned += heights[r - cell.row];
+                    // Exact rows never grow. A spanning cell stretches the last flexible row.
+                    if (box.height + box.padding.bottom > spanned)
+                        for (auto r = box.row + box.rows; r-- > box.row;)
+                            if (rowHeight(r).rule != RowHeightRule::Exact) {
+                                heights[r - cell.row] += box.height + box.padding.bottom - spanned;
+                                break;
+                            }
+                }
+                groupHeight = 0;
+                for (auto h : heights)
+                    groupHeight += h;
+                if (natural || splittable || !fixedHeights || groupHeight <= availableHeight)
+                    break;
+                notesSoFar = notesBefore;
+                endnoteIds.resize(endnotesBefore);
+            }
             const bool keepRow = !table.rowCantSplit.empty() && table.rowCantSplit[cell.row];
             const bool canSplit = groupEnd == cell.row + 1 &&
                 cell.row >= table.headerRows &&
@@ -2155,9 +2192,13 @@ bool LayoutEngine::restore(const Document &document, Layout &layout, std::size_t
             return false;
         // The same measurement the composition placed (cached, or measured again: equal
         // inputs measure equal lines). Placing it moved only its x, baseline and page.
-        const auto &lines = measure(document.paragraphs[line.paragraph], line.measuredWidth,
-                                    line.label(), line.firstNote, line.firstEndnote,
-                                    line.measuredFrom, measured);
+        // A fixed line height that was limited to its writing area is limited the same way.
+        const auto &paragraph = document.paragraphs[line.paragraph];
+        const double room = line.height < paragraph.lineHeight.points()
+                                ? line.height
+                                : std::numeric_limits<double>::infinity();
+        const auto &lines = measure(paragraph, line.measuredWidth, line.label(), line.firstNote,
+                                    line.firstEndnote, line.measuredFrom, measured, room);
         const auto match = std::find_if(lines.begin(), lines.end(),
                                         [&](const Line &m) { return m.start == line.start; });
         if (match == lines.end() || match->end != line.end || match->height != line.height ||

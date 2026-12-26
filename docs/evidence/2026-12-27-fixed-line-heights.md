@@ -24,7 +24,11 @@ single-spaced Arial line.
 - Layout follows the rules above. External leading moved from the descent to the ascent.
 - DOCX, .doc, RTF and ODT read and write both rules; WFG27 stores them.
 - "Line spacing: custom…" dialog; the panel shows Custom… for a fixed height.
-- On DOCX import, a height taller than the page is limited to it, with a warning.
+- A line taller than the writing area of its own section, or of its table cell, fills it. The
+  document keeps its height; only layout limits it, so it survives saving and comes back when
+  the page grows. Imported copies say so once. In rows that cannot be split (repeated headers,
+  merged rows) such lines fall back to the font's own height if the rows would not fit.
+- A picture taller than an exact line is cut off at the line's top.
 
 ## Result
 
@@ -46,8 +50,25 @@ rounds positions by about this much.
 - **Saved file in Word:** the measurement document, saved by Wordforge and exported again by
   Word, has every baseline where the original has it (0.00 pt difference in all 44 cases).
 
+## Review of the first version (d3dfa27)
+
+A review found four regressions, fixed before merging, each with a regression test:
+
+| Finding | Cause | Now |
+|---|---|---|
+| RTF, ODT and .doc files with a 750 pt exact line did not open | Only DOCX import limited heights; layout refused the rest | One rule in layout for every format, native files, paste and page changes |
+| A 400 pt line became 251 pt because another section was shorter | DOCX import used the shortest section in the document | Each line uses its own section; values are never changed |
+| An ODT child style's exact 20 pt became its parent's 30 pt minimum | The two attributes were merged as separate properties | Either replaces the other; 16 combinations tested through default, named and automatic styles |
+| RTF `\sl-2147483648` overflowed | Absolute value taken before the range check | The signed value is checked first |
+
+Measured in Word 16.0.20625: an 800 pt exact line gets a page of its own with its baseline
+640 pt down, in the body and in a cell; in an exact 20 pt line only the bottom 16 pt of a
+picture shows; letters taller than an exact line are not cut off. Wordforge's PDFs of the same
+files agree within 0.1 pt, apart from the limits below.
+
 ## Limits
 
-- A picture in line with text taller than an exact line overlaps the lines above; Word clips it.
+- Where Word would push the text of an oversized line off the page, Wordforge keeps it inside
+  (400 pt on a page with 251 pt of room: Word's baseline is 320 pt down, Wordforge's 248).
 - HTML export writes single spacing for a fixed height.
 - Fonts with a typographic line gap (USE_TYPO_METRICS and a gap above 0) weren't measured.

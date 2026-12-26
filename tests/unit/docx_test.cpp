@@ -1631,12 +1631,35 @@ TEST(LineHeights, WordExactAndMinimumHeightsRoundTrip) {
         EXPECT_EQ(again.paragraphs[n].lineHeight, p[n].lineHeight) << n;
         EXPECT_DOUBLE_EQ(again.paragraphs[n].lineSpacing, p[n].lineSpacing) << n;
     }
-    // A line that could not fit on the page is limited to it instead of failing to open.
-    const auto tall = parseDocx(opc::write(wordDocument(
-        "<w:p><w:pPr><w:spacing w:line='30000' w:lineRule='exact'/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>")));
-    EXPECT_FALSE(tall.warnings.empty());
-    EXPECT_LT(tall.document.paragraphs[0].lineHeight.points(), tall.document.page.contentHeight());
-    EXPECT_NO_THROW(validateDocument(tall.document));
+}
+TEST(LineHeights, TallLinesKeepTheirValueWhateverTheSection) {
+    const std::string tall = "<w:spacing w:line='8000' w:lineRule='exact'/>",
+                      margins = "<w:pgMar w:top='1440' w:bottom='1440' w:left='1440' w:right='1440'/>";
+    auto word = wordDocument(
+        "<w:p><w:pPr>" + tall + "</w:pPr><w:r><w:t>a</w:t></w:r></w:p>"
+        "<w:p><w:pPr>" + tall + "<w:sectPr><w:pgSz w:w='11906' w:h='16838'/>" + margins +
+        "</w:sectPr></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"
+        "<w:p><w:pPr><w:pStyle w:val='Tall'/></w:pPr><w:r><w:t>c</w:t></w:r></w:p>"
+        "<w:sectPr><w:pgSz w:w='16838' w:h='7900'/>" + margins + "</w:sectPr>");
+    word["word/styles.xml"] =
+        "<w:styles xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+        "<w:style w:type='paragraph' w:styleId='Tall'><w:name w:val='Tall'/><w:pPr>" + tall +
+        "</w:pPr></w:style></w:styles>";
+    const auto opened = readDocumentFile(DocumentFormat::Docx, opc::write(word));
+    auto document = opened.document;
+    for (int pass = 0; pass < 2; ++pass) {
+        ASSERT_EQ(document.paragraphs.size(), 3u);
+        for (std::size_t n = 0; n < 3; ++n)
+            EXPECT_EQ(document.paragraphs[n].lineHeight, (LineHeight{LineRule::Exactly, 8000})) << n;
+        // Set by the style, so still following it.
+        EXPECT_FALSE(document.paragraphs[2].direct & LineSpacingField);
+        document = parseDocx(serializeDocx(document)).document;
+    }
+    // Only the last section is too short for its line; that is said once.
+    EXPECT_EQ(std::ranges::count(opened.warnings, std::string(tallLineWarning)), 1);
+    word["word/document.xml"].replace(word["word/document.xml"].find("w:h='7900'"), 10, "w:h='16838'");
+    EXPECT_EQ(std::ranges::count(readDocumentFile(DocumentFormat::Docx, opc::write(word)).warnings,
+                                 std::string(tallLineWarning)), 0);
 }
 TEST(Docx, IndentsAndJustificationBothWays) {
     const auto word = wordDocument(

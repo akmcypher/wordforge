@@ -430,6 +430,16 @@ void overlay(Properties &into, const Properties &from) {
         into[key] = value;
 }
 
+void overlayParagraph(Properties &into, const Properties &from) {
+    // An exact height or multiple and a minimum height are spellings of one property: either
+    // in a child style replaces whichever its parent has.
+    if (from.contains("fo:line-height") || from.contains("style:line-height-at-least")) {
+        into.erase("fo:line-height");
+        into.erase("style:line-height-at-least");
+    }
+    overlay(into, from);
+}
+
 void overlayCharacter(Properties &into, const Properties &from) {
     // Either spelling sets the face. A child font reference must replace a direct
     // family inherited from its parent, and vice versa.
@@ -662,7 +672,7 @@ struct Styles {
         if (!rule.resolved) {
             if (const auto *parent = resolve(family, rule.parent, depth + 1)) {
                 auto combined = *parent;
-                overlay(combined.paragraph, rule.paragraph);
+                overlayParagraph(combined.paragraph, rule.paragraph);
                 overlayCharacter(combined.text, rule.text);
                 combined.named |= rule.named;
                 rule = std::move(combined);
@@ -1222,7 +1232,7 @@ struct Importer {
         Properties character = styles.paragraphDefaults.text;
         if (const auto *rule =
                 styles.resolve("paragraph", attribute(node, "text:style-name").value())) {
-            overlay(paragraph, rule->paragraph);
+            overlayParagraph(paragraph, rule->paragraph);
             overlayCharacter(character, rule->text);
         }
         applyParagraph(p, paragraph, warnings);

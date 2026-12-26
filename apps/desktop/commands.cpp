@@ -186,8 +186,7 @@ void lineSpacingDialog(PageView *view, QWidget *parent) {
         QSignalBlocker block(amount);
         amount->setSuffix(index ? " pt" : " lines");
         amount->setSingleStep(index ? 1 : 0.05);
-        // A line has to fit on the page.
-        amount->setRange(1, index ? std::min(1584.0, view->sectionPage().contentHeight() - 1) : 3);
+        amount->setRange(1, index ? 1584 : 3); // Word's limits
         amount->setValue(index ? points : multiple);
     };
     rule->setCurrentIndex(static_cast<int>(fixed.rule));

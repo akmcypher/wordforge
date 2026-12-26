@@ -1,4 +1,5 @@
 #pragma once
+#include <limits>
 #include <array>
 #include "core/layout/chunked_vector.hpp"
 #include "core/typography/shaper.hpp"
@@ -210,6 +211,7 @@ class LayoutEngine {
         std::uint64_t revision;
         double width;
         std::size_t start = 0;
+        double fixedHeight = 0; // the exact or minimum height used, 0 for neither
         std::vector<Line> lines;
         std::u16string label; // the list label it was measured with
         std::size_t firstNote = 1, firstEndnote = 1;
@@ -248,9 +250,12 @@ class LayoutEngine {
     Layout paginate(const Document &, Layout *previous, const ComposeLimit *limit);
     // A paragraph's lines at `width` from offset `from`, measured or from the cache.
     // `measured` counts the paragraphs measured afresh.
+    // `room` limits an exact or minimum line height to the writing area it is placed in; a
+    // negative one lays such lines out at the font's own height.
     const std::vector<Line> &measure(const Paragraph &, double width, const std::u16string &label,
                                      std::size_t firstNote, std::size_t firstEndnote,
-                                     std::size_t from, std::size_t &measured);
+                                     std::size_t from, std::size_t &measured,
+                                     double room = std::numeric_limits<double>::infinity());
     Shaper &shaper_;
     std::unordered_map<std::uint64_t, Cached> cache_;
     std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;

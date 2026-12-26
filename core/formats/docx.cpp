@@ -3362,21 +3362,6 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         if (shrunk)
             warn(warnings, "Indents too wide for their page or table column were narrowed.");
     }
-    // A fixed line height taller than the shortest page would not lay out: limit it.
-    double shortest = document.page.contentHeight();
-    for (const auto &paragraph : document.paragraphs)
-        if (paragraph.sectionBreak)
-            shortest = std::min(shortest, paragraph.sectionBreak->page.contentHeight());
-    if (std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
-                    [&](const Paragraph &p) { return p.lineHeight.points() > shortest - 1; })) {
-        document.paragraphs.editEach([&](Paragraph &paragraph) {
-            if (paragraph.lineHeight.points() > shortest - 1) {
-                paragraph.setLineHeight(paragraph.lineHeight.rule, shortest - 1);
-                paragraph.direct |= LineSpacingField;
-            }
-        });
-        warn(warnings, "Line heights taller than the page were limited to it.");
-    }
     // Pictures larger than their column or the page would not lay out: scale them down.
     if (!document.images.empty()) {
         const double content = document.page.contentWidth();

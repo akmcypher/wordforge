@@ -2778,6 +2778,45 @@ class DesktopTest : public QObject {
         view->undo();
         QVERIFY(height() == (wf::LineHeight{wf::LineRule::Exactly, 400}));
     }
+    void lineSpacingDialogCancelsAndUndoesAcrossSections() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        wf::Editor e;
+        e.replace(u"long page\nshort page");
+        e.document.paragraphs.edit(0).sectionBreak = wf::SectionBreak{e.document.page, false};
+        e.document.page.height = 400;
+        view->setDocument(e.document);
+        view->selectAll();
+        auto *action = window.findChild<QAction *>("lineSpacingOptionsAction");
+        const auto choose = [&](QDialogButtonBox::StandardButton button) {
+            QTimer::singleShot(0, &window, [&window, button] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                dialog->findChild<QComboBox *>("lineSpacingRule")->setCurrentIndex(1);
+                dialog->findChild<QDoubleSpinBox *>("lineSpacingAmount")->setValue(600);
+                dialog->findChild<QDialogButtonBox *>()->button(button)->click();
+            });
+            action->trigger();
+        };
+        choose(QDialogButtonBox::Cancel);
+        for (int n = 0; n < 2; ++n)
+            QVERIFY(view->document().paragraphs[n].lineHeight == wf::LineHeight{});
+        choose(QDialogButtonBox::Ok);
+        // Both keep 600 pt; the second section's page is shorter and shows it at its height.
+        for (int n = 0; n < 2; ++n)
+            QVERIFY(view->document().paragraphs[n].lineHeight ==
+                    (wf::LineHeight{wf::LineRule::Exactly, 12000}));
+        QCOMPARE(view->layout().lines[0].height, 600.0);
+        QCOMPARE(view->layout().lines[1].height, view->document().page.contentHeight());
+        view->undo();
+        QVERIFY(view->document().paragraphs[0].lineHeight == wf::LineHeight{});
+        QVERIFY(view->document().paragraphs[1].lineHeight == wf::LineHeight{});
+        view->redo();
+        QVERIFY(view->document().paragraphs[1].lineHeight ==
+                (wf::LineHeight{wf::LineRule::Exactly, 12000}));
+    }
     void marginsDialogSetsEachSide() {
         wf::MainWindow window;
         window.show();
