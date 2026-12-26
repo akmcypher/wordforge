@@ -1,6 +1,6 @@
 # Native WFG schema and migration
 
-**WFG29 (tables inside table cells; 0.6.30, not yet released)** adds:
+**WFG29 (tables inside table cells; 0.6.30)** adds:
 - **Nested tables:** `inTable`, `inRow` and `inColumn` on `table`, always together: the cell of
   another table that holds it, with zero-based indices. The other table comes first, and tables
   are at most 8 deep. Its paragraphs name the inner table; they stand between those of the
