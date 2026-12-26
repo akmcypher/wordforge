@@ -26,13 +26,13 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.26 | 51fd1d9 | Published 2026-12-12 with tag v0.6.26 (run 48863212176) |
-| Snap edge (amd64 189 / arm64 188) | 0.6.26-preview | 51fd1d9 | Publication run 48863197681 passed |
-| Snap stable (amd64 189 / arm64 188) | 0.6.26-preview | 51fd1d9 | Verified promotion run 48866238759 |
+| GitHub release (Windows x64/ARM64) | 0.6.27 | 8244bfc | Published 2026-12-27 with tag v0.6.27 (run 51991580149), checksums verified |
+| Snap edge (amd64 190 / arm64 191) | 0.6.27-preview | 8244bfc | Publication run 51991570649 passed |
+| Snap stable (amd64 190 / arm64 191) | 0.6.27-preview | 8244bfc | Verified promotion run 51994271444 |
 
-Published channels read WFG1–25, including native files over 64 MiB of XML that 0.6.25
-cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry over to
-0.6.27 (see `docs/compat/0.6.27.md`).
+Published channels read WFG1–26. Previous release: 0.6.26 (51fd1d9), which cannot open WFG26.
+Release notes are in `docs/releases/v0.6.27.md`. Open items carry over to 0.6.28 (see
+`docs/compat/0.6.28.md`).
 
 ## 0.6.28 (on a branch, not released)
 
@@ -46,9 +46,8 @@ cannot open. Release notes are in `docs/releases/v0.6.26.md`. Open items carry o
 
 ## 0.6.27 engineering hardening
 
-- 0.6.27 is prepared (`docs/releases/v0.6.27.md`); its open items carry over to 0.6.28,
-  tracked in `docs/compat/0.6.28.md`. The release state table is updated once the tag's
-  installers, edge snaps and stable promotion are verified.
+- 0.6.27 is released (2026-12-27); its open items carry over to 0.6.28, tracked in
+  `docs/compat/0.6.28.md`.
 - 0.6.26 is released; its open items carry over to 0.6.27, tracked in
   `docs/compat/0.6.27.md`.
 - **Theme fonts:** text and styles that take their font from the Word theme ("Body" and

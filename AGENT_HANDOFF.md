@@ -6,6 +6,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.27 is released (2026-12-27, tag v0.6.27, commit 8244bfc): GitHub release with
+  Windows x64/ARM64 installers (run 51991580149), and Snap stable amd64 190 / arm64 191
+  (promotion run 51994271444). It adds theme fonts (WFG26). WFG27 (fixed line heights) is
+  for 0.6.28; add further format changes to it until that ships. Remaining items:
+  `docs/compat/0.6.28.md`.
+
 - 0.6.26 is released (2026-12-12, tag v0.6.26, commit 51fd1d9): GitHub release with
   Windows x64/ARM64 installers (run 48863212176), and Snap stable amd64 189 / arm64 188
   (promotion run 48866238759). Remaining items carry over to 0.6.27 as listed in

@@ -92,6 +92,10 @@ tables/images, broader desktop testing and recovery across upgrades remain open.
 
 ## Publication record
 
+* 2026-12-27 IST: stable updated to 0.6.27-preview, amd64 revision 190 / ARM64 191,
+  source 8244bfc232f5c77e16828407253d54ed81946c9d (tag v0.6.27). Edge run 51991570649
+  passed strict-confinement checks. Promotion run 51994271444 verified both archives
+  before release and the public stable pointers afterward.
 * 2026-11-29 IST: stable updated to 0.6.16-preview, amd64 revision 107 / ARM64 106,
   source e122fba1623f8c1b31c1c682ca6d2361cf3dafcb (tag v0.6.16). Edge run 46254102088
   passed strict-confinement checks. Promotion run 46256256751 verified both archives
