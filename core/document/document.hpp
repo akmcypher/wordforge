@@ -20,8 +20,8 @@
 namespace wf {
 struct CharacterStyle {
     TextBaseline baseline = TextBaseline::Normal;
+    ThemeFont themeFont; // the Word theme font `family` came from; here to fill padding
     std::string family = "Arial";
-    ThemeFont themeFont; // the Word theme font `family` came from, if any
     double size = 12;
     bool bold = false, italic = false, underline = false;
     UnderlineStyle underlineStyle = UnderlineStyle::Single;

@@ -34,10 +34,11 @@ ThemeColor parseThemeColorText(const std::string &, std::uint32_t color); // thr
 // (minor) font. `family` is a hash of the name it stood for when read; like a theme colour,
 // the reference counts only while the font is still that one, so choosing another font
 // drops it without further bookkeeping.
+// Four bytes, as every run holds one.
 enum class ThemeFontSlot : std::uint8_t { None, Major, Minor };
 struct ThemeFont {
-    ThemeFontSlot slot = ThemeFontSlot::None;
-    std::uint32_t family = 0;
+    std::uint32_t slot : 2 = 0; // a ThemeFontSlot
+    std::uint32_t family : 30 = 0;
     bool operator==(const ThemeFont &) const = default;
 };
 ThemeFont makeThemeFont(ThemeFontSlot slot, const std::string &family);

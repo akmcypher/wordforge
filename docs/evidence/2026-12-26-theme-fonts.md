@@ -15,6 +15,7 @@ showed the right font, but saved its plain name, so the text no longer followed 
   own (preserved) theme still names that font, because Word follows the theme, not the name.
 - WFG26 stores `themeFont="major|minor"`, only in documents that use it. 0.6.26 and earlier
   cannot open those.
+- The reference takes four bytes that were padding, so a run is no larger than before.
 - Layout and rendering are unchanged: the font shown is the same.
 
 ## Verification

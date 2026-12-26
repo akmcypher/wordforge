@@ -103,11 +103,11 @@ std::optional<ThemeColor> activeTheme(const ThemeColor &theme, std::uint32_t col
     return theme;
 }
 namespace {
-std::uint32_t familyHash(const std::string &family) { // FNV-1a
+std::uint32_t familyHash(const std::string &family) { // FNV-1a, folded to 30 bits
     std::uint32_t hash = 2166136261u;
     for (const unsigned char ch : family)
         hash = (hash ^ ch) * 16777619u;
-    return hash;
+    return (hash >> 30) ^ (hash & 0x3fffffffu);
 }
 // Whether two styles name their font differently: another font, or the same one once from
 // the theme and once not.
@@ -118,12 +118,16 @@ bool fontsDiffer(const CharacterStyle &a, const CharacterStyle &b) {
 }
 } // namespace
 ThemeFont makeThemeFont(ThemeFontSlot slot, const std::string &family) {
-    return slot == ThemeFontSlot::None ? ThemeFont{} : ThemeFont{slot, familyHash(family)};
+    ThemeFont font;
+    if (slot != ThemeFontSlot::None) {
+        font.slot = static_cast<std::uint32_t>(slot) & 3u;
+        font.family = familyHash(family) & 0x3fffffffu;
+    }
+    return font;
 }
 ThemeFontSlot activeThemeFont(const ThemeFont &font, const std::string &family) {
-    return font.slot != ThemeFontSlot::None && font.family == familyHash(family)
-               ? font.slot
-               : ThemeFontSlot::None;
+    return font.slot && font.family == familyHash(family) ? static_cast<ThemeFontSlot>(font.slot)
+                                                           : ThemeFontSlot::None;
 }
 std::string themeColorText(const ThemeColor &theme) {
     static const char *digits = "0123456789ABCDEF";
