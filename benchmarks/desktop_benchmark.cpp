@@ -13,6 +13,8 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
+#include <QScrollBar>
+#include <optional>
 #include <QPainter>
 #include <algorithm>
 #include <charconv>
@@ -380,6 +382,127 @@ int main(int argc, char **argv) {
                     "%d,%zu,%.1f,%.2f,%.2f,%.2f\n",
                     paragraphs, view->layout().pageCount, committed, handled,
                     reflowed.nsecsElapsed() / 1e6, longest);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--report") == 0) {
+        int pages = 1000;
+        const std::string_view kind = argc > 3 ? argv[3] : "many";
+        if (argc > 4 || (argc > 2 && !positiveInt(argv[2], pages)) ||
+            (kind != "many" && kind != "one" && kind != "merged" && kind != "prose")) {
+            std::fputs("Usage: wordforge_desktop_benchmark --report [pages] [many|one|merged|prose]\n",
+                       stderr);
+            return 2;
+        }
+        // About `pages` pages of ordinary text with a 12 x 4 table on each (many), or tables of
+        // 1000 rows (one), joined in tens by a merged label (merged), or paragraphs of about a
+        // hundred words without tables (prose). Times the first
+        // view, typing and undo near the start, middle and end, and scrolling by a page.
+        wf::Document document;
+        document.paragraphs.clear();
+        const auto text = [&](std::u16string content, std::optional<wf::TableCell> cell) {
+            wf::Paragraph paragraph(document.allocateId());
+            paragraph.runs = {{std::move(content), {}}};
+            paragraph.cell = cell;
+            document.paragraphs.push_back(std::move(paragraph));
+        };
+        const auto table = [&](std::size_t rows, bool merged) {
+            wf::Table value;
+            value.id = document.allocateId();
+            value.rows = rows;
+            value.columns = 4;
+            value.headerRows = 1;
+            if (merged)
+                for (std::size_t row = 1; row + 10 <= rows; row += 10)
+                    value.merges.push_back({row, 0, 10, 1});
+            for (std::size_t row = 0; row < rows; ++row)
+                for (std::size_t column = 0; column < 4; ++column)
+                    text(merged && row && column == 0 && (row - 1) % 10 ? u"" : u"Cell text",
+                         wf::TableCell{value.id, row, column});
+            document.tables.push_back(std::move(value));
+        };
+        const std::u16string body = u"Body text of a report with tables, long enough to wrap onto "
+                                    u"a second line of the page as ordinary paragraphs do.";
+        if (kind == "prose") {
+            const std::u16string words[] = {u"report", u"of", u"the", u"committee", u"on", u"public",
+                                            u"works", u"and", u"finance", u"for", u"this", u"year"};
+            for (int n = 0; n < pages * 6; ++n) {
+                std::u16string paragraph;
+                for (int word = 0; word < 100; ++word)
+                    paragraph += (word ? u" " : u"") + words[(word * 7 + n * 5 + word / 9) % 12];
+                text(paragraph, std::nullopt);
+            }
+        } else if (kind == "many")
+            for (int page = 0; page < pages; ++page) {
+                for (int n = 0; n < 8; ++n)
+                    text(body, std::nullopt);
+                table(12, false);
+            }
+        else
+            for (int rows = pages * 29; rows > 0; rows -= 1000) { // a table holds 1000 rows
+                text(body, std::nullopt);
+                table(static_cast<std::size_t>(std::clamp(rows, 2, 1000)), kind == "merged");
+            }
+        text(body, std::nullopt);
+        const auto count = document.paragraphs.size();
+        wf::MainWindow window;
+        auto *view = window.pageView();
+        QElapsedTimer opened;
+        opened.start();
+        view->setDocument(std::move(document));
+        window.show();
+        QImage target(view->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+        view->viewport()->render(&target);
+        const auto first = opened.nsecsElapsed() / 1e6;
+        double longest = 0;
+        while (!view->layout().complete) {
+            QElapsedTimer pass;
+            pass.start();
+            QApplication::processEvents();
+            longest = std::max(longest, pass.nsecsElapsed() / 1e6);
+        }
+        const auto complete = opened.nsecsElapsed() / 1e6;
+        view->setFocus();
+        const auto timed = [&](auto action) {
+            QElapsedTimer timer;
+            timer.start();
+            action();
+            view->viewport()->render(&target);
+            return timer.nsecsElapsed() / 1e6;
+        };
+        const auto median = [](std::vector<double> samples) {
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        std::printf("kind,pages,paragraphs,first_view_ms,paginated_ms,longest_pass_ms,peak_mib\n"
+                    "%s,%zu,%zu,%.1f,%.1f,%.1f,%.1f\nplace,type_ms,max_type_ms,undo_ms,settled_ms\n",
+                    kind.data(), view->layout().pageCount, count, first, complete, longest, peakMiB());
+        for (const auto &[place, at] : {std::pair{"start", std::size_t{2}},
+                                        std::pair{"middle", count / 2}, std::pair{"end", count - 1}}) {
+            view->selectRange({{at, 0}, {at, 0}});
+            std::vector<double> typed, undone;
+            for (int n = 0; n < 9; ++n)
+                typed.push_back(timed([&] { view->insertText(QStringLiteral("x")); }));
+            QElapsedTimer settled;
+            settled.start();
+            while (!view->layout().complete)
+                QApplication::processEvents();
+            const auto rest = settled.nsecsElapsed() / 1e6;
+            for (int n = 0; n < 5; ++n)
+                undone.push_back(timed([&] { view->undo(); }));
+            while (!view->layout().complete)
+                QApplication::processEvents();
+            std::printf("%s,%.2f,%.2f,%.2f,%.1f\n", place, median(typed),
+                        *std::max_element(typed.begin(), typed.end()), median(undone), rest);
+        }
+        std::vector<double> scrolled;
+        auto *bar = view->verticalScrollBar();
+        for (int n = 0; n < 40; ++n)
+            scrolled.push_back(timed([&] {
+                bar->setValue(static_cast<int>(static_cast<double>(bar->maximum()) * n / 40) +
+                              (n % 2) * bar->pageStep());
+            }));
+        std::printf("scroll_ms,max_scroll_ms\n%.2f,%.2f\n", median(scrolled),
+                    *std::max_element(scrolled.begin(), scrolled.end()));
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--long") == 0) {

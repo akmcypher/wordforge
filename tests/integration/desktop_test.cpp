@@ -2857,6 +2857,65 @@ class DesktopTest : public QObject {
         QCOMPARE(header(1), QString("all"));
         QVERIFY(!wf::sectionBands(view->document()));
     }
+    void rapidEditsWhilePaginatingEndWithTheFullLayout() {
+        wf::Editor e;
+        const std::u16string prose = u"Wrapped text of a long report, typed into while the rest of "
+                                     u"it is still being paginated in the background, over and over. ";
+        for (int block = 0; block < 60; ++block) {
+            for (int n = 0; n < 4; ++n)
+                e.replace(prose + prose + prose + u"\n");
+            if (block % 5 == 2) {
+                e.insertTable(14, 3);
+                const auto after = e.document.paragraphs.size() - 1; // go on below the table
+                e.selection = {{after, 0}, {after, 0}};
+            }
+            if (block % 20 == 19)
+                e.insertSectionBreak(false);
+        }
+        e.document.page.header.left = u"{PAGE}";
+        for (std::size_t t = 0; t < e.document.tables.size(); ++t) {
+            e.document.tables[t].merges = {{1, 0, 9, 1}};
+            e.document.tables[t].headerRows = 1;
+        }
+        e.selection = {{0, 0}, {0, 0}};
+        wf::MainWindow window;
+        window.resize(900, 700);
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument(e.document);
+        const auto count = view->document().paragraphs.size();
+        int unfinished = 0;
+        for (int round = 0; round < 40; ++round) {
+            // Places before, in and after what is being paginated, some in tables.
+            const std::size_t at = (static_cast<std::size_t>(round) * 37) % (round % 4 ? 30 : count);
+            view->selectRange({{at, 0}, {at, 0}});
+            if (round % 7 == 6)
+                view->undo();
+            else
+                view->insertText(round % 3 ? QString("typed words ") : QString(300, 'w'));
+            unfinished += !view->layout().complete;
+            for (int pass = 0; pass < round % 3; ++pass)
+                QApplication::processEvents();
+        }
+        QVERIFY(unfinished > 5); // edits did overtake the background work
+        QTRY_VERIFY_WITH_TIMEOUT(view->layout().complete, 30000);
+        wf::Shaper shaper(wf::systemFontFiles());
+        const auto full = wf::LayoutEngine(shaper).compose(view->document());
+        const auto &shown = view->layout();
+        QCOMPARE(shown.pageCount, full.pageCount);
+        QCOMPARE(shown.lines.size(), full.lines.size());
+        QCOMPARE(shown.cells.size(), full.cells.size());
+        for (std::size_t n = 0; n < full.lines.size(); ++n)
+            if (shown.lines[n].start != full.lines[n].start || shown.lines[n].end != full.lines[n].end ||
+                shown.lines[n].page != full.lines[n].page || shown.lines[n].baseline != full.lines[n].baseline)
+                QFAIL(qPrintable(QString("line %1 differs").arg(n)));
+        for (std::size_t n = 0; n < full.cells.size(); ++n)
+            QVERIFY(shown.cells[n].y == full.cells[n].y && shown.cells[n].page == full.cells[n].page);
+        const auto furniture = shown.furniture(), expected = full.furniture();
+        QCOMPARE(furniture.size(), expected.size());
+        for (std::size_t n = 0; n < expected.size(); ++n)
+            QVERIFY(furniture[n].shaped.runs[0].text == expected[n].shaped.runs[0].text);
+    }
     void marginsDialogSetsEachSide() {
         wf::MainWindow window;
         window.show();

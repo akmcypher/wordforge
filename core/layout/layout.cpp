@@ -312,6 +312,30 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
         std::size_t start = from;
         auto complete = shapeRange(from, text.size());
         const bool singleLine = visibleWidth(complete, text, text.size()) <= lineWidth(from);
+        // Shaping is by far the slowest step, so a line's end is looked up in the widths of
+        // the paragraph shaped once and only then shaped to make sure, instead of shaping the
+        // line anew for every place it could break. Tabs depend on where the line starts, so
+        // lines with them are still tried one by one.
+        const bool estimates = !singleLine && std::none_of(complete.runs.begin(), complete.runs.end(),
+                                                           [](const GlyphRun &run) { return run.tab; });
+        std::vector<int32_t> places;      // where a line may end, in order
+        std::vector<double> widths;       // the width of text[from, i), for each i
+        if (estimates) {
+            for (auto at = ubrk_following(breaks.get(), static_cast<int32_t>(from)); at != UBRK_DONE;
+                 at = ubrk_next(breaks.get()))
+                places.push_back(at);
+            widths.assign(text.size() + 1, 0);
+            for (const auto &run : complete.runs) {
+                double rest = run.width; // a picture, note or equation counts at its start
+                for (const auto &glyph : run.glyphs) {
+                    widths[glyph.cluster + 1] += glyph.advance;
+                    rest -= glyph.advance;
+                }
+                widths[run.start + 1] += rest;
+            }
+            for (std::size_t i = 1; i < widths.size(); ++i)
+                widths[i] += widths[i - 1];
+        }
         do {
             const double available = lineWidth(start);
             std::size_t fit = start;
@@ -331,8 +355,43 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
                     }
                 }
             }
+            if (estimates) {
+                const auto fits = [&](const ShapedLine &line, int32_t end) {
+                    return visibleWidth(line, text, static_cast<std::size_t>(end)) <= available;
+                };
+                const auto estimate = [&](int32_t end) {
+                    auto last = static_cast<std::size_t>(end); // spaces ending a line hang
+                    while (last > start && text[last - 1] == u' ')
+                        --last;
+                    return widths[last] - widths[start];
+                };
+                const auto first = std::upper_bound(places.begin(), places.end(),
+                                                    static_cast<int32_t>(start));
+                auto next = std::partition_point(first, places.end(), [&](int32_t end) {
+                    return estimate(end) <= available;
+                });
+                // The last place that seems to fit; back from it while it does not.
+                while (next != first && fit == start) {
+                    auto candidate = shapeRange(start, static_cast<std::size_t>(*(next - 1)));
+                    if (fits(candidate, *(next - 1))) {
+                        fit = static_cast<std::size_t>(*(next - 1));
+                        fitted = std::move(candidate);
+                    } else
+                        --next;
+                }
+                // And on from it while the next one does, unless that is clearly too wide:
+                // a line shaped on its own differs from the estimate by a little kerning.
+                constexpr double certain = 4;
+                for (; next != places.end() && estimate(*next) <= available + certain; ++next) {
+                    auto candidate = shapeRange(start, static_cast<std::size_t>(*next));
+                    if (!fits(candidate, *next))
+                        break;
+                    fit = static_cast<std::size_t>(*next);
+                    fitted = std::move(candidate);
+                }
+            }
             for (auto boundary =
-                     singleLine ? UBRK_DONE
+                     singleLine || estimates ? UBRK_DONE
                                 : ubrk_following(breaks.get(), static_cast<int32_t>(start));
                  boundary != UBRK_DONE; boundary = ubrk_next(breaks.get())) {
                 if (!paragraph.tabs.empty() && boundary < static_cast<int32_t>(text.size()) &&
@@ -2515,6 +2574,15 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     pageBands_ = std::move(pageBands);
     generation_ = result.generation = ++generations;
     return result;
+}
+ChunkedVector<CellRectangle>::Range Layout::cellsOnPage(std::size_t page) const {
+    const auto begin = std::lower_bound(
+        cells.begin(), cells.end(), page,
+        [](const CellRectangle &cell, std::size_t number) { return cell.page < number; });
+    const auto end = std::upper_bound(
+        begin, cells.end(), page,
+        [](std::size_t number, const CellRectangle &cell) { return number < cell.page; });
+    return {begin, end};
 }
 ChunkedVector<Line>::Range Layout::linesOnPages(std::size_t first, std::size_t last) const {
     const auto begin = std::lower_bound(

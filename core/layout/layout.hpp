@@ -107,6 +107,8 @@ struct Layout {
         return index < pageStyles.size() ? pageStyles[index] : page;
     }
     ImageResources images;
+    // The table cells on `page`; cells are kept in page order.
+    ChunkedVector<CellRectangle>::Range cellsOnPage(std::size_t page) const;
     // The body lines on pages [first, last], found by binary search (lines are in page
     // order).
     ChunkedVector<Line>::Range linesOnPages(std::size_t first, std::size_t last) const;

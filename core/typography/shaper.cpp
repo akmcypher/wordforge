@@ -295,6 +295,7 @@ std::string romanNumeral(std::size_t number) {
 }
 ShapedLine Shaper::shape(const Paragraph &paragraph, std::size_t start, std::size_t end,
                          std::size_t firstNote, std::size_t firstEndnote, double lineOrigin) {
+    ++shapeCount_;
     const auto text = paragraph.text();
     // Only paragraphs with capitals pay for a shown copy of the text.
     std::u16string capitals;

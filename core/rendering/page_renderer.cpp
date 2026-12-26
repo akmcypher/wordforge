@@ -218,9 +218,7 @@ std::string pageKey(const Layout &layout, std::size_t page) {
     for (const auto &[notePage, noteY] : layout.noteSeparators)
         if (notePage == page)
             keyValue(key, noteY);
-    for (const auto &cell : layout.cells) {
-        if (cell.page != page)
-            continue;
+    for (const auto &cell : layout.cellsOnPage(page)) {
         keyValue(key, cell.x);
         keyValue(key, cell.y);
         keyValue(key, cell.width);
@@ -412,15 +410,15 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
     };
     paintFloating(true);
     // Cell fills first, then every border over them.
-    for (const auto &cell : layout.cells)
-        if (cell.page == page && cell.fill) {
+    for (const auto &cell : layout.cellsOnPage(page))
+        if (cell.fill) {
             SkPaint fill;
             fill.setColor(cell.fill);
             canvas->drawRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height), fill);
         }
     // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
     // the corners by half their width so that sides meet like a rectangle's.
-    for (const auto &cell : layout.cells)
+    for (const auto &cell : layout.cellsOnPage(page))
         if (cell.page == page)
             for (int side = 0; side < 6; ++side) {
                 const auto &line = cell.borders[side];

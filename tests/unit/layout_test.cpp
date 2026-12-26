@@ -1910,6 +1910,55 @@ TEST(FixedLines, IncrementalLayoutAgreesWhenAPageShrinks) {
     }
     EXPECT_DOUBLE_EQ(layout.lines[0].height, 400);
 }
+// Lines are broken from the widths of the paragraph shaped once: see
+// docs/evidence/2026-12-27-line-breaking-cost.md.
+TEST(LineBreaking, LinesHoldAsManyWordsAsFitInFewShapings) {
+    Shaper shaper(systemFontFiles());
+    std::uint32_t seed = 7;
+    const auto pick = [&](std::uint32_t n) { return (seed = seed * 1103515245u + 12345u) / 65536 % n; };
+    const std::u16string words[] = {u"AVATAR", u"To", u"office", u"waffle", u"of", u"committee", u"Ty",
+                                    u"\u0645\u0631\u062d\u0628\u0627", u"\u05e9\u05dc\u05d5\u05dd"};
+    for (int round = 0; round < 12; ++round) {
+        Editor e;
+        for (int n = 0; n < 12; ++n) {
+            std::u16string piece;
+            for (int w = 0; w < 12; ++w)
+                piece += words[pick(round % 3 ? 7 : 9)] + (pick(9) ? u" " : u"   ");
+            e.typingStyle.size = 8.0 + pick(14);
+            e.typingStyle.bold = pick(3) == 0;
+            e.typingStyle.spacing = pick(4) ? 0 : 1.5;
+            e.replace(piece);
+        }
+        e.document.page.marginRight = 60 + 25 * round;
+        const auto &paragraph = e.document.paragraphs[0];
+        const auto text = paragraph.text();
+        const double available = e.document.page.contentWidth();
+        LayoutEngine engine(shaper);
+        const auto before = shaper.shapeCount();
+        const auto layout = engine.compose(e.document);
+        const auto lines = layout.lines.size();
+        ASSERT_GT(lines, 5u);
+        // Once for the paragraph, then its line and the one a word longer.
+        EXPECT_LE(shaper.shapeCount() - before, 1 + 4 * lines) << round;
+        const auto visible = [&](std::size_t from, std::size_t to) {
+            while (to > from && text[to - 1] == u' ')
+                --to;
+            return shaper.shape(paragraph, from, to, 1, 1, 0).width;
+        };
+        std::size_t start = 0;
+        for (const auto &line : layout.lines) {
+            EXPECT_EQ(line.start, start);
+            EXPECT_LE(visible(line.start, line.end), available + 0.01) << round;
+            if (line.end < text.size()) {
+                auto next = text.find(u' ', line.end);
+                next = next == std::u16string::npos ? text.size() : next;
+                EXPECT_GT(visible(line.start, next), available - 0.01) << round;
+            }
+            start = line.end;
+        }
+        EXPECT_EQ(start, text.size());
+    }
+}
 TEST(Layout, UnequalMarginsPlaceTextHeadersAndFooters) {
     auto editor = threePages();
     Shaper shaper(systemFontFiles());

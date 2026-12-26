@@ -48,6 +48,9 @@ Release notes are in `docs/releases/v0.6.27.md`. Open items carry over to 0.6.28
 - **Sections:** each can have its own headers, footers, title page, page number start and
   format, and header distances; they used to be reduced to one set on opening and saving. See
   `docs/evidence/2026-12-27-section-headers.md`.
+- **Speed:** wrapped text is laid out about eight times faster (500 pages of prose: 20.2 to
+  2.4 s; the longest keystroke 0.94 to 0.12 s), with the same layout. See
+  `docs/evidence/2026-12-27-line-breaking-cost.md`.
 - See `docs/evidence/2026-12-27-fixed-line-heights.md`.
 
 ## 0.6.27 engineering hardening

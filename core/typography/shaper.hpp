@@ -48,6 +48,8 @@ class Shaper {
     Shaper &operator=(const Shaper &) = delete;
     // `firstNote` and `firstEndnote` are the numbers shown for the paragraph's first
     // footnote and endnote references (endnotes as lower-case Roman numerals).
+    // How many ranges were shaped so far, the slowest step of layout (for tests).
+    std::size_t shapeCount() const { return shapeCount_; }
     ShapedLine shape(const Paragraph &, std::size_t start, std::size_t end,
                      std::size_t firstNote = 1, std::size_t firstEndnote = 1,
                      double lineOrigin = 0);
@@ -55,6 +57,7 @@ class Shaper {
     std::size_t cachedFontChoices() const;
 
   private:
+    std::size_t shapeCount_ = 0;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
