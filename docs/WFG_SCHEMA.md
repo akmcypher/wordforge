@@ -1,6 +1,6 @@
 # Native WFG schema and migration
 
-**WFG28 (formatted headers and footers; 0.6.29, not yet released)** adds:
+**WFG28 (formatted headers and footers; 0.6.29)** adds:
 - **Formatted headers:** `p` elements inside `header`, `footer`, `evenHeader`, `evenFooter`,
   `firstHeader` and `firstFooter`, written like the document's paragraphs with every property
   marked as direct. Their `id` is always 1 and means nothing. `{PAGE}` and `{NUMPAGES}` in the

@@ -62,7 +62,7 @@ documents and report anything that loses data.
 ## Not yet
 
 Word 97–2003 `.doc`, RTF and OpenDocument `.odt` files; unequal margins and columns,
-per-section headers, floating or wrapped
+floating or wrapped
 pictures, equations and citations. Visual caret movement through mixed-direction text
 and screen-reader accessibility are incomplete. Details are in
 [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) and

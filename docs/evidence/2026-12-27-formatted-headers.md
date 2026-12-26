@@ -27,7 +27,7 @@ Measured from Word 16.0.20625's PDFs of generated documents:
   72 pt is left for text.
 - Headers and footers are drawn behind the rest of the page, as in Word, so a letterhead
   picture reaching into the text no longer covers it.
-- WFG28 (not released) stores them, only when used.
+- WFG28 stores them, only when used.
 - Header and footer dialog: formatted ones are marked, and keep their formatting unless their
   text is changed there.
 - Text that ends exactly at the margin after a right tab, as in Word's Header style, no longer
