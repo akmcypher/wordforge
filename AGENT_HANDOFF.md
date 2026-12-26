@@ -6,11 +6,15 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.29 is released (2026-12-27, tag v0.6.29, commit 1d0e113): GitHub release with
+  Windows x64/ARM64 installers (run 52010688415), and Snap stable amd64 200 / arm64 199
+  (promotion run 52012983181). It adds WFG28 (formatted headers and footers), which is now
+  frozen: new format changes need WFG29. Remaining items: `docs/compat/0.6.30.md`.
+
 - 0.6.28 is released (2026-12-27, tag v0.6.28, commit 4264d78): GitHub release with
   Windows x64/ARM64 installers (run 52002213747), and Snap stable amd64 197 / arm64 196
-  (promotion run 52004910171). It adds WFG27. WFG28 (formatted headers and footers) is for
-  0.6.29; add further format changes to it until that ships. Remaining items:
-  `docs/compat/0.6.29.md`.
+  (promotion run 52004910171). It adds WFG27. Remaining items carried over to
+  0.6.29: `docs/compat/0.6.29.md`.
 
 - 0.6.27 is released (2026-12-27, tag v0.6.27, commit 8244bfc): GitHub release with
   Windows x64/ARM64 installers (run 51991580149), and Snap stable amd64 190 / arm64 191
