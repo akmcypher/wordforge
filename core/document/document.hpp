@@ -317,6 +317,11 @@ struct Table {
     double minimumRowHeight = 24; // legacy native minimum; DOCX resolves its own defaults
     std::vector<RowHeight> rowHeights; // empty or one per row
     std::vector<CellFormat> cellFormats; // resolved overrides, at most one per cell
+    // Whether a row must stay on one page: an exact height or "don't split".
+    bool rowKept(std::size_t row) const {
+        return (!rowCantSplit.empty() && rowCantSplit[row]) ||
+               (!rowHeights.empty() && rowHeights[row].rule == RowHeightRule::Exact);
+    }
     CellPadding paddingAt(std::size_t row, std::size_t column) const;
     CellVerticalAlignment alignmentAt(std::size_t row, std::size_t column) const;
     std::vector<bool> rowCantSplit; // empty means all rows allow splitting

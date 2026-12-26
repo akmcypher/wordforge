@@ -1425,6 +1425,68 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                         grown = true;
                     }
             }
+            // A horizontal rule takes up its width above its row (and one ends the table), the
+            // thickest along the row counting for all of it, as measured in Word.
+            const auto ruleAbove = [&](std::size_t r) {
+                double width = 0;
+                for (std::size_t c = 0; c < table.columns; ++c) {
+                    const auto edge = r < table.rows ? r : table.rows - 1;
+                    const auto *merge = table.mergeAt(edge, c);
+                    if (merge && r < table.rows && merge->row != r)
+                        continue; // inside a merged cell
+                    width = std::max(width, table.borderAt(merge ? merge->row : edge,
+                                                           merge ? merge->column : c,
+                                                           r < table.rows ? CellSide::Top
+                                                                          : CellSide::Bottom).width);
+                }
+                return width;
+            };
+            // Word keeps a table's header rows together and with the start of the row below.
+            if (table.headerRows && !cell.row && !cell.column && y > sectionTop) {
+                std::vector<double> need(std::min(table.headerRows + 1, table.rows));
+                std::map<std::pair<std::size_t, std::size_t>, double> contents;
+                const auto body = table.headerRows; // its index, if there is one
+                for (auto k = index; k < document.paragraphs.size(); ++k) {
+                    const auto &p = *locals_[k].paragraph;
+                    if (!p.cell || p.cell->tableId != table.id || p.cell->row >= need.size())
+                        break;
+                    const auto *merge = table.mergeAt(p.cell->row, p.cell->column);
+                    if (merge && (merge->row != p.cell->row || merge->column != p.cell->column))
+                        continue;
+                    const auto padding = table.paddingAt(p.cell->row, p.cell->column);
+                    const double inner = edges[p.cell->column + (merge ? merge->columns : 1)] -
+                                         edges[p.cell->column] - padding.left - padding.right;
+                    if (inner < 1)
+                        break; // refused below, with its reason
+                    const auto &lines = measure(p, inner, labels[k], notesSoFar + 1);
+                    const auto last = std::min(p.cell->row + (merge ? merge->rows : 1), need.size()) - 1;
+                    const auto [found, first] =
+                        contents.try_emplace({last, p.cell->column}, padding.top + padding.bottom);
+                    const bool starts = p.cell->row == body && !table.rowKept(body);
+                    if (starts && !first)
+                        continue; // the body row only has to begin
+                    found->second += spaceBefore(k) + (starts ? 0 : spaceAfter(k));
+                    for (std::size_t n = 0; n < (starts ? 1 : lines.size()); ++n)
+                        found->second += lines[n].height;
+                }
+                double block = 0;
+                for (std::size_t r = 0; r < need.size(); ++r) {
+                    const auto rule = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[r];
+                    need[r] = std::max(table.minimumRowHeight,
+                                       rule.rule == RowHeightRule::AtLeast ? rule.points : 0.0);
+                    for (const auto &[key, height] : contents)
+                        if (key.first == r)
+                            need[r] = std::max(need[r], height);
+                    need[r] = rule.rule == RowHeightRule::Exact ? rule.points : need[r] + ruleAbove(r);
+                    block += need[r];
+                }
+                if (block <= availableHeight &&
+                    y + block + notesHeight > page.height - page.marginBottom + 1e-7) {
+                    advance();
+                    if (column && y + block + notesHeight > page.height - page.marginBottom + 1e-7)
+                        newPage();
+                }
+            }
             // Word shares the largest vertical insets across a row. Spanning cells
             // contribute at their opening and closing row only.
             std::vector<double> rowTop(groupEnd - cell.row), rowBottom(groupEnd - cell.row);
@@ -1438,6 +1500,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     const auto last = merge ? r + merge->rows - 1 : r;
                     rowBottom[last - cell.row] = std::max(rowBottom[last - cell.row], padding.bottom);
                 }
+            std::vector<double> rules(groupEnd - cell.row + 1);
+            for (auto r = cell.row; r <= groupEnd; ++r)
+                rules[r - cell.row] = ruleAbove(r);
+            for (auto r = cell.row; r < groupEnd; ++r)
+                rowTop[r - cell.row] += rules[r - cell.row];
+            // Half a rule lies on each side of the rectangle edge it is drawn on.
+            const auto ruleInset = [&](std::size_t r) { return rules[r - cell.row] / 2; };
             // One box per visible cell; covered cells' paragraphs go into their merged cell,
             // and empty ones overlay its last line so they add no height.
             struct Box {
@@ -1465,7 +1534,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             // own height rather than refuse the document.
             const auto notesBefore = notesSoFar;
             const auto endnotesBefore = endnoteIds.size();
-            const bool splittable = groupEnd == cell.row + 1 && cell.row >= table.headerRows;
+            const bool splittable = cell.row >= table.headerRows;
             for (bool natural = false;; natural = true) {
                 bool fixedHeights = false;
                 boxes.clear();
@@ -1536,13 +1605,16 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     }
                 }
                 // Row heights: single-row cells first, then spanning cells stretch their last row.
-                heights.assign(groupEnd - cell.row, table.minimumRowHeight);
+                heights.assign(groupEnd - cell.row, 0);
+                for (auto r = cell.row; r < groupEnd; ++r)
+                    heights[r - cell.row] = table.minimumRowHeight + rules[r - cell.row];
                 for (auto r = cell.row; r < groupEnd; ++r) {
                     const auto rule = rowHeight(r);
                     if (rule.rule == RowHeightRule::Exact)
-                        heights[r - cell.row] = rule.points;
+                        heights[r - cell.row] = std::min(rule.points, availableHeight);
                     else if (rule.rule == RowHeightRule::AtLeast)
-                        heights[r - cell.row] = std::max(heights[r - cell.row], rule.points);
+                        heights[r - cell.row] =
+                            std::max(heights[r - cell.row], rule.points + rules[r - cell.row]);
                 }
                 for (const auto &[key, box] : boxes)
                     if (box.rows == 1 && rowHeight(box.row).rule != RowHeightRule::Exact)
@@ -1570,21 +1642,226 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                 notesSoFar = notesBefore;
                 endnoteIds.resize(endnotesBefore);
             }
-            const bool keepRow = !table.rowCantSplit.empty() && table.rowCantSplit[cell.row];
-            const bool canSplit = groupEnd == cell.row + 1 &&
-                cell.row >= table.headerRows &&
-                rowHeight(cell.row).rule != RowHeightRule::Exact &&
+            // A header is kept together and repeated, unless it is taller than a page: then it
+            // starts on a fresh one, breaks like any other row and is not repeated (as in Word).
+            const bool header = cell.row < table.headerRows;
+            const bool keepRow = header ||
+                (!table.rowCantSplit.empty() && table.rowCantSplit[cell.row]);
+            const bool merged = groupEnd > cell.row + 1;
+            const bool canSplit = !merged && rowHeight(cell.row).rule != RowHeightRule::Exact &&
                 (!keepRow || groupHeight > availableHeight);
-            if (!canSplit && groupHeight > availableHeight)
-                throw std::runtime_error(groupEnd - cell.row > 1
-                                             ? "Merged table rows are taller than the page; "
-                                               "shorten their content or split the cells"
-                                             : "A table row is taller than the page; shorten its "
-                                               "content or increase the page size");
             const auto groupFits = [&] {
                 return std::max(y + groupHeight, sectionBottom) + notesHeight +
                     notesNeed(groupNotes) <= page.height - page.marginBottom;
             };
+            // Rows joined by a merged cell still break between rows, and inside them, one by
+            // one; only a header that fits a page stays whole.
+            const bool flowRows = merged && !groupFits() &&
+                                  (!header || groupHeight > availableHeight);
+            if (flowRows) {
+                if (header && y > sectionTop)
+                    advanceTable();
+                constexpr double epsilon = 1e-7;
+                // Where a cell's current piece starts on the page, and its first content there.
+                struct Piece {
+                    double top = 0, from = 0;
+                    std::size_t next = 0, noted = 0;
+                    bool open = false, continued = false;
+                };
+                std::map<std::pair<std::size_t, std::size_t>, Piece> pieces;
+                const auto lineTop = [](const Line &line) {
+                    return line.baseline - line.shaped.ascent;
+                };
+                // The distance from a piece's top to content at `at` in its cell.
+                const auto offsetOf = [](const Box &box, const Piece &piece, double at) {
+                    return (piece.continued ? box.padding.top : 0) + at - piece.from;
+                };
+                // The first line of the piece that does not end by `limit` on the page.
+                const auto fitting = [&](const Box &box, const Piece &piece, double limit) {
+                    auto line = piece.next;
+                    while (line < box.lines.size() &&
+                           piece.top + offsetOf(box, piece, lineTop(box.lines[line])) +
+                                   box.lines[line].height <= limit + epsilon)
+                        ++line;
+                    return line;
+                };
+                // The row that grows to hold a merged cell's content: its last flexible one.
+                const auto growingRow = [&](const Box &box) {
+                    for (auto r = box.row + box.rows; r-- > box.row;)
+                        if (rowHeight(r).rule != RowHeightRule::Exact)
+                            return r;
+                    return box.row + box.rows; // none: the content is cut off
+                };
+                // Ends a cell's piece at `bottom`, with its lines before `last`.
+                const auto close = [&](Box &box, Piece &piece, double bottom, std::size_t last,
+                                       bool finished) {
+                    const auto fragment = result.cells.size();
+                    const double inset = ruleInset(box.row);
+                    const double below = finished ? ruleInset(box.row + box.rows) : inset;
+                    CellRectangle rectangle{columnLeft() + edges[box.column], piece.top + inset,
+                        edges[box.column + box.columns] - edges[box.column],
+                        bottom + below - piece.top - inset,
+                        pageIndex, box.first, box.last, table.fillAt(box.row, box.column),
+                        {table.borderAt(box.row, box.column, CellSide::Top),
+                         table.borderAt(box.row, box.column, CellSide::Right),
+                         table.borderAt(box.row, box.column, CellSide::Bottom),
+                         table.borderAt(box.row, box.column, CellSide::Left),
+                         table.borderAt(box.row, box.column, CellSide::DiagonalDown),
+                         table.borderAt(box.row, box.column, CellSide::DiagonalUp)}};
+                    const double spare = bottom - piece.top -
+                        offsetOf(box, piece, box.height) - box.padding.bottom;
+                    rectangle.clipContent = finished && spare < -epsilon;
+                    result.cells.push_back(std::move(rectangle));
+                    // Only a cell that is whole on this page can be centred or bottom aligned.
+                    const auto alignment = table.alignmentAt(box.row, box.column);
+                    const double shift = !finished || piece.continued || spare <= 0 ? 0
+                        : alignment == CellVerticalAlignment::Bottom ? spare
+                        : alignment == CellVerticalAlignment::Center ? spare / 2 : 0;
+                    for (auto i = piece.next; i < last; ++i) {
+                        auto line = box.lines[i];
+                        line.page = pageIndex;
+                        line.box = fragment;
+                        line.x += columnLeft();
+                        line.markerX += columnLeft();
+                        line.baseline += piece.top + offsetOf(box, piece, 0) + shift;
+                        result.lines.push_back(std::move(line));
+                    }
+                    piece.next = last;
+                    piece.from = last < box.lines.size() ? lineTop(box.lines[last]) : box.height;
+                };
+                for (auto r = cell.row; r < groupEnd; ++r) {
+                    const auto rule = rowHeight(r);
+                    const bool exact = rule.rule == RowHeightRule::Exact;
+                    const bool keep = !header && !table.rowCantSplit.empty() && table.rowCantSplit[r];
+                    double least = exact ? std::min(rule.points, availableHeight)
+                                 : rules[r - cell.row] +
+                                   std::max(table.minimumRowHeight,
+                                            rule.rule == RowHeightRule::AtLeast ? rule.points : 0.0);
+                    std::vector<std::pair<Box *, Piece *>> active;
+                    for (auto &[key, box] : boxes)
+                        if (box.row <= r && r < box.row + box.rows) {
+                            auto &piece = pieces[key];
+                            if (!piece.open)
+                                piece = {y, 0, 0, 0, true, false};
+                            active.emplace_back(&box, &piece);
+                        }
+                    for (bool started = false, placed = false; !placed;) {
+                        double height = least;
+                        if (!exact)
+                            for (const auto &[box, piece] : active)
+                                if (growingRow(*box) == r)
+                                    height = std::max(height, piece->top +
+                                        offsetOf(*box, *piece, box->height) + box->padding.bottom - y);
+                        // Footnotes referred to by the lines that end by `limit`.
+                        const auto notesBy = [&](double limit, bool commit) {
+                            std::vector<NoteBlock> blocks;
+                            for (const auto &[box, piece] : active) {
+                                const auto last = fitting(*box, *piece, limit);
+                                for (auto i = piece->noted; i < last; ++i) {
+                                    const auto &line = box->lines[i];
+                                    for (auto &block : notesIn(*locals_[line.paragraph].paragraph,
+                                            firstNotes.at(line.paragraph), line.start, line.end))
+                                        blocks.push_back(std::move(block));
+                                }
+                                if (commit)
+                                    piece->noted = std::max(piece->noted, last);
+                            }
+                            return blocks;
+                        };
+                        const double pageBottom = page.height - page.marginBottom;
+                        const bool top = y <= sectionTop + epsilon && column == 0 &&
+                                         sectionTop <= page.marginTop + epsilon;
+                        const auto fits = [&](double bottom) {
+                            return std::max(bottom, sectionBottom) + notesHeight +
+                                       notesNeed(notesBy(bottom, false)) <= pageBottom + epsilon;
+                        };
+                        const bool splits = !exact && (!keep || height > availableHeight);
+                        double cut = 0; // where to end this page's piece of the row
+                        if (!fits(y + height) && splits) {
+                            double limit = pageBottom - notesHeight - rowBottom[r - cell.row];
+                            for (;;) {
+                                const double room = pageBottom - notesHeight - rowBottom[r - cell.row] -
+                                                    notesNeed(notesBy(limit, false));
+                                if (room >= limit - epsilon)
+                                    break;
+                                limit = room;
+                            }
+                            bool starts = true, any = false;
+                            for (const auto &[box, piece] : active) {
+                                const auto last = fitting(*box, *piece, limit);
+                                any = any || last > piece->next;
+                                // Every cell that begins in this row must begin on this page.
+                                if (!started && box->row == r && !box->lines.empty() && last == 0)
+                                    starts = false;
+                                const double end = piece->top + offsetOf(*box, *piece,
+                                    last < box->lines.size() ? lineTop(box->lines[last]) : box->height);
+                                cut = std::max(cut, std::min(limit, end));
+                            }
+                            if (least > cut - y) // an empty part of a tall row
+                                cut = std::max(cut, std::min(limit, y + least));
+                            if (cut <= y + epsilon || (!starts && !top) || (!any && !top && !started))
+                                cut = 0;
+                        }
+                        if (cut > 0) {
+                            pendingHeader.reset();
+                            auto placedNotes = notesBy(cut, true);
+                            addNotes(placedNotes);
+                            const double bottom = cut + rowBottom[r - cell.row];
+                            for (const auto &[box, piece] : active)
+                                close(*box, *piece, bottom, fitting(*box, *piece, cut), false);
+                            least = std::max(0.0, least - (bottom - y));
+                            y = bottom;
+                            sectionBottom = std::max(sectionBottom, y);
+                            advanceTable();
+                            for (const auto &[box, piece] : active)
+                                piece->top = y, piece->continued = true;
+                            started = true;
+                            continue;
+                        }
+                        if (!fits(y + height) && pendingHeader) {
+                            // The repeated header leaves no room: go without it here.
+                            result.cells.resize(pendingHeader->cells);
+                            result.lines.resize(pendingHeader->lines);
+                            y = pendingHeader->y;
+                            sectionBottom = pendingHeader->sectionBottom;
+                            pendingHeader.reset();
+                            for (const auto &[box, piece] : active)
+                                piece->top = y;
+                            continue;
+                        }
+                        if (!fits(y + height) && !top) {
+                            // Move the row on, ending the merged cells around it here.
+                            for (const auto &[box, piece] : active)
+                                if (piece->top < y - epsilon) {
+                                    close(*box, *piece, y, fitting(*box, *piece, y), false);
+                                    piece->continued = true;
+                                }
+                            advanceTable(std::min(height, availableHeight));
+                            for (const auto &[box, piece] : active)
+                                piece->top = y;
+                            continue;
+                        }
+                        pendingHeader.reset();
+                        auto placedNotes = notesBy(y + height, true);
+                        addNotes(placedNotes);
+                        y += height;
+                        sectionBottom = std::max(sectionBottom, y);
+                        for (const auto &[box, piece] : active)
+                            if (box->row + box->rows == r + 1) {
+                                close(*box, *piece, y, box->lines.size(), true);
+                                piece->open = false;
+                            }
+                        placed = true;
+                    }
+                }
+                if (groupEnd == table.rows)
+                    y += rules.back();
+                sectionBottom = std::max(sectionBottom, y);
+                for (auto k = index + 1; k < end; ++k)
+                    checkpoints[k].valid = false;
+                index = end - 1;
+                continue;
+            }
             // Start an oversized kept row in a fresh writing area and keep its
             // remaining text visible in continuation fragments.
             if (canSplit && keepRow && y > sectionTop)
@@ -1652,7 +1929,17 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             break;
                         capacity = room;
                     }
-                    if (used <= epsilon || (!hasLine && more)) {
+                    // Every cell begins on the page its row begins on; if one cannot, the
+                    // whole row moves on (as in Word), unless it already has a page to itself.
+                    const bool fresh = y <= sectionTop + 1e-7 && column == 0 &&
+                                       sectionTop <= page.marginTop + 1e-7;
+                    bool waiting = false, left = false;
+                    for (const auto &[key, box] : boxes) {
+                        left = left || box.nextLine < box.lines.size();
+                        waiting = waiting || (!continuation && !box.lines.empty() && !box.fragmentLast);
+                    }
+                    if (used <= epsilon || (!hasLine && more && left) ||
+                        (waiting && (!fresh || pendingHeader))) {
                         if (pendingHeader) {
                             result.cells.resize(pendingHeader->cells);
                             result.lines.resize(pendingHeader->lines);
@@ -1661,8 +1948,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             pendingHeader.reset();
                             continue;
                         }
-                        if (y <= sectionTop + 1e-7 && column == 0 &&
-                            sectionTop <= page.marginTop + 1e-7)
+                        if (fresh)
                             throw std::runtime_error("A table line is taller than the writing area");
                         advanceTable();
                         continue;
@@ -1672,8 +1958,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     const double fragmentHeight = used + topInset + bottomInset;
                     for (auto &[key, box] : boxes) {
                         const auto fragment = result.cells.size();
-                        result.cells.push_back({columnLeft() + edges[box.column], y,
-                            edges[box.column + box.columns] - edges[box.column], fragmentHeight,
+                        const double inset = ruleInset(box.row);
+                        result.cells.push_back({columnLeft() + edges[box.column], y + inset,
+                            edges[box.column + box.columns] - edges[box.column],
+                            fragmentHeight + (more ? 0 : ruleInset(box.row + 1) - inset),
                             pageIndex, box.first, box.last, table.fillAt(box.row, box.column),
                             {table.borderAt(box.row, box.column, CellSide::Top),
                              table.borderAt(box.row, box.column, CellSide::Right),
@@ -1707,8 +1995,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     top += heights[r - cell.row];
                 for (auto r = box.row; r < box.row + box.rows; ++r)
                     height += heights[r - cell.row];
-                result.cells.push_back({columnLeft() + edges[box.column], top,
-                                        edges[box.column + box.columns] - edges[box.column], height,
+                const double inset = ruleInset(box.row);
+                result.cells.push_back({columnLeft() + edges[box.column], top + inset,
+                                        edges[box.column + box.columns] - edges[box.column],
+                                        height + ruleInset(box.row + box.rows) - inset,
                                         pageIndex, box.first, box.last,
                                         table.fillAt(box.row, box.column),
                                         {table.borderAt(box.row, box.column, CellSide::Top),
@@ -1735,6 +2025,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             y += groupHeight;
             sectionBottom = std::max(sectionBottom, y);
             }
+            if (groupEnd == table.rows)
+                y += rules.back();
+            sectionBottom = std::max(sectionBottom, y);
             // No checkpoints inside the row group (the reused vector may hold old ones).
             for (auto k = index + 1; k < end; ++k)
                 checkpoints[k].valid = false;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <map>
 using namespace wf;
@@ -869,6 +870,7 @@ TEST(TablePagination, TallRowsSplitWithoutLosingTextOrHitTargets) {
     Editor e;
     e.document.page = PageStyle::uniform(300, 200, 20);
     e.insertTable(1, 2);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.replace(std::u16string(600, u'W'));
     e.nextCell();
     e.replace(u"Short");
@@ -993,6 +995,7 @@ TEST(TablePagination, CantSplitRowsMoveIntactAndExactRowsKeepClipping) {
     Editor e;
     e.document.page = PageStyle::uniform(300, 200, 20);
     e.insertTable(2, 1);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.document.tables[0].rowHeights = {{RowHeightRule::Exact, 100},
                                      {RowHeightRule::AtLeast, 100}};
     e.document.tables[0].rowCantSplit = {false, true};
@@ -1025,33 +1028,279 @@ TEST(TablePagination, OversizedRepeatedHeaderLeavesRoomForTheBody) {
     }
 }
 
-TEST(Layout, VerticallyMergedRowsStayOnOnePage) {
+// Tables whose rows break as measured in Word 16.0.20625: see
+// docs/evidence/2026-12-27-table-rows-across-pages.md.
+namespace {
+// `rows` rows of two columns after `before` lines of text; text(row, column) is each cell's
+// text, with \n between paragraphs. Single spaced, without padding or minimum height.
+Editor flowTable(std::size_t before, std::size_t rows,
+                 const std::function<std::u16string(std::size_t, std::size_t)> &text,
+                 double border = 0) {
     Editor e;
-    e.insertTable(40, 1);
-    auto cellAt = [&](std::size_t row) {
-        for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
-            if (e.document.paragraphs[i].cell && e.document.paragraphs[i].cell->row == row)
-                return i;
-        return std::size_t{0};
-    };
+    for (std::size_t n = 0; n < before; ++n)
+        e.replace(u"before\n");
+    e.insertTable(rows, 2);
+    for (std::size_t r = 0; r < rows; ++r)
+        for (std::size_t c = 0; c < 2; ++c) {
+            const auto content = text(r, c);
+            for (std::size_t i = 0; i < e.document.paragraphs.size(); ++i)
+                if (const auto &cell = e.document.paragraphs[i].cell;
+                    cell && cell->row == r && cell->column == c) {
+                    e.selection = {{i, 0}, {i, 0}};
+                    e.replace(content);
+                    break;
+                }
+        }
+    auto &table = e.document.tables[0];
+    table.border.width = border;
+    table.padding = {0, 5, 0, 5};
+    table.minimumRowHeight = 0;
+    e.selection = {{0, 0}, {e.document.paragraphs.size() - 1, 0}};
+    e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.setLineMultiple(1); });
+    return e;
+}
+std::u16string numbered(char16_t kind, std::size_t n) {
+    std::u16string text(1, kind);
+    for (const char ch : std::to_string(n))
+        text += static_cast<char16_t>(ch);
+    return text;
+}
+std::u16string many(std::size_t count) {
+    std::u16string text;
+    for (std::size_t n = 0; n < count; ++n)
+        text += (n ? u"\n" : u"") + numbered(u'm', n);
+    return text;
+}
+// The page of the first line reading `text`, ignoring repeated headers.
+std::size_t pageOf(const Document &document, const Layout &layout, const std::u16string &text) {
+    for (const auto &line : layout.lines)
+        if (document.paragraphs[line.paragraph].text() == text &&
+            !(line.box < layout.cells.size() && layout.cells[line.box].repeatedHeader))
+            return line.page;
+    ADD_FAILURE() << "a line is missing";
+    return ~std::size_t{0};
+}
+// Every line of the document once and in order, inside its page and its own cell's piece.
+void expectWhole(const Document &document, const Layout &layout) {
+    std::map<std::size_t, std::size_t> next; // paragraph -> end of the text placed so far
+    for (const auto &line : layout.lines) {
+        const bool boxed = line.box < layout.cells.size();
+        if (boxed && layout.cells[line.box].repeatedHeader)
+            continue;
+        EXPECT_EQ(line.start, next[line.paragraph]);
+        next[line.paragraph] = line.end;
+        const double top = line.baseline - line.shaped.ascent;
+        EXPECT_LE(top + line.height, document.page.height - document.page.marginBottom + 0.01);
+        if (boxed && !document.paragraphs[line.paragraph].text().empty()) {
+            const auto &cell = layout.cells[line.box];
+            EXPECT_EQ(cell.page, line.page);
+            EXPECT_GE(top, cell.y - 0.01);
+            EXPECT_LE(top + line.height, cell.y + cell.height + 3.01);
+        }
+    }
+    for (std::size_t n = 0; n < document.paragraphs.size(); ++n)
+        EXPECT_EQ(next[n], document.paragraphs[n].text().size()) << n;
+}
+}
+TEST(TableFlow, RowsBesideAMergedCellBreakAcrossPages) {
+    // A label merged down seventy rows: longer than a page, so 0.6.27 refused the document.
+    auto e = flowTable(1, 70, [](auto r, auto c) {
+        return c ? numbered(u'r', r) : r ? std::u16string() : std::u16string(u"label");
+    });
+    e.document.tables[0].merges = {{0, 0, 70, 1}};
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);
-    auto plain = engine.compose(e.document);
-    // Find the first row on page 2 and merge it with the row before.
-    std::size_t first = 0;
-    for (const auto &cell : plain.cells)
-        if (cell.page == 1) {
-            first = e.document.paragraphs[cell.firstParagraph].cell->row;
-            break;
-        }
-    ASSERT_GT(first, 0u);
-    e.selection = {{cellAt(first - 1), 0}, {cellAt(first), 0}};
-    e.mergeCells();
     const auto layout = engine.compose(e.document);
+    EXPECT_EQ(layout.pageCount, 2u);
+    expectWhole(e.document, layout);
+    std::size_t labels = 0, last = 0;
     for (const auto &cell : layout.cells)
-        if (e.document.paragraphs[cell.firstParagraph].cell->row == first - 1) {
-            EXPECT_EQ(cell.page, 1u); // moved to the next page as a whole
-            EXPECT_NEAR(cell.height, 48, 1e-6);
+        labels += cell.width > 0 && e.document.paragraphs[cell.firstParagraph].cell->column == 0;
+    EXPECT_EQ(labels, 2u); // the merged cell has a piece on each page
+    for (std::size_t r = 0; r < 70; ++r) {
+        const auto page = pageOf(e.document, layout, numbered(u'r', r));
+        EXPECT_GE(page, last);
+        last = page;
+    }
+    // The first page is full: another row would not have fitted.
+    double bottom = 0, row = 0;
+    for (const auto &cell : layout.cells)
+        if (cell.page == 0)
+            bottom = std::max(bottom, cell.y + cell.height), row = std::min(cell.height, 20.0);
+    EXPECT_GT(bottom + row, e.document.page.height - e.document.page.marginBottom);
+}
+TEST(TableFlow, MergedTextFlowsOnWhileKeptRowsMoveWhole) {
+    Shaper shaper(systemFontFiles());
+    for (const bool kept : {false, true}) {
+        SCOPED_TRACE(kept);
+        // Room for about ten of the merged cell's thirty lines, which two rows share.
+        auto e = flowTable(42, 3, [](auto r, auto c) {
+            return r == 0 && c == 0 ? many(30) : r == 1 && c == 0 ? std::u16string()
+                                               : numbered(c ? u'b' : u'a', r);
+        });
+        e.document.tables[0].merges = {{0, 0, 2, 1}};
+        if (kept)
+            e.document.tables[0].rowCantSplit = {true, true, false};
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(e.document);
+        expectWhole(e.document, layout);
+        EXPECT_EQ(pageOf(e.document, layout, u"b0"), 0u);
+        // The second row holds the rest of the merged text: split, or moved whole.
+        EXPECT_EQ(pageOf(e.document, layout, u"b1"), kept ? 1u : 0u);
+        EXPECT_EQ(pageOf(e.document, layout, u"m0"), 0u);
+        EXPECT_EQ(pageOf(e.document, layout, u"m1"), kept ? 1u : 0u);
+        EXPECT_EQ(pageOf(e.document, layout, u"m29"), 1u);
+        EXPECT_EQ(pageOf(e.document, layout, u"b2"), 1u);
+    }
+}
+TEST(TableFlow, ARowMovesOnWhenACellCannotStart) {
+    auto e = flowTable(50, 1, [](auto, auto c) { return c ? std::u16string(u"tall") : many(3); });
+    for (std::size_t n = 0; n < e.document.paragraphs.size(); ++n)
+        if (e.document.paragraphs[n].text() == u"tall") {
+            e.selection = {{n, 0}, {n, 0}};
+            e.formatParagraph([](auto &p) { p.setLineHeight(LineRule::Exactly, 60); });
+        }
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    expectWhole(e.document, layout);
+    EXPECT_EQ(pageOf(e.document, layout, u"before"), 0u);
+    EXPECT_EQ(pageOf(e.document, layout, u"m0"), 1u);
+    EXPECT_EQ(pageOf(e.document, layout, u"tall"), 1u);
+}
+TEST(TableFlow, HeadersStayWithTheirFirstRowUnlessTallerThanAPage) {
+    Shaper shaper(systemFontFiles());
+    const auto text = [](auto r, auto c) { return numbered(c ? u'b' : u'a', r); };
+    const double line = [&] {
+        LayoutEngine engine(shaper);
+        return engine.compose(flowTable(0, 1, text).document).lines[0].height;
+    }();
+    const auto rows = static_cast<std::size_t>(PageStyle{}.contentHeight() / line);
+    for (const std::size_t headers : {1u, 2u})
+        for (const std::size_t room : {headers - 1, headers, headers + 1}) {
+            SCOPED_TRACE(std::to_string(headers) + " headers, room for " + std::to_string(room));
+            auto e = flowTable(rows - room, 5, text);
+            e.document.tables[0].headerRows = headers;
+            LayoutEngine engine(shaper);
+            const auto layout = engine.compose(e.document);
+            expectWhole(e.document, layout);
+            EXPECT_EQ(pageOf(e.document, layout, u"a0"), room > headers ? 0u : 1u);
+            EXPECT_EQ(pageOf(e.document, layout, numbered(u'a', headers)), room > headers ? 0u : 1u);
+        }
+    auto e = flowTable(1, 2, [&](auto r, auto c) { return r || c ? text(r, c) : many(rows + 9); });
+    e.document.tables[0].headerRows = 1;
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    expectWhole(e.document, layout);
+    EXPECT_EQ(pageOf(e.document, layout, u"m0"), 1u); // on a page of its own, then split
+    EXPECT_EQ(pageOf(e.document, layout, u"a1"), 2u);
+    for (const auto &cell : layout.cells)
+        EXPECT_FALSE(cell.repeatedHeader);
+}
+TEST(TableFlow, HorizontalBordersTakeTheirWidth) {
+    Shaper shaper(systemFontFiles());
+    const auto text = [](auto r, auto c) { return numbered(c ? u'b' : u'a', r); };
+    const auto baselines = [&](const Document &document) {
+        LayoutEngine engine(shaper);
+        const auto layout = engine.compose(document);
+        std::vector<double> result;
+        for (const auto &line : layout.lines)
+            if (!line.box || line.box % 2 == 0 || line.box >= layout.cells.size())
+                result.push_back(line.baseline);
+        return result;
+    };
+    const auto plain = baselines(flowTable(0, 3, text).document);
+    auto e = flowTable(0, 3, text, 3);
+    auto ruled = baselines(e.document);
+    ASSERT_EQ(ruled.size(), plain.size());
+    // One rule above each row, and the closing one before the text after the table.
+    for (std::size_t n = 0; n < plain.size(); ++n)
+        EXPECT_NEAR(ruled[n] - plain[n], 3.0 * static_cast<double>(n + 1), 1e-6) << n;
+    // A minimum height excludes the rule and an exact one includes it.
+    e.document.tables[0].rowHeights.assign(3, {RowHeightRule::AtLeast, 30});
+    ruled = baselines(e.document);
+    EXPECT_NEAR(ruled[1] - ruled[0], 33, 1e-6);
+    e.document.tables[0].rowHeights.assign(3, {RowHeightRule::Exact, 30});
+    ruled = baselines(e.document);
+    EXPECT_NEAR(ruled[1] - ruled[0], 30, 1e-6);
+    // The thickest edge along a row moves the whole row.
+    e = flowTable(0, 3, text, 0);
+    e.document.tables[0].cellBorders = {{1, 1, CellSide::Top, {6, 0xff000000, BorderStyle::Single}}};
+    ruled = baselines(e.document);
+    EXPECT_NEAR(ruled[0], plain[0], 1e-6);
+    EXPECT_NEAR(ruled[1] - plain[1], 6, 1e-6);
+    EXPECT_NEAR(ruled[2] - plain[2], 6, 1e-6);
+}
+TEST(TableFlow, ColumnsTallExactRowsAndFootnotes) {
+    Shaper shaper(systemFontFiles());
+    auto e = flowTable(1, 70, [](auto r, auto c) {
+        return c ? numbered(u'r', r) : r ? std::u16string() : std::u16string(u"label");
+    });
+    e.document.tables[0].merges = {{0, 0, 70, 1}};
+    auto columns = e.document;
+    columns.page.columns = 2;
+    LayoutEngine first(shaper);
+    const auto layout = first.compose(columns);
+    EXPECT_EQ(layout.pageCount, 1u); // the rest goes to the second column
+    expectWhole(columns, layout);
+    // An exact row taller than the page is cut to it instead of refusing the document.
+    auto tall = e.document;
+    tall.tables[0].rowHeights.assign(70, {});
+    tall.tables[0].rowHeights[3] = {RowHeightRule::Exact, 1000};
+    LayoutEngine second(shaper);
+    EXPECT_NO_THROW(second.compose(tall));
+    // A footnote stays on the page of the row that refers to it.
+    for (std::size_t n = 0; n < e.document.paragraphs.size(); ++n)
+        if (e.document.paragraphs[n].text() == u"r20" || e.document.paragraphs[n].text() == u"r60") {
+            e.selection = {{n, 3}, {n, 3}};
+            e.insertFootnote(u"note");
+        }
+    LayoutEngine third(shaper);
+    const auto noted = third.compose(e.document);
+    ASSERT_EQ(noted.noteSeparators.size(), 2u);
+    EXPECT_EQ(noted.noteSeparators[0].first, 0u);
+    EXPECT_EQ(noted.noteSeparators[1].first, 1u);
+    for (const auto &cell : noted.cells)
+        if (cell.page == 0)
+            EXPECT_LE(cell.y + cell.height, noted.noteSeparators[0].second);
+}
+TEST(TableFlow, IncrementalLayoutAgreesWithFullLayout) {
+    Shaper shaper(systemFontFiles());
+    auto e = flowTable(30, 60, [](auto r, auto c) {
+        return c ? numbered(u'r', r) : r % 20 ? std::u16string() : many(12);
+    }, 0.5);
+    e.document.tables[0].merges = {{0, 0, 20, 1}, {20, 0, 20, 1}, {40, 0, 20, 1}};
+    e.document.tables[0].headerRows = 0;
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto find = [&](const std::u16string &text) {
+        for (std::size_t n = 0; n < e.document.paragraphs.size(); ++n)
+            if (e.document.paragraphs[n].text() == text)
+                return Position{n, text.size()};
+        return Position{0, 0};
+    };
+    const std::u16string places[] = {u"before", u"r3", u"r25", u"r59"};
+    for (int round = 0; round < 2; ++round)
+        for (const auto &place : places) {
+            const auto at = find(place);
+            e.selection = {at, at};
+            if (round)
+                e.undo();
+            else
+                e.replace(std::u16string(90, u'x') + u"\nmore\nlines");
+            layout = engine.compose(e.document, std::move(layout));
+            LayoutEngine fresh(shaper);
+            const auto full = fresh.compose(e.document);
+            ASSERT_EQ(layout.lines.size(), full.lines.size());
+            ASSERT_EQ(layout.cells.size(), full.cells.size());
+            EXPECT_EQ(layout.pageCount, full.pageCount);
+            for (std::size_t n = 0; n < full.lines.size(); ++n) {
+                ASSERT_EQ(layout.lines[n].page, full.lines[n].page) << n;
+                ASSERT_DOUBLE_EQ(layout.lines[n].baseline, full.lines[n].baseline) << n;
+            }
+            for (std::size_t n = 0; n < full.cells.size(); ++n)
+                ASSERT_DOUBLE_EQ(layout.cells[n].y, full.cells[n].y) << n;
+            expectWhole(e.document, layout);
         }
 }
 
@@ -1767,6 +2016,7 @@ TEST(Spacing, CellParagraphsOverlapWithoutBorrowingFromOtherCells) {
     for (double after : {8.0, 20.0}) {
         Editor e;
         e.insertTable(1, 2);
+        e.document.tables[0].border.width = 0; // border space is tested apart
         e.replace(u"Alpha\nBravo\nCharlie");
         e.nextCell();
         e.replace(u"Delta");
@@ -1794,6 +2044,7 @@ TEST(Spacing, CellOverlapControlsRowFittingAndContextualSpacing) {
     Shaper shaper(systemFontFiles());
     Editor e;
     e.insertTable(2, 1);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.replace(u"Alpha\nBravo\nCharlie");
     e.selection = {{0, 0}, {2, 7}};
     e.formatParagraph([](auto &p) {
@@ -1845,6 +2096,7 @@ TEST(TableGeometry, PaddingRowRulesAndVerticalAlignmentUseOneBox) {
     Shaper shaper(systemFontFiles());
     Editor e;
     e.insertTable(2, 2);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.replace(u"Alpha");
     e.formatParagraph([](auto &p) { p.spaceBefore = p.spaceAfter = 0; p.lineSpacing = 1; });
     e.setCellPadding({6, 18, 10, 12});
@@ -1874,6 +2126,7 @@ TEST(TableGeometry, ImportedDefaultsDoNotImposeNativePaddingOrMinimumHeight) {
     Shaper shaper(systemFontFiles());
     Editor e;
     e.insertTable(2, 1);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     auto &table = e.document.tables[0];
     table.padding = {0, 5.4, 0, 5.4};
     table.minimumRowHeight = 0;
@@ -1890,6 +2143,7 @@ TEST(TableGeometry, ImportedDefaultsDoNotImposeNativePaddingOrMinimumHeight) {
 TEST(TableGeometry, VerticalInsetsAlignTheRowAndFollowingBodyHasNoSyntheticGap) {
     Editor e;
     e.insertTable(1, 2);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.replace(u"Alpha");
     e.setCellPadding({6, 4, 10, 4});
     e.nextCell();
@@ -1945,6 +2199,7 @@ TEST(Spacing, MergedCellKeepsOverlappedGapsAndIgnoresCoveredEmptyCells) {
     Shaper shaper(systemFontFiles());
     Editor e;
     e.insertTable(2, 1);
+    e.document.tables[0].border.width = 0; // border space is tested apart
     e.replace(u"Alpha\nBravo");
     e.nextCell();
     e.replace(u"Charlie");
