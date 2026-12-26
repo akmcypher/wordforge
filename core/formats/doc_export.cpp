@@ -116,7 +116,7 @@ class Writer {
         if (!document_.controls.empty() || !document_.editableRegions.empty() ||
             document_.protection != Protection{})
             cannotExport("content controls and editing restrictions are not supported yet");
-        if (document_.page.anyBand())
+        if (document_.page.anyBand() || sectionBands(document_))
             cannotExport("headers and footers are not supported yet");
         for (const auto &table : document_.tables) {
             if (!table.shading.empty() || !table.cellBorders.empty())

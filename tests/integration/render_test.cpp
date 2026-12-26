@@ -285,6 +285,7 @@ TEST(Rendering, DashedAndDoubleBordersLeaveGaps) {
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);
     Editor e;
+    e.document.page.setMargins(57); // rules start on whole pixels
     e.insertTable(1, 1);
     // Pixels along the cell's top line (across it when `across`), inked or not.
     auto ink = [&](TableBorder border, bool across) {

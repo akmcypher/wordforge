@@ -365,12 +365,19 @@ struct PageStyle {
     PageBand evenHeader, evenFooter;   // used on even pages when differentOddEven
     PageBand firstHeader, firstFooter; // used on the first page when differentFirstPage
     bool differentFirstPage = false;   // Word's "Different first page"
-    bool differentOddEven = false;   // Word's "Different odd and even pages"
+    bool differentOddEven = false;   // Word's "Different odd and even pages" (one for the document)
+    // The number of the section's first page, if it does not go on from the section before,
+    // and how {PAGE} shows page numbers.
+    std::optional<std::uint32_t> firstPageNumber;
+    NumberFormat pageNumberFormat = NumberFormat::Decimal;
+    // From the page's top edge to its header and from its footer to the bottom edge;
+    // negative (Wordforge's default) centres them in the margins.
+    double headerDistance = -1, footerDistance = -1;
     bool operator==(const PageStyle &) const = default;
     // Copies the header and footer settings (bands and switches) from `from`.
     void setBands(const PageStyle &from);
-    // The header (or footer) of page `number` (0-based).
-    const PageBand *band(bool header, std::size_t number) const;
+    // The header (or footer) of a page numbered `number`; `title`: its section's first page.
+    const PageBand *band(bool header, bool title, std::size_t number) const;
     // Whether any page shows a header or footer.
     bool anyBand() const {
         return !header.empty() || !footer.empty() ||
@@ -378,16 +385,17 @@ struct PageStyle {
                (differentFirstPage && (!firstHeader.empty() || !firstFooter.empty()));
     }
 };
-// The band's text on page `number` (1-based) of `count`, fields substituted.
-std::u16string bandText(const std::u16string &, std::size_t number, std::size_t count);
+// The band's text on the page numbered `number` of `count` pages, fields substituted.
+std::u16string bandText(const std::u16string &, const std::u16string &number, std::size_t count);
 void validatePage(const PageStyle &);
 // Ends a section at the end of its paragraph. The section (from the previous break, or the
-// document's start) uses `page`'s size, margins and columns; header, footer and first-page
-// settings are the document's (document.page), so `page` leaves them empty. The last
-// section uses document.page.
+// document's start) uses `page`'s size, margins, columns and page numbers. Unless it has its
+// own headers and footers (`ownBands`), it shows the document's (document.page) and `page`
+// leaves them empty. The last section uses document.page.
 struct SectionBreak {
     PageStyle page;
     bool continuous = false; // the next section starts on the same page (Word's "continuous")
+    bool ownBands = false;
     bool operator==(const SectionBreak &) const = default;
 };
 struct Paragraph : ParagraphFormat {
@@ -824,6 +832,9 @@ struct Document;
 // The page settings of the section holding paragraph `index` (header and footer from
 // document.page).
 PageStyle sectionPage(const Document &, std::size_t index);
+// Whether sections have headers and footers of their own. If so each one's first page is its
+// title page; if not, only the document's is.
+bool sectionBands(const Document &);
 // Opaque immutable provenance, constructed by validated DOCX import.
 struct DocxSource;
 struct Document {
@@ -1004,6 +1015,8 @@ class Editor {
     void setPage(PageStyle);
     // The caret's section's page (with the document's header and footer).
     PageStyle sectionPage() const;
+    // Gives the section holding the cursor its own headers and footers, or all sections its.
+    void setBandsPerSection(bool own);
     // Ends the caret's section at the caret: the paragraph splits there and the next section
     // starts with the second part. Both sections keep the current page settings.
     void insertSectionBreak(bool continuous);

@@ -261,7 +261,7 @@ void validateDocument(const Document &document, const Document *validated) {
         if (const auto &end = paragraph.sectionBreak) {
             PageStyle bands, none;
             bands.setBands(end->page);
-            if (paragraph.cell || !(bands == none))
+            if (paragraph.cell || (!end->ownBands && !(bands == none)))
                 throw std::invalid_argument("Invalid section break");
             validatePage(end->page);
         }
@@ -468,6 +468,12 @@ void validatePage(const PageStyle &page) {
         page.columnGap > 144 ||
         (page.contentWidth() - (page.columns - 1) * page.columnGap) / page.columns < 36)
         throw std::invalid_argument("Invalid page geometry");
+    for (const auto distance : {page.headerDistance, page.footerDistance})
+        if (!std::isfinite(distance) || distance > 1584 || distance < -1)
+            throw std::invalid_argument("Invalid header or footer distance");
+    if (page.firstPageNumber.value_or(0) > 1000000 ||
+        static_cast<unsigned>(page.pageNumberFormat) > static_cast<unsigned>(NumberFormat::UpperRoman))
+        throw std::invalid_argument("Invalid page numbers");
     for (const auto *band : {&page.header, &page.footer, &page.evenHeader, &page.evenFooter,
                              &page.firstHeader, &page.firstFooter})
         for (const auto *text : {&band->left, &band->center, &band->right}) {
@@ -478,11 +484,11 @@ void validatePage(const PageStyle &page) {
                     throw std::invalid_argument("Header or footer text has control characters");
         }
 }
-std::u16string bandText(const std::u16string &text, std::size_t number, std::size_t count) {
+std::u16string bandText(const std::u16string &text, const std::u16string &number, std::size_t count) {
     std::u16string result;
     for (std::size_t i = 0; i < text.size();) {
         if (text.compare(i, 6, u"{PAGE}") == 0) {
-            result += utf16(std::to_string(number));
+            result += number;
             i += 6;
         } else if (text.compare(i, 10, u"{NUMPAGES}") == 0) {
             result += utf16(std::to_string(count));
@@ -502,10 +508,10 @@ void PageStyle::setBands(const PageStyle &from) {
     differentFirstPage = from.differentFirstPage;
     differentOddEven = from.differentOddEven;
 }
-const PageBand *PageStyle::band(bool top, std::size_t number) const {
-    if (number == 0 && differentFirstPage)
+const PageBand *PageStyle::band(bool top, bool title, std::size_t number) const {
+    if (title && differentFirstPage)
         return top ? &firstHeader : &firstFooter;
-    if (differentOddEven && number % 2 == 1)
+    if (differentOddEven && number % 2 == 0)
         return top ? &evenHeader : &evenFooter;
     return top ? &header : &footer;
 }
@@ -513,10 +519,16 @@ PageStyle sectionPage(const Document &document, std::size_t index) {
     for (auto i = index; i < document.paragraphs.size(); ++i)
         if (const auto &end = document.paragraphs[i].sectionBreak) {
             auto page = end->page;
-            page.setBands(document.page);
+            if (!end->ownBands)
+                page.setBands(document.page);
+            page.differentOddEven = document.page.differentOddEven;
             return page;
         }
     return document.page;
+}
+bool sectionBands(const Document &document) {
+    return std::any_of(document.paragraphs.begin(), document.paragraphs.end(),
+                       [](const Paragraph &p) { return p.sectionBreak && p.sectionBreak->ownBands; });
 }
 PageStyle Editor::sectionPage() const {
     return wf::sectionPage(document, selection.focus.paragraph);
@@ -530,15 +542,34 @@ void Editor::setPage(PageStyle page) {
     for (auto i = selection.focus.paragraph; i < document.paragraphs.size(); ++i)
         if (document.paragraphs[i].sectionBreak) {
             auto &ending = document.paragraphs.edit(i);
-            ending.sectionBreak->page = geometry;
+            const bool ownBands = ending.sectionBreak->ownBands;
+            ending.sectionBreak->page = ownBands ? page : geometry;
             ending.revision = serial_ + 1;
             own = true;
+            if (ownBands) // odd and even pages are the whole document's setting
+                document.page.differentOddEven = page.differentOddEven;
+            else
+                document.page.setBands(page);
             break;
         }
-    if (own)
-        document.page.setBands(page);
-    else
+    if (!own)
         document.page = page;
+    document.revision = ++serial_;
+}
+void Editor::setBandsPerSection(bool own) {
+    if (own == sectionBands(document))
+        return;
+    checkpoint();
+    const auto shown = sectionPage();
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
+        if (document.paragraphs[i].sectionBreak) {
+            auto &ending = document.paragraphs.edit(i);
+            ending.sectionBreak->ownBands = own;
+            ending.sectionBreak->page.setBands(own ? shown : PageStyle{});
+            ending.revision = serial_ + 1;
+        }
+    if (!own)
+        document.page.setBands(shown);
     document.revision = ++serial_;
 }
 void Editor::insertSectionBreak(bool continuous) {
@@ -548,10 +579,23 @@ void Editor::insertSectionBreak(bool continuous) {
         if (e.document.paragraphs[at.paragraph].cell)
             throw std::invalid_argument("Section breaks cannot go inside a table");
         auto page = e.sectionPage();
-        page.setBands({});
+        const bool ownBands = sectionBands(e.document);
+        if (!ownBands)
+            page.setBands({});
         e.replace(u"\n"); // the break ends the first part; the next section starts after it
         const auto ending = at.paragraph;
-        e.document.paragraphs.edit(ending).sectionBreak = SectionBreak{page, continuous};
+        e.document.paragraphs.edit(ending).sectionBreak = SectionBreak{page, continuous, ownBands};
+        // The second part goes on from the first instead of starting its numbers again.
+        if (page.firstPageNumber) {
+            auto next = ending + 1;
+            while (next < e.document.paragraphs.size() && !e.document.paragraphs[next].sectionBreak)
+                ++next;
+            if (next < e.document.paragraphs.size())
+                e.document.paragraphs.edit(next).sectionBreak->page.firstPageNumber.reset(),
+                    e.document.paragraphs.edit(next).revision = e.serial_ + 1;
+            else
+                e.document.page.firstPageNumber.reset();
+        }
         e.document.paragraphs.edit(ending).revision = e.serial_ + 1;
         e.document.revision = ++e.serial_;
     };

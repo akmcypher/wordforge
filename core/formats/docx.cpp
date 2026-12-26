@@ -2077,6 +2077,28 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             page.marginBottom = std::abs(twips(attr(margin, "bottom")) / 20);
             page.marginLeft = twips(attr(margin, "left")) / 20;
             page.marginRight = twips(attr(margin, "right")) / 20;
+            for (const auto &[name, distance] : {std::pair{"header", &page.headerDistance},
+                                                 std::pair{"footer", &page.footerDistance}})
+                if (!attr(margin, name).empty())
+                    *distance = std::clamp(twips(attr(margin, name)) / 20, 0.0, 1584.0);
+        }
+        page.firstPageNumber.reset();
+        page.pageNumberFormat = NumberFormat::Decimal;
+        if (auto numbers = child(section, "pgNumType")) {
+            const auto start = attr(numbers, "start"), format = attr(numbers, "fmt");
+            if (!start.empty())
+                page.firstPageNumber =
+                    static_cast<std::uint32_t>(std::clamp(std::atoi(start.c_str()), 0, 1000000));
+            static const std::map<std::string, NumberFormat> formats{
+                {"decimal", NumberFormat::Decimal}, {"lowerLetter", NumberFormat::LowerLetter},
+                {"upperLetter", NumberFormat::UpperLetter}, {"lowerRoman", NumberFormat::LowerRoman},
+                {"upperRoman", NumberFormat::UpperRoman}};
+            if (const auto known = formats.find(format); known != formats.end())
+                page.pageNumberFormat = known->second;
+            else if (!format.empty())
+                warn(warnings, "Some page number formats are shown as plain numbers.");
+            if (!attr(numbers, "chapStyle").empty())
+                warn(warnings, "Chapter numbers in page numbers are not shown.");
         }
         page.columns = 1;
         page.columnGap = 36;
@@ -2095,6 +2117,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 !is(propertyNode, "pgMar") && !is(propertyNode, "headerReference") &&
                 !is(propertyNode, "footerReference") && !is(propertyNode, "titlePg") &&
                 !is(propertyNode, "cols") && !is(propertyNode, "type") &&
+                !is(propertyNode, "pgNumType") &&
                 // A document grid without a type (Word's default) changes nothing.
                 !(is(propertyNode, "docGrid") &&
                   (attr(propertyNode, "type").empty() || attr(propertyNode, "type") == "default")))
@@ -2112,6 +2135,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // Each section break's paragraph, and how each section starts (w:type), in order.
     std::vector<std::size_t> breakParagraphs;
     std::vector<std::string> sectionStarts;
+    std::vector<pugi::xml_node> sectionNodes; // each section's w:sectPr, the last one's included
     // The table style parts that apply to the cell being read (wholeTable first, then
     // banding, columns, rows and corners), each holding pPr/rPr/tcPr.
     std::vector<pugi::xml_node> cellStyle;
@@ -2538,6 +2562,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             document.paragraphs.edit(document.paragraphs.size() - 1).sectionBreak = end;
             breakParagraphs.push_back(document.paragraphs.size() - 1);
             sectionStarts.push_back(val(child(section, "type")));
+            sectionNodes.push_back(section);
         }
         for (auto &mark : marks) {
             auto segment = segments.begin();
@@ -3229,26 +3254,51 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 text->clear();
         return band;
     };
-    auto readBands = [&](pugi::xml_node section) {
-        const auto titlePage = child(section, "titlePg");
-        document.page.differentFirstPage = titlePage && enabled(titlePage);
-        for (auto reference : section.children()) {
-            const bool header = is(reference, "headerReference");
-            if (!header && !is(reference, "footerReference"))
-                continue;
-            const auto type = attr(reference, "type");
-            const auto id = attrIn(reference, "id", relationshipsNs);
-            if (type == "even") { // shown when the settings ask for even-page headers
-                (header ? document.page.evenHeader : document.page.evenFooter) =
-                    readBand(id, header);
-                continue;
+    // Headers and footers of every section in order: a section goes on with the ones of the
+    // section before for each kind it does not name itself (Word's "Link to previous").
+    auto readBands = [&] {
+        PageStyle bands;
+        std::vector<PageStyle> sections;
+        std::map<std::string, PageBand> parts; // by relationship, as sections share them
+        for (const auto &section : sectionNodes) {
+            const auto titlePage = child(section, "titlePg");
+            bands.differentFirstPage = titlePage && enabled(titlePage);
+            for (auto reference : section.children()) {
+                const bool header = is(reference, "headerReference");
+                if (!header && !is(reference, "footerReference"))
+                    continue;
+                const auto type = attr(reference, "type");
+                const auto id = attrIn(reference, "id", relationshipsNs);
+                auto [found, first] = parts.try_emplace(id + (header ? " h" : " f"));
+                if (first)
+                    found->second = readBand(id, header);
+                (type == "even"    ? (header ? bands.evenHeader : bands.evenFooter)
+                 : type == "first" ? (header ? bands.firstHeader : bands.firstFooter)
+                                   : (header ? bands.header : bands.footer)) = found->second;
             }
-            if (type == "first") { // shown on the title page when titlePg is on
-                (header ? document.page.firstHeader : document.page.firstFooter) =
-                    readBand(id, header);
-                continue;
+            sections.push_back(bands);
+        }
+        if (sections.empty())
+            return;
+        // One set for the document, with at most its first page different, needs no more.
+        bool shared = true;
+        for (std::size_t n = 1; n < sections.size(); ++n) {
+            auto same = sections[n];
+            shared = shared && !same.differentFirstPage;
+            same.differentFirstPage = sections[0].differentFirstPage;
+            if (!same.differentFirstPage) // text for a first page no section shows
+                same.firstHeader = sections[0].firstHeader, same.firstFooter = sections[0].firstFooter;
+            shared = shared && same == sections[0];
+        }
+        if (shared) {
+            document.page.setBands(sections[0]);
+        } else {
+            document.page.setBands(sections.back());
+            for (std::size_t n = 0; n < breakParagraphs.size() && n < sections.size(); ++n) {
+                auto &end = *document.paragraphs.edit(breakParagraphs[n]).sectionBreak;
+                end.ownBands = true;
+                end.page.setBands(sections[n]);
             }
-            (header ? document.page.header : document.page.footer) = readBand(id, header);
         }
     };
     readBlockSdt = [&](pugi::xml_node sdt, const std::optional<TableCell> &cell, unsigned depth) {
@@ -3294,7 +3344,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             document.page.marginRight = page.marginRight;
             document.page.columns = page.columns;
             document.page.columnGap = page.columnGap;
-            readBands(node);
+            document.page.firstPageNumber = page.firstPageNumber;
+            document.page.pageNumberFormat = page.pageNumberFormat;
+            document.page.headerDistance = page.headerDistance;
+            document.page.footerDistance = page.footerDistance;
+            sectionNodes.push_back(node);
             sectionStarts.push_back(val(child(node, "type")));
             continue;
         }
@@ -3316,6 +3370,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     }
     // A section break is continuous when the section after it starts that way (Word records
     // how each section starts in that section's own w:type).
+    readBands();
     for (std::size_t k = 0; k < breakParagraphs.size(); ++k)
         document.paragraphs.edit(breakParagraphs[k]).sectionBreak->continuous =
             k + 1 < sectionStarts.size() && sectionStarts[k + 1] == "continuous";
@@ -4111,26 +4166,46 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
     // final section creates), how it starts, size, margins, columns and first-page setting.
     bool previousContinuous = false; // how the section being written starts
     bool wroteSection = false;
-    auto writeSection = [&](pugi::xml_node section, const PageStyle &page, bool continuous,
-                            bool references) {
-        if (references && document.page.anyBand()) {
-            for (const bool header : {true, false}) {
+    std::vector<std::pair<std::string, std::string>> bandParts; // name, XML
+    // Sections with their own headers and footers name a part of their own for each kind;
+    // otherwise every section names the document's.
+    const bool ownBands = sectionBands(document);
+    const bool anyBand = document.page.anyBand() ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+            return p.sectionBreak && p.sectionBreak->ownBands && p.sectionBreak->page.anyBand();
+        });
+    std::size_t sectionNumber = 0;
+    auto writeSection = [&](pugi::xml_node section, const PageStyle &own, bool continuous) {
+        auto page = own;
+        if (!ownBands)
+            page.setBands(document.page);
+        const bool oddEven = document.page.differentOddEven;
+        // Without sections of their own, only the document's first page is a title page.
+        const bool title = page.differentFirstPage && (ownBands || !sectionNumber);
+        ++sectionNumber;
+        if (anyBand) {
+            const std::string suffix = ownBands ? std::to_string(sectionNumber) : "";
+            const auto reference = [&](bool header, const char *type, const char *name,
+                                       const PageBand &band) {
                 auto node = element(section, header ? "headerReference" : "footerReference");
-                set(node, "type", std::string("default"));
-                node.append_attribute("r:id") = header ? "header" : "footer";
+                set(node, "type", std::string(type));
+                const auto part = std::string(header ? "header" : "footer") + name + suffix;
+                node.append_attribute("r:id") = part.c_str();
+                if (ownBands || bandParts.empty() ||
+                    std::none_of(bandParts.begin(), bandParts.end(),
+                                 [&](const auto &written) { return written.first == part; }))
+                    bandParts.emplace_back(part, bandPart(header, band, page.contentWidth()));
+            };
+            reference(true, "default", "", page.header);
+            reference(false, "default", "", page.footer);
+            if (oddEven) {
+                reference(true, "even", "Even", page.evenHeader);
+                reference(false, "even", "Even", page.evenFooter);
             }
-            if (document.page.differentOddEven)
-                for (const bool header : {true, false}) {
-                    auto node = element(section, header ? "headerReference" : "footerReference");
-                    set(node, "type", std::string("even"));
-                    node.append_attribute("r:id") = header ? "headerEven" : "footerEven";
-                }
-            if (document.page.differentFirstPage)
-                for (const bool header : {true, false}) {
-                    auto node = element(section, header ? "headerReference" : "footerReference");
-                    set(node, "type", std::string("first"));
-                    node.append_attribute("r:id") = header ? "headerFirst" : "footerFirst";
-                }
+            if (page.differentFirstPage) {
+                reference(true, "first", "First", page.firstHeader);
+                reference(false, "first", "First", page.firstFooter);
+            }
         }
         if (continuous)
             property(section, "type", std::string("continuous"));
@@ -4144,19 +4219,27 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         set(margin, "bottom", page.marginBottom * 20);
         set(margin, "left", page.marginLeft * 20);
         set(margin, "right", page.marginRight * 20);
-        // where Wordforge draws them: halfway into the top and bottom margins
-        set(margin, "header", page.marginTop * 10);
-        set(margin, "footer", page.marginBottom * 10);
+        // Centred in the margin by default: half a 10 pt line above its middle.
+        const auto distance = [](double value, double margin) {
+            return (value < 0 ? std::max(0.0, margin / 2 - 5.75) : value) * 20;
+        };
+        set(margin, "header", distance(page.headerDistance, page.marginTop));
+        set(margin, "footer", distance(page.footerDistance, page.marginBottom));
+        if (page.firstPageNumber || page.pageNumberFormat != NumberFormat::Decimal) {
+            static const char *names[] = {"decimal", "lowerLetter", "upperLetter", "lowerRoman",
+                                          "upperRoman"};
+            auto numbers = element(section, "pgNumType");
+            set(numbers, "fmt", std::string(names[static_cast<int>(page.pageNumberFormat)]));
+            if (page.firstPageNumber)
+                set(numbers, "start", static_cast<double>(*page.firstPageNumber));
+        }
         if (page.columns > 1) {
             auto columns = element(section, "cols");
             set(columns, "num", static_cast<double>(page.columns));
             set(columns, "space", page.columnGap * 20);
         }
-        // Wordforge's first-page header and footer apply to the document's first page only,
-        // which in Word is the first section's title page.
-        if (document.page.differentFirstPage && !wroteSection)
+        if (title)
             element(section, "titlePg");
-        wroteSection = true;
     };
     auto writeMargins = [&](pugi::xml_node margins, const CellPadding &padding) {
         for (const auto &[name, points] :
@@ -4355,7 +4438,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             property(ppr, "contextualSpacing", paragraph.contextualSpacing ? 1.0 : 0.0);
         property(ppr, "jc", jcValue(paragraph.alignment));
         if (const auto &end = paragraph.sectionBreak) {
-            writeSection(element(ppr, "sectPr"), end->page, previousContinuous, true);
+            writeSection(element(ppr, "sectPr"), end->page, previousContinuous);
             previousContinuous = end->continuous;
         }
         // Runs split where comment ranges start or end, with the markers between them.
@@ -4636,31 +4719,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         emitMarkers(std::numeric_limits<std::size_t>::max());
     }
     auto section = element(body, "sectPr");
-    // Header and footer references come first in sectPr.
-    std::vector<std::pair<std::string, std::string>> bandParts; // name, XML
-    if (document.page.anyBand()) {
-        const double textWidth = document.page.contentWidth();
-        auto reference = [&](bool header, const char *type, const PageBand &band) {
-            const std::string kind = type;
-            const auto name = std::string(header ? "header" : "footer") +
-                              (kind == "first" ? "First" : kind == "even" ? "Even" : "");
-            auto node = element(section, header ? "headerReference" : "footerReference");
-            set(node, "type", kind);
-            node.append_attribute("r:id") = name.c_str();
-            bandParts.emplace_back(name, bandPart(header, band, textWidth));
-        };
-        reference(true, "default", document.page.header);
-        reference(false, "default", document.page.footer);
-        if (document.page.differentOddEven) {
-            reference(true, "even", document.page.evenHeader);
-            reference(false, "even", document.page.evenFooter);
-        }
-        if (document.page.differentFirstPage) {
-            reference(true, "first", document.page.firstHeader);
-            reference(false, "first", document.page.firstFooter);
-        }
-    }
-    writeSection(section, document.page, previousContinuous, false);
+    writeSection(section, document.page, previousContinuous);
     pugi::xml_document styles;
     auto styleRoot = styles.append_child("w:styles");
     styleRoot.append_attribute("xmlns:w") = wordNs;

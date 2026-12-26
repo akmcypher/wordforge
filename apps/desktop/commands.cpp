@@ -884,6 +884,38 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
     enabler(firstRows)(page.differentFirstPage);
     QObject::connect(oddEven, &QCheckBox::toggled, &dialog, enabler(evenRows));
     QObject::connect(first, &QCheckBox::toggled, &dialog, enabler(firstRows));
+    // Page numbers of the section the cursor is in.
+    auto *numbers = new QHBoxLayout;
+    auto *restart = new QCheckBox("Start page numbers at");
+    restart->setObjectName("restartPageNumbers");
+    restart->setChecked(page.firstPageNumber.has_value());
+    auto *start = new QSpinBox;
+    start->setObjectName("firstPageNumber");
+    start->setAccessibleName("First page number");
+    start->setRange(0, 1000000);
+    start->setValue(static_cast<int>(page.firstPageNumber.value_or(1)));
+    start->setEnabled(restart->isChecked());
+    QObject::connect(restart, &QCheckBox::toggled, start, &QWidget::setEnabled);
+    auto *format = new QComboBox;
+    format->setObjectName("pageNumberFormat");
+    format->setAccessibleName("Page number format");
+    format->addItems({"1, 2, 3", "a, b, c", "A, B, C", "i, ii, iii", "I, II, III"});
+    format->setCurrentIndex(static_cast<int>(page.pageNumberFormat));
+    for (QWidget *widget : std::initializer_list<QWidget *>{restart, start, format})
+        numbers->addWidget(widget);
+    numbers->addStretch(1);
+    layout->addLayout(numbers, row++, 1, 1, 3);
+    const auto &paragraphs = view->document().paragraphs;
+    const bool sections = std::any_of(paragraphs.begin(), paragraphs.end(),
+                                      [](const Paragraph &p) { return p.sectionBreak.has_value(); });
+    const bool perSection = sectionBands(view->document());
+    auto *own = new QCheckBox("Each section has its own headers and footers");
+    own->setObjectName("ownHeaders");
+    own->setChecked(perSection);
+    own->setToolTip("Changes here then apply to the section the cursor is in. When off, every "
+                    "section shows these headers and footers.");
+    own->setVisible(sections);
+    layout->addWidget(own, row++, 1, 1, 3);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -908,8 +940,12 @@ void headerFooterDialog(PageView *view, QWidget *parent) {
     }
     page.differentFirstPage = first->isChecked();
     page.differentOddEven = oddEven->isChecked();
-    if (page != view->sectionPage())
-        view->setPage(page);
+    page.firstPageNumber.reset();
+    if (restart->isChecked())
+        page.firstPageNumber = static_cast<std::uint32_t>(start->value());
+    page.pageNumberFormat = static_cast<NumberFormat>(format->currentIndex());
+    if (page != view->sectionPage() || own->isChecked() != perSection)
+        view->setHeaders(page, own->isChecked());
 }
 } // namespace
 QString Commands::label(const QAction *action) {

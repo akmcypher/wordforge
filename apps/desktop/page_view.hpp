@@ -58,6 +58,9 @@ class PageView : public QAbstractScrollArea {
     void clearCharacterFormatting();
     void insertPageBreak();
     void setPage(PageStyle);
+    // Applies `page` to the section holding the cursor, with headers and footers of its own or
+    // the ones every section shares.
+    void setHeaders(PageStyle page, bool perSection);
     void undo();
     void redo();
     void copy();

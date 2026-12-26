@@ -1,9 +1,19 @@
 # Native WFG schema and migration
 
-**WFG27 (fixed line heights; for 0.6.28)** adds `lineRule` (`exactly` or `atLeast`) and
-`lineHeight` (whole twips, 1–31680) to paragraphs and paragraph styles, always together and
-with `line="1"`. Absent, `line` is a multiple of the font's height as before. WFG27 is
-written only for documents that use them; others still open in 0.6.27. It includes everything
+**WFG27 (fixed line heights, section headers and page numbers; for 0.6.28)** adds:
+- **Line heights:** `lineRule` (`exactly` or `atLeast`) and `lineHeight` (whole twips,
+  1–31680) on paragraphs and paragraph styles, always together and with `line="1"`. Absent,
+  `line` is a multiple of the font's height as before.
+- **Section headers:** `<sectionBands paragraph="id">` for each section with headers and
+  footers of its own, naming the paragraph that ends it, with `differentFirstPage` and the
+  elements `header`, `footer`, `evenHeader`, `evenFooter`, `firstHeader` and `firstFooter`.
+  The last section uses the document's.
+- **Page numbers and distances:** `pageFirstNumber` (0–1000000), `pageNumberFormat`
+  (`lowerLetter`, `upperLetter`, `lowerRoman`, `upperRoman`), `pageHeaderDistance` and
+  `pageFooterDistance` (points, 0–1584) on the root, and the same with `section` for `page`
+  on a paragraph that ends a section.
+
+WFG27 is written only for documents that use them; others still open in 0.6.27. It includes everything
 in WFG26. WFG1–26 reject the new attributes.
 
 **WFG26 (theme fonts; 0.6.27)** adds the attribute `themeFont` to runs (`r`, `note`,

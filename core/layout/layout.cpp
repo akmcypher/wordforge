@@ -2331,28 +2331,86 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     bandStyle.bold = bandStyle.italic = bandStyle.underline = bandStyle.strike = false;
     bandStyle.highlight = 0;
     bandStyle.color = 0xff5f6673;
-    Key bandBase;
-    bandBase.add(bandStyle).add(document.page.differentFirstPage)
-        .add(document.page.differentOddEven);
-    bool numbered = false, counted = false;
-    for (const auto *band :
-         {&document.page.header, &document.page.footer, &document.page.evenHeader,
-          &document.page.evenFooter, &document.page.firstHeader, &document.page.firstFooter})
-        for (const auto *text : {&band->left, &band->center, &band->right}) {
-            bandBase.add(*text);
-            numbered = numbered || text->find(u"{PAGE}") != std::u16string::npos;
-            counted = counted || text->find(u"{NUMPAGES}") != std::u16string::npos;
+    // A page shows the headers of the section its first content is in. Its number counts from
+    // the page that section starts on, even one it shares with the section before. A section
+    // with its own headers has a title page if it starts one.
+    const bool perSection = sectionBands(document);
+    const bool sectioned = sectionPages.size() > 1;
+    struct PageBands {
+        std::uint32_t section = 0;
+        std::size_t number = 1;
+        bool title = false;
+    };
+    std::vector<PageBands> shown(result.pageCount);
+    // Sections in document order; sectionPages holds them from the last to the first.
+    const auto sectionBand = [&](std::size_t section) -> const PageStyle & {
+        return sectioned ? sectionPages[sectionPages.size() - 1 - section] : document.page;
+    };
+    const auto sectionNumber = [&](std::size_t paragraph) {
+        return sectionPages.size() - 1 - sectionOf[paragraph];
+    };
+    const auto firstNumber = sectionBand(0).firstPageNumber.value_or(1);
+    for (std::size_t number = 0; number < result.pageCount; ++number)
+        shown[number] = {0, firstNumber + number, number == 0};
+    if (sectioned) {
+        // Each section's first page, and the number it has there.
+        std::vector<std::pair<std::size_t, std::size_t>> starts(sectionPages.size(),
+                                                                {result.pageCount, 0});
+        starts[0] = {0, firstNumber};
+        for (std::size_t i = 1; i < sectionOf.size(); ++i)
+            if (sectionOf[i] != sectionOf[i - 1]) {
+                const auto section = sectionNumber(i);
+                const auto line = std::lower_bound(
+                    result.lines.begin(), result.lines.end(), i,
+                    [](const Line &placed, std::size_t p) { return placed.paragraph < p; });
+                if (line == result.lines.end())
+                    break; // not composed yet
+                const auto &before = starts[section - 1];
+                starts[section] = {line->page, sectionBand(section).firstPageNumber.value_or(
+                                                   before.second + line->page - before.first)};
+            }
+        std::size_t section = 0;
+        for (std::size_t number = 0; number < result.pageCount; ++number) {
+            const auto placed = result.linesOnPages(number, number);
+            if (placed.begin() != placed.end() && placed.begin()->paragraph < sectionOf.size())
+                section = std::max(section, sectionNumber(placed.begin()->paragraph));
+            shown[number] = {static_cast<std::uint32_t>(section),
+                             starts[section].second + number - starts[section].first,
+                             perSection ? starts[section].first == number : number == 0};
         }
-    const bool banded = document.page.anyBand();
+    }
+    std::vector<std::uint64_t> bandBases;
+    std::vector<char> numberedBands, countedBands;
+    bool banded = false;
+    for (std::size_t section = 0; section < (sectioned ? sectionPages.size() : 1); ++section) {
+        const auto &page = sectionBand(section);
+        Key base;
+        base.add(bandStyle).add(page.differentFirstPage).add(page.differentOddEven)
+            .add(page.headerDistance).add(page.footerDistance)
+            .add(static_cast<std::uint64_t>(page.pageNumberFormat));
+        bool numbered = false, counted = false;
+        for (const auto *band : {&page.header, &page.footer, &page.evenHeader, &page.evenFooter,
+                                 &page.firstHeader, &page.firstFooter})
+            for (const auto *text : {&band->left, &band->center, &band->right}) {
+                base.add(*text);
+                numbered = numbered || text->find(u"{PAGE}") != std::u16string::npos;
+                counted = counted || text->find(u"{NUMPAGES}") != std::u16string::npos;
+            }
+        bandBases.push_back(base.value);
+        numberedBands.push_back(numbered);
+        countedBands.push_back(counted);
+        banded = banded || page.anyBand();
+    }
     std::vector<std::uint64_t> pageBands(result.pageCount);
     if (banded)
         for (std::size_t number = 0; number < result.pageCount; ++number) {
+            const auto &[section, label, title] = shown[number];
             Key key;
-            key.add(bandBase.value).geometry(result.pageStyles[number]).add(number == 0)
-                .add(number % 2 == 1);
-            if (numbered)
-                key.add(static_cast<std::uint64_t>(number));
-            if (counted)
+            key.add(bandBases[section]).geometry(result.pageStyles[number]).add(title)
+                .add(label % 2 == 0);
+            if (numberedBands[section])
+                key.add(static_cast<std::uint64_t>(label));
+            if (countedBands[section])
                 key.add(static_cast<std::uint64_t>(stoppedAt ? 0 : result.pageCount));
             pageBands[number] = key.value;
         }
@@ -2380,11 +2438,13 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             continue;
         }
         const auto &page = result.pageStyles[number];
+        const auto &bands = sectionBand(shown[number].section);
         const double width = page.contentWidth();
         for (const bool top : {true, false}) {
-            if ((top ? page.marginTop : page.marginBottom) < 24)
+            const double distance = top ? bands.headerDistance : bands.footerDistance;
+            if (distance < 0 && (top ? page.marginTop : page.marginBottom) < 24)
                 continue; // no room for the band in that margin
-            const auto &band = *document.page.band(top, number);
+            const auto &band = *bands.band(top, shown[number].title, shown[number].number);
             const std::u16string *texts[] = {&band.left, &band.center, &band.right};
             for (int position = 0; position < 3; ++position) {
                 if (texts[position]->empty() ||
@@ -2392,7 +2452,11 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                     continue;
                 Paragraph label;
                 label.runs = {
-                    {bandText(*texts[position], number + 1, result.pageCount), bandStyle}};
+                    {bandText(*texts[position],
+                              formatListNumber(static_cast<std::uint32_t>(shown[number].number),
+                                               bands.pageNumberFormat),
+                              result.pageCount),
+                     bandStyle}};
                 Line line;
                 line.paragraph = bandLine;
                 line.page = number;
@@ -2405,7 +2469,10 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                                                         : 0);
                 const double middle =
                     top ? page.marginTop / 2 : page.height - page.marginBottom / 2;
-                line.baseline = middle - line.height / 2 + line.shaped.ascent;
+                line.baseline = (distance < 0 ? middle - line.height / 2
+                                 : top        ? distance
+                                              : page.height - distance - line.height) +
+                                line.shaped.ascent;
                 result.bands.push_back(std::move(line));
             }
         }

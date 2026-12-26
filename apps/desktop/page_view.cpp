@@ -1045,6 +1045,14 @@ void PageView::insertPageBreak() {
 void PageView::setPage(PageStyle page) {
     change([&](Editor &candidate) { candidate.setPage(page); });
 }
+void PageView::setHeaders(PageStyle page, bool perSection) {
+    change([&](Editor &candidate) {
+        candidate.transact([&](Editor &e) {
+            e.setBandsPerSection(perSection);
+            e.setPage(page);
+        });
+    });
+}
 void PageView::undo() {
     change([&](Editor &candidate) { candidate.undo(); }, Edit::History);
 }

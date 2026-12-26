@@ -719,8 +719,8 @@ Editor threePages() {
 }
 } // namespace
 TEST(Layout, HeadersAndFootersRepeatInTheMarginsWithPageNumbers) {
-    EXPECT_EQ(bandText(u"Page {PAGE} of {NUMPAGES}", 2, 3), u"Page 2 of 3");
-    EXPECT_EQ(bandText(u"{PAGE", 2, 3), u"{PAGE");
+    EXPECT_EQ(bandText(u"Page {PAGE} of {NUMPAGES}", u"2", 3), u"Page 2 of 3");
+    EXPECT_EQ(bandText(u"{PAGE", u"2", 3), u"{PAGE");
     auto editor = threePages();
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);
@@ -1302,6 +1302,135 @@ TEST(TableFlow, IncrementalLayoutAgreesWithFullLayout) {
                 ASSERT_DOUBLE_EQ(layout.cells[n].y, full.cells[n].y) << n;
             expectWhole(e.document, layout);
         }
+}
+
+// Word 16.0.20625's rules for sections with their own headers: see
+// docs/evidence/2026-12-27-section-headers.md.
+namespace {
+// Sections of the given pages, one paragraph each; the last uses document.page.
+Editor sections(const std::vector<int> &pages) {
+    Editor e;
+    std::u16string text;
+    int count = 0;
+    for (const int n : pages)
+        count += n;
+    for (int n = 0; n < count; ++n)
+        text += (n ? u"\n" : u"") + numbered(u'p', static_cast<std::size_t>(n));
+    e.replace(text);
+    std::size_t at = 0;
+    for (std::size_t s = 0; s < pages.size(); ++s)
+        for (int n = 0; n < pages[s]; ++n, ++at) {
+            if (n)
+                e.document.paragraphs.edit(at).pageBreakBefore = true;
+            if (n + 1 == pages[s] && s + 1 < pages.size())
+                e.document.paragraphs.edit(at).sectionBreak = SectionBreak{e.document.page, false, true};
+        }
+    return e;
+}
+std::vector<std::u16string> headers(const Layout &layout) {
+    std::vector<std::u16string> result(layout.pageCount);
+    for (const auto &line : layout.furniture())
+        for (const auto &run : line.shaped.runs)
+            result[line.page] += run.text;
+    return result;
+}
+}
+TEST(SectionHeaders, EachPageShowsItsSectionsHeaderAndNumber) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({2, 3, 2});
+    auto &a = e.document.paragraphs.edit(1).sectionBreak->page;
+    auto &b = e.document.paragraphs.edit(4).sectionBreak->page;
+    a.header.left = u"A {PAGE}";
+    b.header.left = u"B {PAGE}";
+    b.firstHeader.left = u"title {PAGE}";
+    b.differentFirstPage = true;
+    b.firstPageNumber = 5;
+    b.pageNumberFormat = NumberFormat::LowerRoman;
+    e.document.page.header.left = u"C {PAGE}/{NUMPAGES}";
+    validateDocument(e.document);
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    using Texts = std::vector<std::u16string>;
+    EXPECT_EQ(headers(layout), (Texts{u"A 1", u"A 2", u"title v", u"B vi", u"B vii", u"C 8/7", u"C 9/7"}));
+    // Odd and even follow the number shown, not the page's place in the document.
+    e.document.page.differentOddEven = true;
+    e.document.paragraphs.edit(4).sectionBreak->page.evenHeader.left = u"even {PAGE}";
+    layout = LayoutEngine(shaper).compose(e.document);
+    EXPECT_EQ(headers(layout), (Texts{u"A 1", u"", u"title v", u"even vi", u"B vii", u"", u"C 9/7"}));
+}
+TEST(SectionHeaders, AContinuousSectionTakesOverOnItsFirstWholePage) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({2, 3, 1});
+    e.document.paragraphs.edit(1).sectionBreak->continuous = true;
+    e.document.paragraphs.edit(1).sectionBreak->page.header.left = u"A {PAGE}";
+    auto &b = e.document.paragraphs.edit(4).sectionBreak->page;
+    b.header.left = u"B {PAGE}";
+    b.firstHeader.left = u"never shown";
+    b.differentFirstPage = true;
+    b.firstPageNumber = 10; // of the page it starts on, which shows A's header
+    e.document.page.header.left = u"C {PAGE}";
+    LayoutEngine engine(shaper);
+    using Texts = std::vector<std::u16string>;
+    EXPECT_EQ(headers(engine.compose(e.document)), (Texts{u"A 1", u"A 2", u"B 11", u"B 12", u"C 13"}));
+}
+TEST(SectionHeaders, DistancesPlaceThemAndSharedHeadersStayAsTheyWere) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({1, 1});
+    e.document.paragraphs.edit(0).sectionBreak->ownBands = false;
+    e.document.page.header.left = u"top";
+    e.document.page.footer.left = u"bottom";
+    e.document.page.firstHeader.left = u"title";
+    e.document.page.differentFirstPage = true;
+    // Shared: only the document's first page is different, not each section's.
+    auto layout = LayoutEngine(shaper).compose(e.document);
+    EXPECT_EQ(headers(layout), (std::vector<std::u16string>{u"title", u"topbottom"}));
+    e.document.page.headerDistance = 30;
+    e.document.page.footerDistance = 20;
+    layout = LayoutEngine(shaper).compose(e.document);
+    for (const auto &line : layout.furniture())
+        if (line.page == 1) {
+            const double top = line.baseline - line.shaped.ascent;
+            if (line.shaped.runs[0].text == u"top")
+                EXPECT_NEAR(top, 30, 1e-6);
+            else
+                EXPECT_NEAR(top + line.height, e.document.page.height - 20, 1e-6);
+        }
+}
+TEST(SectionHeaders, IncrementalLayoutAgreesWithFullLayout) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({3, 3, 3});
+    e.document.paragraphs.edit(2).sectionBreak->page.header.left = u"A {PAGE}";
+    e.document.paragraphs.edit(5).sectionBreak->page.header.left = u"B {PAGE}";
+    e.document.paragraphs.edit(5).sectionBreak->page.firstPageNumber = 40;
+    e.document.page.header.left = u"C {PAGE} of {NUMPAGES}";
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto check = [&] {
+        layout = engine.compose(e.document, std::move(layout));
+        EXPECT_EQ(headers(layout), headers(LayoutEngine(shaper).compose(e.document)));
+    };
+    e.selection = {{0, 1}, {0, 1}};
+    e.replace(std::u16string(6000, u'x')); // pages added before every section
+    check();
+    e.selection = {{4, 1}, {4, 1}};
+    auto page = e.sectionPage();
+    page.header.left = u"changed {PAGE}";
+    page.firstPageNumber = 7;
+    e.setPage(page); // only the middle section's
+    check();
+    EXPECT_EQ(e.document.page.header.left, u"C {PAGE} of {NUMPAGES}");
+    e.insertSectionBreak(false); // a section inside it goes on with its header and numbers
+    check();
+    for (int n = 0; n < 3; ++n) {
+        e.undo();
+        check();
+    }
+    e.setBandsPerSection(false);
+    check();
+    EXPECT_FALSE(sectionBands(e.document));
+    e.undo();
+    check();
+    EXPECT_TRUE(sectionBands(e.document));
 }
 
 TEST(Layout, FootnotesSitAtTheBottomOfTheirPageNumberedInOrder) {

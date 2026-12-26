@@ -139,6 +139,64 @@ CellPadding readPadding(pugi::xml_node node, const CellPadding &fallback) {
             number(node, "paddingLeft", fallback.left, 0, 144)};
 }
 void writeCharacterProperties(pugi::xml_node node, const CharacterProperties &c);
+// WFG27: a section's page numbers and header and footer distances, `prefix`ed in a paragraph.
+constexpr const char *pageNumberFormats[] = {"decimal", "lowerLetter", "upperLetter",
+                                             "lowerRoman", "upperRoman"};
+// Distances matter, and are kept, only where a header or footer is shown (`banded`).
+bool plainNumbers(const PageStyle &page, bool banded) {
+    return !page.firstPageNumber && page.pageNumberFormat == NumberFormat::Decimal &&
+           (!banded || (page.headerDistance < 0 && page.footerDistance < 0));
+}
+bool showsBands(const Document &document, const SectionBreak &end) {
+    return end.ownBands ? end.page.anyBand() : document.page.anyBand();
+}
+void writePageNumbers(pugi::xml_node node, const PageStyle &page, const std::string &prefix,
+                      bool banded) {
+    if (page.firstPageNumber)
+        node.append_attribute((prefix + "FirstNumber").c_str()) = *page.firstPageNumber;
+    if (page.pageNumberFormat != NumberFormat::Decimal)
+        node.append_attribute((prefix + "NumberFormat").c_str()) =
+            pageNumberFormats[static_cast<int>(page.pageNumberFormat)];
+    if (banded && page.headerDistance >= 0)
+        node.append_attribute((prefix + "HeaderDistance").c_str()) = page.headerDistance;
+    if (banded && page.footerDistance >= 0)
+        node.append_attribute((prefix + "FooterDistance").c_str()) = page.footerDistance;
+}
+void readPageNumbers(pugi::xml_node node, PageStyle &page, const std::string &prefix) {
+    if (const auto name = prefix + "FirstNumber"; node.attribute(name.c_str())) {
+        const auto first = number(node, name.c_str(), 0, 0, 1000000);
+        if (std::floor(first) != first)
+            throw std::runtime_error("Invalid page number");
+        page.firstPageNumber = static_cast<std::uint32_t>(first);
+    }
+    if (const auto format = node.attribute((prefix + "NumberFormat").c_str())) {
+        const auto known = std::find(std::begin(pageNumberFormats), std::end(pageNumberFormats),
+                                     std::string_view(format.value()));
+        if (known == std::end(pageNumberFormats))
+            throw std::runtime_error("Invalid page number format");
+        page.pageNumberFormat = static_cast<NumberFormat>(known - std::begin(pageNumberFormats));
+    }
+    for (const auto &[name, distance] : {std::pair{"HeaderDistance", &page.headerDistance},
+                                         std::pair{"FooterDistance", &page.footerDistance}})
+        if (const auto key = prefix + name; node.attribute(key.c_str()))
+            *distance = number(node, key.c_str(), 0, 0, 1584);
+}
+constexpr std::pair<const char *, PageBand PageStyle::*> bandNames[] = {
+    {"header", &PageStyle::header},           {"footer", &PageStyle::footer},
+    {"evenHeader", &PageStyle::evenHeader},   {"evenFooter", &PageStyle::evenFooter},
+    {"firstHeader", &PageStyle::firstHeader}, {"firstFooter", &PageStyle::firstFooter}};
+void writeBands(pugi::xml_node parent, const PageStyle &page) {
+    for (const auto &[name, member] : bandNames) {
+        const auto &band = page.*member;
+        if (band.empty())
+            continue;
+        auto node = parent.append_child(name);
+        for (auto [key, text] : {std::pair{"left", &band.left}, std::pair{"center", &band.center},
+                                 std::pair{"right", &band.right}})
+            if (!text->empty())
+                node.append_attribute(key) = utf8(*text).c_str();
+    }
+}
 // WFG27: a line height in twips, with `lineRule` exactly or atLeast.
 void writeLineHeight(pugi::xml_node node, const LineHeight &height) {
     if (height.rule == LineRule::Multiple)
@@ -579,12 +637,17 @@ std::string serializeNative(const Document &document) {
                 return activeThemeFont(r.style.themeFont, r.style.family) != ThemeFontSlot::None;
             });
         });
-    // WFG27 only for exact and minimum line heights, so other files stay readable by 0.6.27.
+    // WFG27 only for exact and minimum line heights, sections with their own headers, page
+    // number starts and formats and header distances, so other files stay readable by 0.6.27.
     const bool fixedLines =
         std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
                     [](const ParagraphStyle &s) { return s.paragraph.lineHeight.has_value(); }) ||
-        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
-            return p.lineHeight.rule != LineRule::Multiple;
+        !plainNumbers(document.page, document.page.anyBand()) ||
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [&](const Paragraph &p) {
+            return p.lineHeight.rule != LineRule::Multiple ||
+                   (p.sectionBreak &&
+                    (p.sectionBreak->ownBands ||
+                     !plainNumbers(p.sectionBreak->page, showsBands(document, *p.sectionBreak))));
         });
     const bool semantic = fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
@@ -642,6 +705,7 @@ std::string serializeNative(const Document &document) {
         root.append_attribute("protectionFormatting") = "true";
     if (document.protection.password)
         root.append_attribute("protectionPassword") = "true";
+    writePageNumbers(root, document.page, "page", document.page.anyBand());
     for (const auto &revision : document.revisions) {
         auto node = root.append_child("revision");
         node.append_attribute("id") = static_cast<unsigned long long>(revision.id);
@@ -649,20 +713,16 @@ std::string serializeNative(const Document &document) {
         if (!revision.date.empty())
             node.append_attribute("date") = revision.date.c_str();
     }
-    for (auto [name, band] :
-         {std::pair{"header", &document.page.header}, std::pair{"footer", &document.page.footer},
-          std::pair{"evenHeader", &document.page.evenHeader},
-          std::pair{"evenFooter", &document.page.evenFooter},
-          std::pair{"firstHeader", &document.page.firstHeader},
-          std::pair{"firstFooter", &document.page.firstFooter}}) {
-        if (band->empty())
-            continue;
-        auto node = root.append_child(name);
-        for (auto [key, text] : {std::pair{"left", &band->left}, std::pair{"center", &band->center},
-                                 std::pair{"right", &band->right}})
-            if (!text->empty())
-                node.append_attribute(key) = utf8(*text).c_str();
-    }
+    writeBands(root, document.page);
+    // The headers and footers of sections that have their own, by the paragraph ending them.
+    for (const auto &p : document.paragraphs)
+        if (p.sectionBreak && p.sectionBreak->ownBands) {
+            auto node = root.append_child("sectionBands");
+            node.append_attribute("paragraph") = static_cast<unsigned long long>(p.id);
+            if (p.sectionBreak->page.differentFirstPage)
+                node.append_attribute("differentFirstPage") = true;
+            writeBands(node, p.sectionBreak->page);
+        }
     if (semantic) // WFG6 and later always list the paragraph styles
         for (const auto &style : document.styles.paragraphStyles)
             writeStyle(root, style);
@@ -903,6 +963,7 @@ std::string serializeNative(const Document &document) {
             paragraph.append_attribute("sectionColumns") =
                 static_cast<unsigned long long>(end->page.columns);
             paragraph.append_attribute("sectionGap") = end->page.columnGap;
+            writePageNumbers(paragraph, end->page, "section", showsBands(document, *end));
         }
         for (const auto &r : p.runs) {
             const auto *image = r.image();
@@ -1078,7 +1139,10 @@ Document parseNative(const std::string &input) {
         attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
                           "trackChanges", "columns", "columnGap", "differentOddEven",
                           "marginBottom", "marginLeft", "marginRight", "protection",
-                          "protectionFormatting", "protectionPassword"});
+                          "protectionFormatting", "protectionPassword",
+                          v27 ? "pageFirstNumber" : "version", v27 ? "pageNumberFormat" : "version",
+                          v27 ? "pageHeaderDistance" : "version",
+                          v27 ? "pageFooterDistance" : "version"});
     else if (v21)
         attributes(root, {"version", "width", "height", "margin", "nextId", "differentFirstPage",
                           "trackChanges", "columns", "columnGap", "differentOddEven",
@@ -1098,6 +1162,7 @@ Document parseNative(const std::string &input) {
         attributes(root, {"version", "width", "height", "margin", "nextId"});
     Document document;
     document.paragraphs.clear();
+    std::map<std::uint64_t, PageStyle> sectionBands; // by the paragraph ending the section
     document.nextId = 1;
     std::shared_ptr<PreservedPackage> preserved;
     if (v6)
@@ -1111,6 +1176,7 @@ Document parseNative(const std::string &input) {
         document.page.marginLeft = number(root, "marginLeft", top, 0, 1400);
         document.page.marginRight = number(root, "marginRight", top, 0, 1400);
     }
+    readPageNumbers(root, document.page, "page");
     pageGeometry(document.page);
     if (v8)
         document.page.differentFirstPage = boolean(root, "differentFirstPage");
@@ -1277,26 +1343,37 @@ Document parseNative(const std::string &input) {
                                                 p.attribute("target").value()});
             continue;
         }
-        const std::string_view bandName = p.name();
-        if ((v8 && (bandName == "header" || bandName == "footer")) ||
-            (v19 && (bandName == "evenHeader" || bandName == "evenFooter")) ||
-            (v20 && (bandName == "firstHeader" || bandName == "firstFooter"))) {
-            attributes(p, {"left", "center", "right"});
-            for (auto nested : p.children())
+        const auto readBand = [&](pugi::xml_node node, PageStyle &page) {
+            const std::string_view name = node.name();
+            const auto kind = std::find_if(std::begin(bandNames), std::end(bandNames),
+                                           [&](const auto &known) { return name == known.first; });
+            const auto index = kind - std::begin(bandNames);
+            if (kind == std::end(bandNames) || !(index < 2 ? v8 : index < 4 ? v19 : v20))
+                return false;
+            attributes(node, {"left", "center", "right"});
+            for (auto nested : node.children())
                 if (!indentation(nested))
                     throw std::runtime_error("Unexpected header or footer content");
-            auto &band = bandName == "header"       ? document.page.header
-                         : bandName == "footer"     ? document.page.footer
-                         : bandName == "evenHeader" ? document.page.evenHeader
-                         : bandName == "evenFooter" ? document.page.evenFooter
-                         : bandName == "firstHeader" ? document.page.firstHeader
-                                                     : document.page.firstFooter;
+            auto &band = page.*(kind->second);
             if (!band.empty())
                 throw std::runtime_error("Duplicate native header or footer");
-            band = {utf16(p.attribute("left").value()), utf16(p.attribute("center").value()),
-                    utf16(p.attribute("right").value())};
+            band = {utf16(node.attribute("left").value()), utf16(node.attribute("center").value()),
+                    utf16(node.attribute("right").value())};
             if (band.empty())
                 throw std::runtime_error("Empty native header or footer");
+            return true;
+        };
+        if (readBand(p, document.page))
+            continue;
+        if (v27 && std::string_view(p.name()) == "sectionBands") {
+            attributes(p, {"paragraph", "differentFirstPage"});
+            const auto [bands, first] = sectionBands.try_emplace(identifier(p, "paragraph"));
+            if (!first)
+                throw std::runtime_error("Duplicate section headers and footers");
+            bands->second.differentFirstPage = boolean(p, "differentFirstPage");
+            for (auto nested : p.children())
+                if (!indentation(nested) && !readBand(nested, bands->second))
+                    throw std::runtime_error("Unexpected section header content");
             continue;
         }
         if (v6 && std::string_view(p.name()) == "style") {
@@ -1542,7 +1619,10 @@ Document parseNative(const std::string &input) {
                            v18 ? "contextual" : "id", v18 ? "listId" : "id",
                            v18 ? "level" : "id", v21 ? "sectionMarginBottom" : "id",
                            v21 ? "sectionMarginLeft" : "id", v21 ? "sectionMarginRight" : "id",
-                           v27 ? "lineRule" : "id", v27 ? "lineHeight" : "id"});
+                           v27 ? "lineRule" : "id", v27 ? "lineHeight" : "id",
+                           v27 ? "sectionFirstNumber" : "id", v27 ? "sectionNumberFormat" : "id",
+                           v27 ? "sectionHeaderDistance" : "id",
+                           v27 ? "sectionFooterDistance" : "id"});
         else if (v6)
             attributes(p, {"align", "after", "list", "style", "direct", "indent", "before", "line",
                            "break", "id", "table", "row", "column"});
@@ -1612,6 +1692,12 @@ Document parseNative(const std::string &input) {
                 throw std::runtime_error("Invalid column count");
             end.page.columns = static_cast<std::size_t>(columns);
             end.page.columnGap = number(p, "sectionGap", 36, 0, 144);
+            readPageNumbers(p, end.page, "section");
+            if (const auto bands = sectionBands.find(paragraph.id); bands != sectionBands.end()) {
+                end.ownBands = true;
+                end.page.setBands(bands->second);
+                sectionBands.erase(bands);
+            }
             paragraph.sectionBreak = end;
         }
         paragraph.runs.clear();
@@ -1767,6 +1853,8 @@ Document parseNative(const std::string &input) {
             paragraph.runs.push_back({u"", {}});
         document.paragraphs.push_back(std::move(paragraph));
     }
+    if (!sectionBands.empty())
+        throw std::runtime_error("Section headers without their section");
     if (document.paragraphs.empty())
         throw std::runtime_error("Native document has no paragraphs");
     pageGeometry(document.page); // header and footer text

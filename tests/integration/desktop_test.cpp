@@ -2817,6 +2817,46 @@ class DesktopTest : public QObject {
         QVERIFY(view->document().paragraphs[1].lineHeight ==
                 (wf::LineHeight{wf::LineRule::Exactly, 12000}));
     }
+    void headerDialogEditsOneSectionOrAll() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        wf::Editor e;
+        e.replace(u"one\ntwo");
+        e.document.page.header.left = u"both";
+        e.document.paragraphs.edit(0).sectionBreak = wf::SectionBreak{};
+        view->setDocument(e.document);
+        auto *action = window.findChild<QAction *>("headerFooterAction");
+        const auto edit = [&](const QString &text, bool own) {
+            QTimer::singleShot(0, &window, [=] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                dialog->findChild<QCheckBox *>("ownHeaders")->setChecked(own);
+                dialog->findChild<QLineEdit *>("headerLeft")->setText(text);
+                dialog->findChild<QCheckBox *>("restartPageNumbers")->setChecked(own);
+                dialog->findChild<QSpinBox *>("firstPageNumber")->setValue(9);
+                dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+            });
+            action->trigger();
+        };
+        const auto header = [&](std::size_t paragraph) {
+            return QString::fromStdU16String(wf::sectionPage(view->document(), paragraph).header.left);
+        };
+        edit("first only", true); // the cursor is in the first section
+        QCOMPARE(header(0), QString("first only"));
+        QCOMPARE(header(1), QString("both"));
+        QVERIFY(wf::sectionPage(view->document(), 0).firstPageNumber == 9u);
+        QVERIFY(!wf::sectionPage(view->document(), 1).firstPageNumber);
+        view->undo(); // one step
+        QCOMPARE(header(0), QString("both"));
+        QVERIFY(!wf::sectionBands(view->document()));
+        view->redo();
+        edit("all", false);
+        QCOMPARE(header(0), QString("all"));
+        QCOMPARE(header(1), QString("all"));
+        QVERIFY(!wf::sectionBands(view->document()));
+    }
     void marginsDialogSetsEachSide() {
         wf::MainWindow window;
         window.show();

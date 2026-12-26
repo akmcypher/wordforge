@@ -1602,6 +1602,92 @@ TEST(ThemeFonts, AnotherFontOrAMissingThemeDropsTheReference) {
     EXPECT_EQ(plain.find("asciiTheme"), std::string::npos);
 }
 
+namespace {
+// Three sections: A and B name headers, the last goes on with B's; B has a title page.
+opc::Parts sectionDocument() {
+    const std::string rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+    const std::string size = "<w:pgSz w:w='11906' w:h='16838'/><w:pgMar w:top='1440' w:bottom='1440' "
+                             "w:left='1440' w:right='1440' w:header='600' w:footer='500'/>";
+    const auto para = [](const std::string &text, const std::string &section) {
+        return "<w:p><w:pPr>" + section + "</w:pPr><w:r><w:t>" + text + "</w:t></w:r></w:p>";
+    };
+    auto word = wordDocument(
+        para("a", "<w:sectPr><w:headerReference w:type='default' r:id='hA'/>" + size + "</w:sectPr>") +
+        para("b", "<w:sectPr><w:headerReference w:type='default' r:id='hB'/><w:headerReference "
+                  "w:type='first' r:id='hF'/>" + size +
+                  "<w:pgNumType w:fmt='lowerRoman' w:start='5'/><w:titlePg/></w:sectPr>") +
+        para("c", "") + "<w:sectPr>" + size + "</w:sectPr>",
+        "<Relationship Id='hA' Type='" + rel + "header' Target='hA.xml'/><Relationship Id='hB' Type='" +
+        rel + "header' Target='hB.xml'/><Relationship Id='hF' Type='" + rel + "header' Target='hF.xml'/>");
+    auto &types = word["[Content_Types].xml"];
+    for (const std::string name : {"hA", "hB", "hF"}) {
+        word["word/" + name + ".xml"] =
+            "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:p><w:r>"
+            "<w:t>" + name + "</w:t></w:r></w:p></w:hdr>";
+        types.insert(types.rfind("</Types>"), "<Override PartName='/word/" + name + ".xml' ContentType='"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml'/>");
+    }
+    return word;
+}
+}
+TEST(SectionHeaders, EverySectionKeepsItsOwnThroughWordAndNativeFiles) {
+    const auto imported = parseDocx(opc::write(sectionDocument()));
+    EXPECT_TRUE(imported.warnings.empty());
+    const auto check = [](const Document &d) {
+        ASSERT_EQ(d.paragraphs.size(), 3u);
+        ASSERT_TRUE(sectionBands(d));
+        const auto a = sectionPage(d, 0), b = sectionPage(d, 1), c = sectionPage(d, 2);
+        EXPECT_EQ(a.header.left, u"hA");
+        EXPECT_FALSE(a.differentFirstPage);
+        EXPECT_EQ(b.header.left, u"hB");
+        EXPECT_EQ(b.firstHeader.left, u"hF");
+        EXPECT_TRUE(b.differentFirstPage);
+        EXPECT_EQ(b.firstPageNumber, 5u);
+        EXPECT_EQ(b.pageNumberFormat, NumberFormat::LowerRoman);
+        EXPECT_EQ(c.header.left, u"hB"); // linked to the previous section
+        EXPECT_FALSE(c.differentFirstPage);
+        EXPECT_FALSE(c.firstPageNumber);
+        for (const auto &page : {a, b, c}) {
+            EXPECT_DOUBLE_EQ(page.headerDistance, 30);
+            EXPECT_DOUBLE_EQ(page.footerDistance, 25);
+        }
+    };
+    check(imported.document);
+    check(parseDocx(serializeDocx(imported.document)).document);
+    const auto native = serializeNative(imported.document);
+    EXPECT_NE(native.find("version=\"27\""), std::string::npos);
+    check(parseNative(native));
+    // An unrelated edit leaves every section's headers alone.
+    Editor e;
+    e.reset(imported.document);
+    e.selection = {{0, 1}, {0, 1}};
+    e.replace(u" edited");
+    check(parseDocx(serializeDocx(e.document)).document);
+}
+TEST(SectionHeaders, SharedHeadersNeedNoneOfTheirOwn) {
+    auto word = sectionDocument();
+    auto &body = word["word/document.xml"];
+    for (const std::string gone : {"<w:headerReference w:type='default' r:id='hB'/>", "<w:titlePg/>",
+                                   "<w:pgNumType w:fmt='lowerRoman' w:start='5'/>"})
+        body.erase(body.find(gone), gone.size());
+    auto document = parseDocx(opc::write(word)).document;
+    EXPECT_FALSE(sectionBands(document));
+    EXPECT_EQ(document.page.header.left, u"hA");
+    const auto saved = opc::read(serializeDocx(document));
+    EXPECT_TRUE(saved.contains("word/header.xml")); // one part, named by every section
+    EXPECT_FALSE(saved.contains("word/header1.xml"));
+    // Without distances from Word nothing here needs WFG27.
+    document.page.headerDistance = document.page.footerDistance = -1;
+    document.paragraphs.editEach([](Paragraph &p) {
+        if (p.sectionBreak)
+            p.sectionBreak->page.headerDistance = p.sectionBreak->page.footerDistance = -1;
+    });
+    EXPECT_EQ(serializeNative(document).find("version=\"27\""), std::string::npos);
+    auto native = serializeNative(parseDocx(opc::write(sectionDocument())).document);
+    const std::string id = "<sectionBands paragraph=\"";
+    native.replace(native.find(id) + id.size(), 1, "9");
+    EXPECT_THROW(parseNative(native), std::runtime_error); // headers of no section
+}
 TEST(LineHeights, WordExactAndMinimumHeightsRoundTrip) {
     auto word = wordDocument(
         "<w:p><w:pPr><w:spacing w:line='287' w:lineRule='exact'/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"
@@ -2372,9 +2458,9 @@ TEST(FirstPage, WordFirstPageHeadersRoundTrip) {
     EXPECT_EQ(page.header.left, u"Running");
     EXPECT_EQ(page.firstHeader.left, u"Title");
     EXPECT_EQ(page.firstFooter.center, u"Cover");
-    EXPECT_EQ(page.band(true, 0), &page.firstHeader);
-    EXPECT_EQ(page.band(false, 0), &page.firstFooter);
-    EXPECT_EQ(page.band(true, 1), &page.header);
+    EXPECT_EQ(page.band(true, true, 1), &page.firstHeader);
+    EXPECT_EQ(page.band(false, true, 1), &page.firstFooter);
+    EXPECT_EQ(page.band(true, false, 2), &page.header);
 
     const auto saved = opc::read(serializeDocx(imported.document));
     EXPECT_NE(saved.at("word/headerFirst.xml").find("Title"), std::string::npos);
@@ -2424,9 +2510,9 @@ TEST(EvenPages, WordEvenPageHeadersAndTheSwitchRoundTrip) {
     EXPECT_EQ(page.header.left, u"Odd");
     EXPECT_EQ(page.evenHeader.left, u"Even");
     EXPECT_TRUE(page.evenFooter.empty());
-    EXPECT_EQ(page.band(true, 0), &page.header);
-    EXPECT_EQ(page.band(true, 1), &page.evenHeader);
-    EXPECT_EQ(page.band(false, 1), &page.evenFooter);
+    EXPECT_EQ(page.band(true, true, 1), &page.header);
+    EXPECT_EQ(page.band(true, false, 2), &page.evenHeader);
+    EXPECT_EQ(page.band(false, false, 2), &page.evenFooter);
 
     auto saved = opc::read(serializeDocx(imported.document));
     EXPECT_NE(saved.at("word/document.xml").find("w:type=\"even\""), std::string::npos);
@@ -2542,7 +2628,9 @@ TEST(PageMargins, WordUnequalMarginsRoundTrip) {
     EXPECT_NE(xml.find("w:top=\"1440\""), std::string::npos);
     EXPECT_NE(xml.find("w:left=\"1800\""), std::string::npos);
     EXPECT_NE(xml.find("w:right=\"1700\""), std::string::npos);
-    EXPECT_NE(xml.find("w:footer=\"540\""), std::string::npos);
+    // Kept though there is no header or footer to place.
+    EXPECT_NE(xml.find("w:header=\"720\""), std::string::npos);
+    EXPECT_NE(xml.find("w:footer=\"720\""), std::string::npos);
     const auto again = parseDocx(opc::write(saved)).document.page;
     EXPECT_EQ(again, page);
 }

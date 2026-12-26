@@ -42,6 +42,12 @@ Release notes are in `docs/releases/v0.6.27.md`. Open items carry over to 0.6.28
   Line spacing → Line spacing: custom… or the panel.
 - **Baselines:** a font's external leading is above the text, as in Word, not below it. Arial
   and Times New Roman text moves down 0.4–0.5 pt at 12 pt; line heights don't change.
+- **Tables:** merged rows and headers taller than a page no longer stop a document from
+  opening; rows break across pages as in Word, and borders take up their width. See
+  `docs/evidence/2026-12-27-table-rows-across-pages.md`.
+- **Sections:** each can have its own headers, footers, title page, page number start and
+  format, and header distances; they used to be reduced to one set on opening and saving. See
+  `docs/evidence/2026-12-27-section-headers.md`.
 - See `docs/evidence/2026-12-27-fixed-line-heights.md`.
 
 ## 0.6.27 engineering hardening
@@ -470,7 +476,7 @@ Release notes: `docs/releases/v0.6.13.md`. Version 0.6.13 / `0.6.13-preview`.
   borders in the editor.
 - Fuller DOCX fidelity (formatting revisions, unknown body content is omitted with
   a warning, notes and comments are plain text).
-- Balanced columns and per-section headers.
+- Balanced columns.
 - Accessibility proof and code signing.
 
 This is a developer preview, not a production Word replacement.
