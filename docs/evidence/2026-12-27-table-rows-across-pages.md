@@ -50,6 +50,9 @@ table, by a header or a keep rule, and the correct row heights add to it.
 Files saved by Wordforge and opened in Word again: 12 of the tables, every line at the same
 place as in the original (0.00 pt).
 
+Edited files: four of the tables, with one word changed in Wordforge and saved, have only that
+word different in Word.
+
 ## Verification
 
 `TableFlow.*` (seven tests) cover each rule, columns, footnotes in split rows, and that

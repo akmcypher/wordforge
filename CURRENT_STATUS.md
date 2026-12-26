@@ -34,7 +34,11 @@ Published channels read WFG1–26. Previous release: 0.6.26 (51fd1d9), which can
 Release notes are in `docs/releases/v0.6.27.md`. Open items carry over to 0.6.28 (see
 `docs/compat/0.6.28.md`).
 
-## 0.6.28 (on a branch, not released)
+## 0.6.28
+
+- 0.6.28 is prepared (`docs/releases/v0.6.28.md`); its open items carry over to 0.6.29,
+  tracked in `docs/compat/0.6.29.md`. The release state table is updated once the tag's
+  installers, edge snaps and stable promotion are verified.
 
 - **Fixed line heights:** Word's "Exactly" and "At least" line spacing are laid out as Word
   does and kept in DOCX, .doc, RTF, ODT and natively (WFG27, written only for documents that

@@ -34,6 +34,10 @@ continuous and odd-page sections, title pages, odd and even pages, restarts and 
 | Shown by Wordforge | 1 of 30 | 30 of 30 |
 | Shown by Word, from the file Wordforge saved | 1 of 30 | 30 of 30 |
 
+Three of the documents with one word of the text changed in Wordforge, through a native file and
+back to DOCX, have only that word different in Word, except that footers sit 8 pt lower
+because their paragraph spacing is not kept.
+
 ## Verification
 
 `SectionHeaders.*` cover each rule, inheritance, round trips through DOCX and native files

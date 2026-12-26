@@ -1,6 +1,6 @@
 # Native WFG schema and migration
 
-**WFG27 (fixed line heights, section headers and page numbers; for 0.6.28)** adds:
+**WFG27 (fixed line heights, section headers and page numbers; 0.6.28)** adds:
 - **Line heights:** `lineRule` (`exactly` or `atLeast`) and `lineHeight` (whole twips,
   1–31680) on paragraphs and paragraph styles, always together and with `line="1"`. Absent,
   `line` is a multiple of the font's height as before.
