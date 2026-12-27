@@ -389,6 +389,22 @@ std::string inspectLayoutJson(const Document &document, const Layout &layout) {
         json.out << '}';
     }
     json.out << "],";
+    json.key("furnitureCells");
+    json.out << '[';
+    for (std::size_t i = 0; i < layout.bandCells.size(); ++i) {
+        const auto &cell = layout.bandCells[i];
+        json.out << (i ? "," : "") << '{';
+        json.key("page");
+        json.out << cell.page;
+        for (const auto &[name, value] : {std::pair{"x", cell.x}, {"y", cell.y},
+                                          {"width", cell.width}, {"height", cell.height}}) {
+            json.out << ',';
+            json.key(name);
+            json.number(value);
+        }
+        json.out << '}';
+    }
+    json.out << "],";
     json.key("noteSeparators");
     json.out << '[';
     for (std::size_t i = 0; i < layout.noteSeparators.size(); ++i) {

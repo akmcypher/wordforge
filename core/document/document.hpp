@@ -450,10 +450,12 @@ struct Paragraph : ParagraphFormat {
     std::vector<std::size_t> boundaries() const;
     bool operator==(const Paragraph &) const = default;
 };
-// A header's or footer's paragraphs. Their formatting is complete, not inherited from the
-// document's styles; "{PAGE}" and "{NUMPAGES}" in a run's text stand for the numbers.
+// A header's or footer's paragraphs and tables. Their formatting is complete, not inherited
+// from the document's styles; "{PAGE}" and "{NUMPAGES}" in a run's text stand for the numbers.
+// Its tables are its own: they are numbered from 1 and are not in Document::tables.
 struct BandContent {
     std::vector<Paragraph> paragraphs;
+    std::vector<Table> tables;
     bool operator==(const BandContent &) const = default;
 };
 // The paragraphs of a document, copy-on-write: copying a list shares the paragraphs (and
@@ -902,8 +904,12 @@ std::size_t sectionStart(const Document &, std::size_t section);
 // and "{NUMPAGES}".
 Document bandDraft(const Document &, const BandPlace &);
 // The draft as a header's content; null when it is blank. Throws if it holds what headers
-// cannot (lists, tables).
+// cannot (lists).
 std::shared_ptr<const BandContent> bandContent(const Document &draft);
+// The content as a document of its own, for code that works on documents (tables, layout).
+Document bandDocument(const BandContent &);
+// Numbers the tables from 1, in their order, and the cells that name them.
+void numberBandTables(BandContent &);
 // `offset`, moved out of a page-number field it falls inside: to the field's end
 // (direction > 0), its start (< 0) or the nearer one (0).
 std::size_t outsideBandField(const std::u16string &text, std::size_t offset, int direction);

@@ -6,6 +6,13 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.33 is in development (`docs/compat/0.6.33.md`). It adds WFG31, tables in headers and
+  footers. A header's tables are in `BandContent::tables`, not `Document::tables`, numbered from
+  1. `LayoutEngine::composeBandTables` lays such a header out with an engine of its own, so it
+  shares all table layout with the body. Its cells are in `Layout::bandCells`; a band line's
+  `box` counts from its page's first band cell. The DOCX reader puts the body aside and reads a
+  header's tables with the body's `readTable`; `enterCells` writes both.
+
 - 0.6.32 is released (2026-12-28, tag v0.6.32, commit 008e473): GitHub release with
   Windows x64/ARM64 installers (run 52164996966), and Snap stable amd64 210 / arm64 209
   (promotion run 52167088696). It adds headers and footers edited in place

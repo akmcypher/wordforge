@@ -34,6 +34,13 @@ Published channels read WFG1–30. Previous release: 0.6.31 (d422ceb), which rea
 Release notes are in `docs/releases/v0.6.32.md`. Open items carry over to 0.6.33 (see
 `docs/compat/0.6.33.md`).
 
+## 0.6.33 (in development)
+
+- **Tables in headers and footers** are read from Word, laid out on every page with their
+  borders, fills, merged cells, row heights and nested tables, edited on the page with the table
+  commands, and written back. They were lines of text before. WFG31 stores them, only when
+  used. See `docs/evidence/2026-12-28-header-tables.md`.
+
 ## 0.6.32
 
 - 0.6.32 is released (2026-12-28); its open items carry over to 0.6.33, tracked in

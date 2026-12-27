@@ -147,16 +147,28 @@ struct Key {
             .add(static_cast<std::uint64_t>(page.columns)).add(page.columnGap);
     }
 };
+std::uint64_t tableKey(const Table &table);
 // What a header or footer shows, formatted or plain.
 void addBand(Key &key, const PageBand &band) {
     key.add(band.left).add(band.center).add(band.right).add(bool(band.content));
     if (!band.content)
         return;
+    for (const auto &table : band.content->tables) {
+        key.add(tableKey(table)).add(static_cast<std::uint64_t>(table.border.style));
+        for (const auto &side : table.cellBorders)
+            key.add(static_cast<std::uint64_t>(side.border.style));
+        if (const auto &cell = table.parent)
+            key.add(cell->tableId).add(static_cast<std::uint64_t>(cell->row))
+                .add(static_cast<std::uint64_t>(cell->column));
+    }
     for (const auto &p : band.content->paragraphs) {
         key.add(static_cast<std::uint64_t>(p.alignment)).add(p.indentLeft).add(p.indentRight)
             .add(p.indentFirstLine).add(p.spaceBefore).add(p.spaceAfter).add(p.lineSpacing)
             .add(static_cast<std::uint64_t>(p.lineHeight.rule))
             .add(static_cast<std::uint64_t>(p.lineHeight.twips));
+        if (p.cell)
+            key.add(p.cell->tableId).add(static_cast<std::uint64_t>(p.cell->row))
+                .add(static_cast<std::uint64_t>(p.cell->column));
         for (const auto &tab : p.tabs)
             key.add(tab.position).add(static_cast<std::uint64_t>(tab.alignment))
                 .add(static_cast<std::uint64_t>(tab.leader));
@@ -208,6 +220,41 @@ std::uint64_t tableKey(const Table &table) {
 // Header and footer lines are marked so incremental composition can tell them apart from
 // footnote and endnote lines (Layout::bands and Layout::notes).
 constexpr std::size_t bandLine = noBox;
+// The padding of the cell a band paragraph is in.
+CellPadding cellPadding(const BandContent &content, const Paragraph &paragraph) {
+    for (const auto &table : content.tables)
+        if (paragraph.cell && table.id == paragraph.cell->tableId) {
+            const auto *merge = table.mergeAt(paragraph.cell->row, paragraph.cell->column);
+            return merge ? table.paddingAt(merge->row, merge->column)
+                         : table.paddingAt(paragraph.cell->row, paragraph.cell->column);
+        }
+    return {};
+}
+// A band paragraph's runs as shown: page numbers in place, without the pictures placed on the
+// page, and with those in the line no wider than `width` allows.
+std::vector<Run> bandRuns(const Paragraph &paragraph, double width, const std::u16string &number,
+                          const std::u16string &pages) {
+    std::vector<Run> runs;
+    for (const auto &run : paragraph.runs) {
+        if (run.image()) {
+            if (!run.image()->floating) {
+                auto fitted = *run.image();
+                const double room = width - paragraph.indentLeft - paragraph.indentRight -
+                                    std::max(0.0, paragraph.indentFirstLine);
+                if (room >= 1 && fitted.width > room) {
+                    fitted.height = std::max(1.0, fitted.height * room / fitted.width);
+                    fitted.width = room;
+                }
+                runs.push_back(Run::fromImage(std::move(fitted), run.style));
+            }
+            continue;
+        }
+        runs.push_back(Run(bandText(run.text(), number, pages), run.style));
+    }
+    if (runs.empty())
+        runs.push_back(Run(u"", paragraph.runs.front().style));
+    return runs;
+}
 std::atomic<std::uint64_t> generations{0}, stamps{0};
 } // namespace
 namespace {
@@ -238,9 +285,58 @@ void LayoutEngine::forget(std::uint64_t id) {
         cache_.erase(found);
     }
 }
-LayoutEngine::BandLines LayoutEngine::composeBand(const std::vector<Paragraph> &content, double width,
+// A band with tables is laid out as a document of its own, on one page without margins.
+LayoutEngine::BandLines LayoutEngine::composeBandTables(const BandContent &content, double width,
+                                                        const std::u16string &number,
+                                                        const std::u16string &pages) {
+    auto document = bandDocument(content);
+    // The tallest page there is; what does not fit (it fits no real page) goes on below it.
+    constexpr double tallest = 2880;
+    document.page = PageStyle::uniform(std::max(width, 72.0), tallest, 0);
+    document.page.marginRight = document.page.width - width;
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        const auto &source = content.paragraphs[i];
+        double room = width;
+        if (const auto &cell = source.cell) {
+            const auto &table = *std::find_if(document.tables.begin(), document.tables.end(),
+                                              [&](const Table &t) { return t.id == cell->tableId; });
+            const auto edges = columnEdges(table, tableWidth(document, table.id, width));
+            const auto *merge = table.mergeAt(cell->row, cell->column);
+            const auto row = merge ? merge->row : cell->row, column = merge ? merge->column : cell->column;
+            const auto padding = table.paddingAt(row, column);
+            room = edges[column + (merge ? merge->columns : 1)] - edges[column] - padding.left -
+                   padding.right;
+        }
+        document.paragraphs.edit(i).runs = bandRuns(source, room, number, pages);
+    }
+    LayoutEngine engine(shaper_, 0);
+    const auto layout = engine.compose(document);
+    BandLines result;
+    result.lines.assign(layout.lines.begin(), layout.lines.end());
+    result.cells.assign(layout.cells.begin(), layout.cells.end());
+    for (auto &line : result.lines)
+        line.baseline += tallest * static_cast<double>(line.page);
+    for (auto &cell : result.cells)
+        cell.y += tallest * static_cast<double>(cell.page);
+    for (const auto &cell : result.cells)
+        result.height = std::max(result.height, cell.y + cell.height);
+    for (const auto &line : result.lines)
+        if (line.box == noBox)
+            result.height = std::max(result.height, line.baseline - line.shaped.ascent + line.height);
+    if (!content.paragraphs.back().cell)
+        result.height += content.paragraphs.back().spaceAfter;
+    return result;
+}
+LayoutEngine::BandLines LayoutEngine::composeBand(const BandContent &band, double width,
                                                   const std::u16string &number,
                                                   const std::u16string &pages) {
+    if (!band.tables.empty())
+        try {
+            return composeBandTables(band, width, number, pages);
+        } catch (const std::runtime_error &) {
+            // Too many columns for this section's page: its text is shown as lines.
+        }
+    const auto &content = band.paragraphs;
     BandLines result;
     double after = 0;
     for (const auto &source : content) {
@@ -248,25 +344,7 @@ LayoutEngine::BandLines LayoutEngine::composeBand(const std::vector<Paragraph> &
         constexpr auto id = std::numeric_limits<std::uint64_t>::max();
         auto paragraph = source;
         paragraph.id = id;
-        paragraph.runs.clear();
-        for (const auto &run : source.runs) {
-            if (run.image()) {
-                if (!run.image()->floating) {
-                    auto fitted = *run.image(); // a picture wider than the text is scaled down
-                    const double room = width - paragraph.indentLeft - paragraph.indentRight -
-                                        std::max(0.0, paragraph.indentFirstLine);
-                    if (room >= 1 && fitted.width > room) {
-                        fitted.height = std::max(1.0, fitted.height * room / fitted.width);
-                        fitted.width = room;
-                    }
-                    paragraph.runs.push_back(Run::fromImage(std::move(fitted), run.style));
-                }
-                continue;
-            }
-            paragraph.runs.push_back(Run(bandText(run.text(), number, pages), run.style));
-        }
-        if (paragraph.runs.empty())
-            paragraph.runs.push_back(Run(u"", source.runs.front().style));
+        paragraph.runs = bandRuns(source, width, number, pages);
         result.height += result.lines.empty() && !result.height
                              ? paragraph.spaceBefore
                              : std::max(0.0, paragraph.spaceBefore - after);
@@ -293,13 +371,14 @@ double LayoutEngine::plainBandHeight(const Document &document) {
 }
 Layout LayoutEngine::layoutBand(const Document &draft, const Layout &shown, std::size_t page,
                                 bool header, const PageStyle &section) {
-    const std::vector<Paragraph> paragraphs(draft.paragraphs.begin(), draft.paragraphs.end());
+    const BandContent content{{draft.paragraphs.begin(), draft.paragraphs.end()}, draft.tables};
+    const auto &paragraphs = content.paragraphs;
     const auto &sheet = shown.pageStyle(page);
     const auto number = page < shown.pageBands.size() ? shown.pageBands[page].number : page + 1;
     const auto numberText =
         formatListNumber(static_cast<std::uint32_t>(number), section.pageNumberFormat);
     const auto pages = shown.complete ? utf16(std::to_string(shown.pageCount)) : std::u16string();
-    auto band = composeBand(paragraphs, sheet.contentWidth(), numberText, pages);
+    auto band = composeBand(content, sheet.contentWidth(), numberText, pages);
     const double distance = bandDistance(section, header, plainBandHeight(draft));
     const double top = header ? distance : sheet.height - distance - band.height;
     Layout result;
@@ -354,6 +433,12 @@ Layout LayoutEngine::layoutBand(const Document &draft, const Layout &shown, std:
         line.markerX += sheet.marginLeft;
         line.baseline += top;
         result.lines.push_back(std::move(line));
+    }
+    for (auto &cell : band.cells) {
+        cell.page = page;
+        cell.x += sheet.marginLeft;
+        cell.y += top;
+        result.cells.push_back(std::move(cell));
     }
     return result;
 }
@@ -1173,7 +1258,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             return known->second;
         if (bandHeights_.size() >= 256)
             bandHeights_.clear();
-        return bandHeights_[key] = composeBand(band.content->paragraphs, key.second, u"1", u"1").height;
+        return bandHeights_[key] = composeBand(*band.content, key.second, u"1", u"1").height;
     };
     const auto fitPage = [&] {
         page = sheet;
@@ -1228,6 +1313,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         ChunkedVector<PageStyle, 64> pageStyles;
     } tail;
     ChunkedVector<Line> oldBands;
+    ChunkedVector<CellRectangle> oldBandCells;
     std::vector<std::uint64_t> oldEndnotes, oldStamps;
     // Old pages reused unchanged: [0, keptPrefix) at the same index, and old pages
     // (tailFirst, tailEnd) moved by tailShift.
@@ -1263,6 +1349,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         result.notes = std::move(previous->notes);
         tail.notes = result.notes.splitAt(base.notes);
         oldBands = std::move(previous->bands);
+        oldBandCells = std::move(previous->bandCells);
         result.noteSeparators = std::move(previous->noteSeparators);
         split(result.noteSeparators, tail.separators, base.separators);
         result.pageStyles = std::move(previous->pageStyles);
@@ -2999,41 +3086,60 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
         std::lower_bound(oldBands.begin(), oldBands.end(), sameBands,
                          [](const Line &line, std::size_t page) { return line.page < page; }) -
         oldBands.begin());
-    if (banded)
+    const auto keptBandCells = static_cast<std::size_t>(
+        std::lower_bound(oldBandCells.begin(), oldBandCells.end(), sameBands,
+                         [](const CellRectangle &cell, std::size_t page) { return cell.page < page; }) -
+        oldBandCells.begin());
+    if (banded) {
         result.bands = std::move(oldBands);
+        result.bandCells = std::move(oldBandCells);
+    }
     auto laterBands = result.bands.splitAt(keptBands);
-    std::size_t oldBand = keptBands; // old band lines are in page order
+    auto laterBandCells = result.bandCells.splitAt(keptBandCells);
+    // Old band lines and cells are in page order.
+    std::size_t oldBand = keptBands, oldBandCell = keptBandCells;
     for (std::size_t number = sameBands; number < result.pageCount && banded; ++number) {
         while (oldBand < laterBands.size() && laterBands[oldBand].page < number)
             ++oldBand;
+        while (oldBandCell < laterBandCells.size() && laterBandCells[oldBandCell].page < number)
+            ++oldBandCell;
         if (incremental && number < pageBands_.size() && pageBands_[number] == pageBands[number]) {
             while (oldBand < laterBands.size() && laterBands[oldBand].page == number)
                 result.bands.push_back(laterBands.take(oldBand++));
+            while (oldBandCell < laterBandCells.size() && laterBandCells[oldBandCell].page == number)
+                result.bandCells.push_back(laterBandCells.take(oldBandCell++));
             continue;
         }
         const auto &page = result.pageStyles[number];
         const auto &bands = sectionBand(shown[number].section);
         const double width = page.contentWidth();
+        std::size_t pageCells = 0; // band cells on this page
         for (const bool top : {true, false}) {
             const double distance = top ? bands.headerDistance : bands.footerDistance;
             const auto &band = *bands.band(top, shown[number].title, shown[number].number);
             if (band.content) {
                 auto content = composeBand(
-                    band.content->paragraphs, width,
+                    *band.content, width,
                     formatListNumber(static_cast<std::uint32_t>(shown[number].number),
                                      bands.pageNumberFormat),
                     stoppedAt ? std::u16string() : utf16(std::to_string(result.pageCount)));
                 const double edge = std::max(0.0, distance);
                 const double from = top ? edge : page.height - edge - content.height;
                 // Pictures placed on the page, drawn before the text.
-                double paragraphTop = from;
-                std::size_t next = 0;
-                for (const auto &paragraph : band.content->paragraphs) {
-                    if (next < content.lines.size())
-                        paragraphTop = from + content.lines[next].baseline -
-                                       content.lines[next].shaped.ascent;
-                    for (const auto &run : paragraph.runs)
+                const auto &paragraphs = band.content->paragraphs;
+                for (std::size_t index = 0; index < paragraphs.size(); ++index)
+                    for (const auto &run : paragraphs[index].runs)
                         if (const auto *picture = run.image(); picture && picture->floating) {
+                            double paragraphTop = from, columnLeft = page.marginLeft;
+                            const auto first = std::find_if(
+                                content.lines.begin(), content.lines.end(),
+                                [&](const Line &line) { return line.paragraph == index; });
+                            if (first != content.lines.end()) {
+                                paragraphTop = from + first->baseline - first->shaped.ascent;
+                                if (first->box != noBox) // in a cell, its text's left edge
+                                    columnLeft += content.cells[first->box].x +
+                                                  cellPadding(*band.content, paragraphs[index]).left;
+                            }
                             const auto &f = *picture->floating;
                             GlyphRun glyphs;
                             glyphs.image = *picture;
@@ -3048,25 +3154,31 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
                             line.shaped.width = picture->width;
                             line.shaped.ascent = line.height = picture->height;
                             line.shaped.runs.push_back(std::move(glyphs));
-                            line.x = f.x + (f.horizontal == ImageHorizontalOrigin::Page ? 0 : page.marginLeft);
+                            line.x = f.x + (f.horizontal == ImageHorizontalOrigin::Page     ? 0
+                                            : f.horizontal == ImageHorizontalOrigin::Column ? columnLeft
+                                                                                            : page.marginLeft);
                             line.baseline = picture->height + f.y +
                                             (f.vertical == ImageVerticalOrigin::Page     ? 0
                                              : f.vertical == ImageVerticalOrigin::Margin ? bands.marginTop
                                                                                          : paragraphTop);
                             result.bands.push_back(std::move(line));
                         }
-                    // On to the next paragraph's first line.
-                    if (next < content.lines.size())
-                        for (++next; next < content.lines.size() && content.lines[next].start; ++next)
-                            ;
-                }
                 for (auto &line : content.lines) {
                     line.paragraph = bandLine;
                     line.page = number;
                     line.x += page.marginLeft;
                     line.markerX += page.marginLeft;
                     line.baseline += from;
+                    if (line.box != noBox)
+                        line.box += pageCells;
                     result.bands.push_back(std::move(line));
+                }
+                pageCells += content.cells.size();
+                for (auto &cell : content.cells) {
+                    cell.page = number;
+                    cell.x += page.marginLeft;
+                    cell.y += from;
+                    result.bandCells.push_back(std::move(cell));
                 }
                 continue;
             }
@@ -3143,7 +3255,9 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     generation_ = result.generation = ++generations;
     return result;
 }
-ChunkedVector<CellRectangle>::Range Layout::cellsOnPage(std::size_t page) const {
+namespace {
+ChunkedVector<CellRectangle>::Range onPage(const ChunkedVector<CellRectangle> &cells,
+                                           std::size_t page) {
     const auto begin = std::lower_bound(
         cells.begin(), cells.end(), page,
         [](const CellRectangle &cell, std::size_t number) { return cell.page < number; });
@@ -3151,6 +3265,13 @@ ChunkedVector<CellRectangle>::Range Layout::cellsOnPage(std::size_t page) const 
         begin, cells.end(), page,
         [](std::size_t number, const CellRectangle &cell) { return number < cell.page; });
     return {begin, end};
+}
+} // namespace
+ChunkedVector<CellRectangle>::Range Layout::cellsOnPage(std::size_t page) const {
+    return onPage(cells, page);
+}
+ChunkedVector<CellRectangle>::Range Layout::bandCellsOnPage(std::size_t page) const {
+    return onPage(bandCells, page);
 }
 ChunkedVector<Line>::Range Layout::linesOnPages(std::size_t first, std::size_t last) const {
     const auto begin = std::lower_bound(

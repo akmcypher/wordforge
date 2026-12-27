@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <unicode/ubrk.h>
@@ -521,11 +522,21 @@ void validatePage(const PageStyle &page) {
                              &page.firstHeader, &page.firstFooter})
         if (band->content) {
             const auto &paragraphs = band->content->paragraphs;
-            if (paragraphs.empty() || paragraphs.size() > 200)
+            const auto &tables = band->content->tables;
+            if (paragraphs.empty() || paragraphs.size() > (tables.empty() ? 200 : 2000) ||
+                tables.size() > 200)
                 throw std::invalid_argument("Invalid header or footer content");
+            if (!tables.empty() || std::any_of(paragraphs.begin(), paragraphs.end(),
+                                               [](const Paragraph &p) { return p.cell.has_value(); })) {
+                std::set<std::uint64_t> ids;
+                for (const auto &table : tables)
+                    if (!table.id || table.id >= (std::uint64_t{1} << 53) || !ids.insert(table.id).second)
+                        throw std::invalid_argument("Invalid table identifier");
+                validateTables(bandDocument(*band->content));
+            }
             for (const auto &paragraph : paragraphs) {
                 validateParagraphFormat(paragraph);
-                if (paragraph.cell || paragraph.sectionBreak || paragraph.pageBreakBefore ||
+                if (paragraph.sectionBreak || paragraph.pageBreakBefore ||
                     paragraph.list != ListKind::None || paragraph.runs.empty())
                     throw std::invalid_argument("Invalid header or footer paragraph");
                 for (const auto &run : paragraph.runs) {

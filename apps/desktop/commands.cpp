@@ -590,7 +590,7 @@ void columnWidthDialog(PageView *view, QWidget *parent) {
     const auto cell = view->selectedCell();
     if (!cell)
         return;
-    const auto &document = view->document();
+    const auto &document = view->activeDocument();
     const auto table = std::find_if(document.tables.begin(), document.tables.end(),
                                     [&](const auto &t) { return t.id == cell->tableId; });
     const double width = tableWidth(document, table->id, document.page.contentWidth());
@@ -623,7 +623,7 @@ const Table *caretTable(PageView *view) {
     const auto cell = view->selectedCell();
     if (!cell)
         return nullptr;
-    for (const auto &table : view->document().tables)
+    for (const auto &table : view->activeDocument().tables)
         if (table.id == cell->tableId)
             return &table;
     return nullptr;
@@ -1495,7 +1495,7 @@ void Commands::sync() {
     const auto cell = view_->selectedCell();
     const Table *table = nullptr;
     if (cell)
-        for (const auto &t : view_->document().tables)
+        for (const auto &t : view_->activeDocument().tables)
             if (t.id == cell->tableId)
                 table = &t;
     get("tableRowAbove")->setEnabled(table && table->rows < 1000);
@@ -1505,8 +1505,8 @@ void Commands::sync() {
     get("tableDeleteRow")->setEnabled(table && table->rows > 1);
     get("tableDeleteColumn")->setEnabled(table && table->columns > 1);
     get("tableDelete")->setEnabled(table != nullptr);
-    const auto &paragraphs = view_->document().paragraphs;
-    const auto other = paragraphs[view_->selection().anchor.paragraph].cell;
+    const auto &paragraphs = view_->activeDocument().paragraphs;
+    const auto other = paragraphs[view_->activeSelection().anchor.paragraph].cell;
     get("tableMerge")->setEnabled(table && other && other->tableId == cell->tableId &&
                                   *other != *cell);
     get("tableSplit")->setEnabled(table && table->mergeAt(cell->row, cell->column));

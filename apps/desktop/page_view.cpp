@@ -334,9 +334,19 @@ double PageView::bandEdge(std::size_t page, bool header) const {
                                       [](const Line &l, std::size_t p) { return l.page < p; });
          line != layout_.bands.end() && line->page == page; ++line)
         widen(*line);
+    const auto widenCell = [&](const CellRectangle &cell) {
+        if ((cell.y + cell.height / 2 < sheet.height / 2) == header)
+            edge = header ? std::max(edge, cell.y + cell.height) : std::min(edge, cell.y);
+    };
+    for (const auto &cell : layout_.bandCellsOnPage(page))
+        widenCell(cell);
     if (band_ && band_->page == page && band_->place.header == header)
+    {
         for (const auto &line : band_->layout.lines)
             widen(line);
+        for (const auto &cell : band_->layout.cells)
+            widenCell(cell);
+    }
     return edge;
 }
 std::optional<bool> PageView::bandAt(QPointF point, std::size_t &page) const {
@@ -879,16 +889,16 @@ bool PageView::compressPicture(int dpi) {
     }
 }
 bool PageView::insertTable(std::size_t rows, std::size_t columns) {
-    return change([&](Editor &candidate) { candidate.insertTable(rows, columns); });
+    return edit([&](Editor &candidate) { candidate.insertTable(rows, columns); });
 }
 bool PageView::tableRow(bool insert, bool before) {
-    return change([&](Editor &candidate) { candidate.tableRow(insert, before); });
+    return edit([&](Editor &candidate) { candidate.tableRow(insert, before); });
 }
 bool PageView::tableColumn(bool insert, bool before) {
-    return change([&](Editor &candidate) { candidate.tableColumn(insert, before); });
+    return edit([&](Editor &candidate) { candidate.tableColumn(insert, before); });
 }
 bool PageView::removeTable() {
-    return change([](Editor &candidate) { candidate.removeTable(); });
+    return edit([](Editor &candidate) { candidate.removeTable(); });
 }
 bool PageView::addComment(const std::u16string &text) {
     const auto date = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
@@ -1145,28 +1155,28 @@ bool PageView::setFootnoteText(std::uint64_t id, const std::u16string &text) {
     return change([&](Editor &candidate) { candidate.setFootnoteText(id, text); });
 }
 bool PageView::mergeCells() {
-    return change([](Editor &candidate) { candidate.mergeCells(); });
+    return edit([](Editor &candidate) { candidate.mergeCells(); });
 }
 bool PageView::splitCell() {
-    return change([](Editor &candidate) { candidate.splitCell(); });
+    return edit([](Editor &candidate) { candidate.splitCell(); });
 }
 bool PageView::setColumnWidth(double points) {
-    return change([points](Editor &candidate) { candidate.setColumnWidth(points); });
+    return edit([points](Editor &candidate) { candidate.setColumnWidth(points); });
 }
 bool PageView::distributeColumns() {
-    return change([](Editor &candidate) { candidate.distributeColumns(); });
+    return edit([](Editor &candidate) { candidate.distributeColumns(); });
 }
 bool PageView::setTableBorder(TableBorder border) {
-    return change([border](Editor &candidate) { candidate.setTableBorder(border); });
+    return edit([border](Editor &candidate) { candidate.setTableBorder(border); });
 }
 bool PageView::setCellPadding(CellPadding padding) {
-    return change([&](Editor &candidate) { candidate.setCellPadding(padding); });
+    return edit([&](Editor &candidate) { candidate.setCellPadding(padding); });
 }
 bool PageView::setCellVerticalAlignment(CellVerticalAlignment alignment) {
-    return change([&](Editor &candidate) { candidate.setCellVerticalAlignment(alignment); });
+    return edit([&](Editor &candidate) { candidate.setCellVerticalAlignment(alignment); });
 }
 bool PageView::setRowHeight(RowHeight height) {
-    return change([&](Editor &candidate) { candidate.setRowHeight(height); });
+    return edit([&](Editor &candidate) { candidate.setRowHeight(height); });
 }
 bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4> &padding,
                                       std::optional<CellVerticalAlignment> alignment,
@@ -1176,7 +1186,7 @@ bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4
     if (!alignment && !height && !allowSplit && !headerRows &&
         std::none_of(padding.begin(), padding.end(), [](const auto &side) { return side.has_value(); }))
         return false;
-    return change([&](Editor &candidate) {
+    return edit([&](Editor &candidate) {
         candidate.transact([&](Editor &e) {
             constexpr std::array sides{CellSide::Top, CellSide::Right,
                                        CellSide::Bottom, CellSide::Left};
@@ -1195,23 +1205,23 @@ bool PageView::setCellAndRowProperties(const std::array<std::optional<double>, 4
     });
 }
 bool PageView::shadeCells(std::uint32_t color) {
-    return change([color](Editor &candidate) { candidate.shadeCells(color); });
+    return edit([color](Editor &candidate) { candidate.shadeCells(color); });
 }
 double PageView::writingWidth() const {
-    const auto page = sectionPage();
+    const auto page = band_ ? band_->editor.document.page : sectionPage();
     const auto &paragraph = activeDocument().paragraphs[activeSelection().focus.paragraph];
     double width = (page.contentWidth() -
                     static_cast<double>(page.columns - 1) * page.columnGap) /
                    static_cast<double>(page.columns);
     if (paragraph.cell) {
-        const auto table = std::find_if(document().tables.begin(), document().tables.end(),
+        const auto table = std::find_if(activeDocument().tables.begin(), activeDocument().tables.end(),
                                         [&](const auto &t) { return t.id == paragraph.cell->tableId; });
-        if (table != document().tables.end()) {
+        if (table != activeDocument().tables.end()) {
             const auto &cell = *paragraph.cell;
             const auto *merge = table->mergeAt(cell.row, cell.column);
             const auto row = merge ? merge->row : cell.row;
             const auto column = merge ? merge->column : cell.column;
-            width = tableWidth(document(), table->id, width);
+            width = tableWidth(activeDocument(), table->id, width);
             const auto edges = columnEdges(*table, width);
             const auto padding = table->paddingAt(row, column);
             width = edges[column + (merge ? merge->columns : 1)] - edges[column] -
@@ -1807,13 +1817,13 @@ void PageView::keyPressEvent(QKeyEvent *event) {
     case Qt::Key_Tab:
         // In a table, Tab moves to the next cell (adding a row after the last one).
         if (active().selectedCell())
-            change([](Editor &candidate) { candidate.nextCell(); });
+            edit([](Editor &candidate) { candidate.nextCell(); });
         else
             insertText("\t");
         return;
     case Qt::Key_Backtab:
         if (active().selectedCell())
-            change([](Editor &candidate) { candidate.nextCell(true); });
+            edit([](Editor &candidate) { candidate.nextCell(true); });
         return;
     case Qt::Key_Left:
         if (position.offset)

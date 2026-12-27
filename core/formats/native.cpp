@@ -190,6 +190,75 @@ void readPageNumbers(pugi::xml_node node, PageStyle &page, const std::string &pr
         if (const auto key = prefix + name; node.attribute(key.c_str()))
             *distance = number(node, key.c_str(), 0, 0, 1584);
 }
+void writeTable(pugi::xml_node root, const Table &table) {
+    auto node = root.append_child("table");
+    node.append_attribute("id") = static_cast<unsigned long long>(table.id);
+    node.append_attribute("rows") = static_cast<unsigned long long>(table.rows);
+    node.append_attribute("columns") = static_cast<unsigned long long>(table.columns);
+    if (table.parent) {
+        node.append_attribute("inTable") = static_cast<unsigned long long>(table.parent->tableId);
+        node.append_attribute("inRow") = static_cast<unsigned long long>(table.parent->row);
+        node.append_attribute("inColumn") = static_cast<unsigned long long>(table.parent->column);
+    }
+    if (table.headerRows)
+        node.append_attribute("headerRows") = static_cast<unsigned long long>(table.headerRows);
+    if (std::any_of(table.rowCantSplit.begin(), table.rowCantSplit.end(),
+                    [](bool value) { return value; }))
+        for (bool value : table.rowCantSplit)
+            node.append_child("rowPagination").append_attribute("cantSplit") = value ? "true" : "false";
+    if (table.padding != CellPadding{})
+        writePadding(node, table.padding);
+    if (table.minimumRowHeight != 24)
+        node.append_attribute("minimumRowHeight").set_value(table.minimumRowHeight, 17);
+    if (table.border != TableBorder{}) {
+        node.append_attribute("borderWidth") = table.border.width;
+        node.append_attribute("borderColor") =
+            static_cast<unsigned long long>(table.border.color);
+        if (table.border.style != BorderStyle::Single)
+            node.append_attribute("borderStyle") =
+                borderStyleNames[static_cast<int>(table.border.style)];
+    }
+    for (const auto width : table.widths)
+        node.append_child("column").append_attribute("width") = width;
+    for (const auto &shade : table.shading) {
+        auto item = node.append_child("shade");
+        item.append_attribute("row") = static_cast<unsigned long long>(shade.row);
+        item.append_attribute("column") = static_cast<unsigned long long>(shade.column);
+        item.append_attribute("color") = static_cast<unsigned long long>(shade.color);
+    }
+    for (const auto &merge : table.merges) {
+        auto item = node.append_child("merge");
+        item.append_attribute("row") = static_cast<unsigned long long>(merge.row);
+        item.append_attribute("column") = static_cast<unsigned long long>(merge.column);
+        item.append_attribute("rows") = static_cast<unsigned long long>(merge.rows);
+        item.append_attribute("columns") = static_cast<unsigned long long>(merge.columns);
+    }
+    for (const auto &format : table.cellFormats) {
+        auto item = node.append_child("cellFormat");
+        item.append_attribute("row") = static_cast<unsigned long long>(format.row);
+        item.append_attribute("column") = static_cast<unsigned long long>(format.column);
+        writePadding(item, format.padding);
+        item.append_attribute("alignment") = alignmentNames[static_cast<int>(format.alignment)];
+    }
+    for (const auto &height : table.rowHeights) {
+        auto item = node.append_child("rowHeight");
+        item.append_attribute("rule") = heightRuleNames[static_cast<int>(height.rule)];
+        item.append_attribute("points").set_value(height.points, 17);
+    }
+    static constexpr const char *sides[] = {"top",  "right",        "bottom",
+                                            "left", "diagonalDown", "diagonalUp"};
+    for (const auto &border : table.cellBorders) {
+        auto item = node.append_child("cellBorder");
+        item.append_attribute("row") = static_cast<unsigned long long>(border.row);
+        item.append_attribute("column") = static_cast<unsigned long long>(border.column);
+        item.append_attribute("side") = sides[static_cast<int>(border.side)];
+        item.append_attribute("width") = border.border.width;
+        item.append_attribute("color") = static_cast<unsigned long long>(border.border.color);
+        if (border.border.style != BorderStyle::Single)
+            item.append_attribute("style") =
+                borderStyleNames[static_cast<int>(border.border.style)];
+    }
+}
 constexpr std::pair<const char *, PageBand PageStyle::*> bandNames[] = {
     {"header", &PageStyle::header},           {"footer", &PageStyle::footer},
     {"evenHeader", &PageStyle::evenHeader},   {"evenFooter", &PageStyle::evenFooter},
@@ -205,11 +274,14 @@ void writeBands(pugi::xml_node parent, const PageStyle &page, const ParagraphWri
                                  std::pair{"right", &band.right}})
             if (!text->empty())
                 node.append_attribute(key) = utf8(*text).c_str();
-        if (band.content) // WFG28
+        if (band.content) { // WFG28; WFG31 with tables, which come first
+            for (const auto &table : band.content->tables)
+                writeTable(node, table);
             for (auto paragraph : band.content->paragraphs) {
                 paragraph.id = 1; // not a paragraph of the document: the id says nothing
                 paragraphs(node, paragraph);
             }
+        }
     }
 }
 // WFG27: a line height in twips, with `lineRule` exactly or atLeast.
@@ -494,11 +566,12 @@ std::string serializeNative(const Document &document) {
                     [&](const Paragraph &p) { return indented(p); }) ||
         std::any_of(document.styles.paragraphStyles.begin(), document.styles.paragraphStyles.end(),
                     [&](const ParagraphStyle &s) { return indented(s.paragraph); });
-    bool formattedBands = false;
+    bool formattedBands = false, tabledBands = false;
     forEachBand(document, [&](const PageBand &band) {
         if (!band.content)
             return;
         formattedBands = true;
+        tabledBands = tabledBands || !band.content->tables.empty();
         for (const auto &paragraph : band.content->paragraphs)
             for (const auto &run : paragraph.runs)
                 if (const auto *image = run.image())
@@ -689,11 +762,12 @@ std::string serializeNative(const Document &document) {
                        return r.formatChange.has_value();
                    });
         });
-    const bool semantic = reformatted || nested || formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    const bool semantic = tabledBands || reformatted || nested || formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
-    // WFG29 only for tables inside tables, so other files stay readable by 0.6.29.
-    root.append_attribute("version") = reformatted ? "30" : nested ? "29" : formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    // WFG29 only for tables inside tables, so other files stay readable by 0.6.29, and WFG31
+    // only for tables in headers and footers.
+    root.append_attribute("version") = tabledBands ? "31" : reformatted ? "30" : nested ? "29" : formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -1036,75 +1110,8 @@ std::string serializeNative(const Document &document) {
             item.append_attribute("start") = static_cast<unsigned long long>(level.start);
         }
     }
-    for (const auto &table : document.tables) {
-        auto node = root.append_child("table");
-        node.append_attribute("id") = static_cast<unsigned long long>(table.id);
-        node.append_attribute("rows") = static_cast<unsigned long long>(table.rows);
-        node.append_attribute("columns") = static_cast<unsigned long long>(table.columns);
-        if (table.parent) {
-            node.append_attribute("inTable") = static_cast<unsigned long long>(table.parent->tableId);
-            node.append_attribute("inRow") = static_cast<unsigned long long>(table.parent->row);
-            node.append_attribute("inColumn") = static_cast<unsigned long long>(table.parent->column);
-        }
-        if (table.headerRows)
-            node.append_attribute("headerRows") = static_cast<unsigned long long>(table.headerRows);
-        if (std::any_of(table.rowCantSplit.begin(), table.rowCantSplit.end(),
-                        [](bool value) { return value; }))
-            for (bool value : table.rowCantSplit)
-                node.append_child("rowPagination").append_attribute("cantSplit") = value ? "true" : "false";
-        if (table.padding != CellPadding{})
-            writePadding(node, table.padding);
-        if (table.minimumRowHeight != 24)
-            node.append_attribute("minimumRowHeight").set_value(table.minimumRowHeight, 17);
-        if (table.border != TableBorder{}) {
-            node.append_attribute("borderWidth") = table.border.width;
-            node.append_attribute("borderColor") =
-                static_cast<unsigned long long>(table.border.color);
-            if (table.border.style != BorderStyle::Single)
-                node.append_attribute("borderStyle") =
-                    borderStyleNames[static_cast<int>(table.border.style)];
-        }
-        for (const auto width : table.widths)
-            node.append_child("column").append_attribute("width") = width;
-        for (const auto &shade : table.shading) {
-            auto item = node.append_child("shade");
-            item.append_attribute("row") = static_cast<unsigned long long>(shade.row);
-            item.append_attribute("column") = static_cast<unsigned long long>(shade.column);
-            item.append_attribute("color") = static_cast<unsigned long long>(shade.color);
-        }
-        for (const auto &merge : table.merges) {
-            auto item = node.append_child("merge");
-            item.append_attribute("row") = static_cast<unsigned long long>(merge.row);
-            item.append_attribute("column") = static_cast<unsigned long long>(merge.column);
-            item.append_attribute("rows") = static_cast<unsigned long long>(merge.rows);
-            item.append_attribute("columns") = static_cast<unsigned long long>(merge.columns);
-        }
-        for (const auto &format : table.cellFormats) {
-            auto item = node.append_child("cellFormat");
-            item.append_attribute("row") = static_cast<unsigned long long>(format.row);
-            item.append_attribute("column") = static_cast<unsigned long long>(format.column);
-            writePadding(item, format.padding);
-            item.append_attribute("alignment") = alignmentNames[static_cast<int>(format.alignment)];
-        }
-        for (const auto &height : table.rowHeights) {
-            auto item = node.append_child("rowHeight");
-            item.append_attribute("rule") = heightRuleNames[static_cast<int>(height.rule)];
-            item.append_attribute("points").set_value(height.points, 17);
-        }
-        static constexpr const char *sides[] = {"top",  "right",        "bottom",
-                                                "left", "diagonalDown", "diagonalUp"};
-        for (const auto &border : table.cellBorders) {
-            auto item = node.append_child("cellBorder");
-            item.append_attribute("row") = static_cast<unsigned long long>(border.row);
-            item.append_attribute("column") = static_cast<unsigned long long>(border.column);
-            item.append_attribute("side") = sides[static_cast<int>(border.side)];
-            item.append_attribute("width") = border.border.width;
-            item.append_attribute("color") = static_cast<unsigned long long>(border.border.color);
-            if (border.border.style != BorderStyle::Single)
-                item.append_attribute("style") =
-                    borderStyleNames[static_cast<int>(border.border.style)];
-        }
-    }
+    for (const auto &table : document.tables)
+        writeTable(root, table);
     for (const auto &p : document.paragraphs) {
         writeParagraph(root, p);
     }
@@ -1168,7 +1175,7 @@ Document parseNative(const std::string &input) {
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
          version != "24" && version != "25" && version != "26" && version != "27" && version != "28" && version != "29" &&
-         version != "30"))
+         version != "30" && version != "31"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
@@ -1179,7 +1186,9 @@ Document parseNative(const std::string &input) {
     // WFG28 adds formatted headers and footers.
     // WFG29 adds tables inside table cells.
     // WFG30 adds tracked formatting changes.
-    const bool v30 = version == "30";
+    // WFG31 adds tables in headers and footers.
+    const bool v31 = version == "31";
+    const bool v30 = version == "30" || v31;
     const bool v29 = version == "29" || v30;
     const bool v28 = version == "28" || v29;
     const bool v27 = version == "27" || v28;
@@ -1344,6 +1353,125 @@ Document parseNative(const std::string &input) {
         if (r.attribute("theme"))
             style.theme =
                 parseThemeColorText(r.attribute("theme").value(), style.color);
+    };
+    const auto readTable = [&](pugi::xml_node p) {
+        if (v23)
+            attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
+                           "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+                           "minimumRowHeight", "headerRows", v29 ? "inTable" : "id",
+                           v29 ? "inRow" : "id", v29 ? "inColumn" : "id"});
+        else if (v22)
+            attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
+                           "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+                           "minimumRowHeight"});
+        else if (v20)
+            attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle"});
+        else if (v11)
+            attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor"});
+        else
+            attributes(p, {"id", "rows", "columns"});
+        Table table{identifier(p, "id"), index(p, "rows"), index(p, "columns")};
+        if (p.attribute("inTable") || p.attribute("inRow") || p.attribute("inColumn"))
+            table.parent = TableCell{identifier(p, "inTable"), index(p, "inRow", true),
+                                     index(p, "inColumn", true)};
+        if (p.attribute("borderWidth") || p.attribute("borderColor")) {
+            table.border.width = number(p, "borderWidth", 0.5, 0, 6);
+            table.border.color = static_cast<std::uint32_t>(
+                number(p, "borderColor", 0xff805a3b, 0, 4294967295.0));
+            table.border.style = borderStyle(p, "borderStyle");
+        }
+        if (v22) {
+            table.padding = readPadding(p, table.padding);
+            table.minimumRowHeight = number(p, "minimumRowHeight", 24, 0, 2880);
+        }
+        if (v23 && p.attribute("headerRows"))
+            table.headerRows = index(p, "headerRows", true);
+        std::set<std::pair<std::size_t, std::size_t>> formattedCells;
+        for (auto nested : p.children()) {
+            if (indentation(nested))
+                continue;
+            const std::string_view name = nested.name();
+            if (v23 && name == "rowPagination") {
+                attributes(nested, {"cantSplit"});
+                if (nested.first_child() || !nested.attribute("cantSplit") ||
+                    table.rowCantSplit.size() >= table.rows || table.rowCantSplit.size() >= 1000)
+                    throw std::runtime_error("Invalid native row pagination");
+                table.rowCantSplit.push_back(boolean(nested, "cantSplit"));
+            } else if (v22 && name == "cellFormat") {
+                attributes(nested, {"row", "column", "paddingTop", "paddingRight",
+                                    "paddingBottom", "paddingLeft", "alignment"});
+                const auto row = index(nested, "row", true);
+                const auto column = index(nested, "column", true);
+                if (nested.first_child() || row >= table.rows || column >= table.columns ||
+                    table.cellFormats.size() >= 10000 ||
+                    !formattedCells.emplace(row, column).second)
+                    throw std::runtime_error("Invalid native cell format");
+                const std::string_view alignment = nested.attribute("alignment").value();
+                const auto which = !nested.attribute("alignment") || alignment == "top"
+                    ? CellVerticalAlignment::Top
+                    : alignment == "center" ? CellVerticalAlignment::Center
+                    : alignment == "bottom" ? CellVerticalAlignment::Bottom
+                    : throw std::runtime_error("Invalid native cell alignment");
+                table.cellFormats.push_back({row, column, readPadding(nested, table.padding), which});
+            } else if (v22 && name == "rowHeight") {
+                attributes(nested, {"rule", "points"});
+                if (nested.first_child() || !nested.attribute("points") ||
+                    table.rowHeights.size() >= table.rows || table.rowHeights.size() >= 1000)
+                    throw std::runtime_error("Invalid native row height");
+                const std::string_view rule = nested.attribute("rule").value();
+                const auto which = rule == "auto" ? RowHeightRule::Auto
+                    : rule == "atLeast" ? RowHeightRule::AtLeast
+                    : rule == "exact" ? RowHeightRule::Exact
+                    : throw std::runtime_error("Invalid native row height rule");
+                table.rowHeights.push_back({which, number(nested, "points", 0, 0, 2880)});
+            } else if (v19 && name == "cellBorder") {
+                if (v20)
+                    attributes(nested, {"row", "column", "side", "width", "color", "style"});
+                else
+                    attributes(nested, {"row", "column", "side", "width", "color"});
+                if (nested.first_child() || table.cellBorders.size() >= 40000 ||
+                    !nested.attribute("width") || !nested.attribute("color"))
+                    throw std::runtime_error("Invalid native table cell border");
+                const std::string_view side = nested.attribute("side").value();
+                const auto which = side == "top"      ? CellSide::Top
+                                   : side == "right"  ? CellSide::Right
+                                   : side == "bottom" ? CellSide::Bottom
+                                   : side == "left"     ? CellSide::Left
+                                   : v20 && side == "diagonalDown" ? CellSide::DiagonalDown
+                                   : v20 && side == "diagonalUp"
+                                       ? CellSide::DiagonalUp
+                                       : throw std::runtime_error("Invalid cell border side");
+                table.cellBorders.push_back(
+                    {index(nested, "row", true), index(nested, "column", true), which,
+                     {number(nested, "width", 0, 0, 6),
+                      static_cast<std::uint32_t>(number(nested, "color", 0, 0, 4294967295.0)),
+                      borderStyle(nested, "style")}});
+            } else if (v11 && name == "shade") {
+                attributes(nested, {"row", "column", "color"});
+                if (nested.first_child() || table.shading.size() >= 10000)
+                    throw std::runtime_error("Invalid native table shading");
+                table.shading.push_back(
+                    {index(nested, "row", true), index(nested, "column", true),
+                     static_cast<std::uint32_t>(number(nested, "color", 0, 0, 4294967295.0))});
+            } else if (v8 && name == "column" && table.merges.empty() &&
+                       table.shading.empty()) {
+                attributes(nested, {"width"});
+                if (!nested.attribute("width") || nested.first_child())
+                    throw std::runtime_error("Invalid native table column");
+                table.widths.push_back(number(nested, "width", 0, 0.01, 2880));
+            } else if (v8 && name == "merge") {
+                attributes(nested, {"row", "column", "rows", "columns"});
+                if (nested.first_child() || table.merges.size() >= 10000)
+                    throw std::runtime_error("Invalid native table merge");
+                table.merges.push_back({index(nested, "row", true),
+                                        index(nested, "column", true), index(nested, "rows"),
+                                        index(nested, "columns")});
+            } else
+                throw std::runtime_error("Unexpected native table metadata content");
+        }
+        if (!table.rowHeights.empty() && table.rowHeights.size() != table.rows)
+            throw std::runtime_error("Incomplete native row heights");
+        return table;
     };
     const auto readParagraph = [&](pugi::xml_node p) {
         if (version == "1")
@@ -1732,23 +1860,30 @@ Document parseNative(const std::string &input) {
             if (kind == std::end(bandNames) || !(index < 2 ? v8 : index < 4 ? v19 : v20))
                 return false;
             attributes(node, {"left", "center", "right"});
-            std::vector<Paragraph> paragraphs;
+            BandContent content;
+            auto &paragraphs = content.paragraphs;
             for (auto nested : node.children()) {
                 if (indentation(nested))
                     continue;
+                if (v31 && paragraphs.empty() && std::string_view(nested.name()) == "table") {
+                    content.tables.push_back(readTable(nested));
+                    continue;
+                }
                 if (!v28 || std::string_view(nested.name()) != "p" || nested.attribute("section") ||
-                    nested.attribute("table"))
+                    (nested.attribute("table") && !v31))
                     throw std::runtime_error("Unexpected header or footer content");
                 paragraphs.push_back(readParagraph(nested));
                 paragraphs.back().id = 0;
             }
+            if (paragraphs.empty() && !content.tables.empty())
+                throw std::runtime_error("Unexpected header or footer content");
             auto &band = page.*(kind->second);
             if (!band.empty())
                 throw std::runtime_error("Duplicate native header or footer");
             band = {utf16(node.attribute("left").value()), utf16(node.attribute("center").value()),
                     utf16(node.attribute("right").value())};
             if (!paragraphs.empty())
-                band.content = std::make_shared<const BandContent>(BandContent{std::move(paragraphs)});
+                band.content = std::make_shared<const BandContent>(std::move(content));
             if (band.empty())
                 throw std::runtime_error("Empty native header or footer");
             return true;
@@ -1805,123 +1940,7 @@ Document parseNative(const std::string &input) {
             continue;
         }
         if ((version == "5" || v6) && std::string_view(p.name()) == "table") {
-            if (v23)
-                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
-                               "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-                               "minimumRowHeight", "headerRows", v29 ? "inTable" : "id",
-                               v29 ? "inRow" : "id", v29 ? "inColumn" : "id"});
-            else if (v22)
-                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle",
-                               "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
-                               "minimumRowHeight"});
-            else if (v20)
-                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor", "borderStyle"});
-            else if (v11)
-                attributes(p, {"id", "rows", "columns", "borderWidth", "borderColor"});
-            else
-                attributes(p, {"id", "rows", "columns"});
-            Table table{identifier(p, "id"), index(p, "rows"), index(p, "columns")};
-            if (p.attribute("inTable") || p.attribute("inRow") || p.attribute("inColumn"))
-                table.parent = TableCell{identifier(p, "inTable"), index(p, "inRow", true),
-                                         index(p, "inColumn", true)};
-            if (p.attribute("borderWidth") || p.attribute("borderColor")) {
-                table.border.width = number(p, "borderWidth", 0.5, 0, 6);
-                table.border.color = static_cast<std::uint32_t>(
-                    number(p, "borderColor", 0xff805a3b, 0, 4294967295.0));
-                table.border.style = borderStyle(p, "borderStyle");
-            }
-            if (v22) {
-                table.padding = readPadding(p, table.padding);
-                table.minimumRowHeight = number(p, "minimumRowHeight", 24, 0, 2880);
-            }
-            if (v23 && p.attribute("headerRows"))
-                table.headerRows = index(p, "headerRows", true);
-            std::set<std::pair<std::size_t, std::size_t>> formattedCells;
-            for (auto nested : p.children()) {
-                if (indentation(nested))
-                    continue;
-                const std::string_view name = nested.name();
-                if (v23 && name == "rowPagination") {
-                    attributes(nested, {"cantSplit"});
-                    if (nested.first_child() || !nested.attribute("cantSplit") ||
-                        table.rowCantSplit.size() >= table.rows || table.rowCantSplit.size() >= 1000)
-                        throw std::runtime_error("Invalid native row pagination");
-                    table.rowCantSplit.push_back(boolean(nested, "cantSplit"));
-                } else if (v22 && name == "cellFormat") {
-                    attributes(nested, {"row", "column", "paddingTop", "paddingRight",
-                                        "paddingBottom", "paddingLeft", "alignment"});
-                    const auto row = index(nested, "row", true);
-                    const auto column = index(nested, "column", true);
-                    if (nested.first_child() || row >= table.rows || column >= table.columns ||
-                        table.cellFormats.size() >= 10000 ||
-                        !formattedCells.emplace(row, column).second)
-                        throw std::runtime_error("Invalid native cell format");
-                    const std::string_view alignment = nested.attribute("alignment").value();
-                    const auto which = !nested.attribute("alignment") || alignment == "top"
-                        ? CellVerticalAlignment::Top
-                        : alignment == "center" ? CellVerticalAlignment::Center
-                        : alignment == "bottom" ? CellVerticalAlignment::Bottom
-                        : throw std::runtime_error("Invalid native cell alignment");
-                    table.cellFormats.push_back({row, column, readPadding(nested, table.padding), which});
-                } else if (v22 && name == "rowHeight") {
-                    attributes(nested, {"rule", "points"});
-                    if (nested.first_child() || !nested.attribute("points") ||
-                        table.rowHeights.size() >= table.rows || table.rowHeights.size() >= 1000)
-                        throw std::runtime_error("Invalid native row height");
-                    const std::string_view rule = nested.attribute("rule").value();
-                    const auto which = rule == "auto" ? RowHeightRule::Auto
-                        : rule == "atLeast" ? RowHeightRule::AtLeast
-                        : rule == "exact" ? RowHeightRule::Exact
-                        : throw std::runtime_error("Invalid native row height rule");
-                    table.rowHeights.push_back({which, number(nested, "points", 0, 0, 2880)});
-                } else if (v19 && name == "cellBorder") {
-                    if (v20)
-                        attributes(nested, {"row", "column", "side", "width", "color", "style"});
-                    else
-                        attributes(nested, {"row", "column", "side", "width", "color"});
-                    if (nested.first_child() || table.cellBorders.size() >= 40000 ||
-                        !nested.attribute("width") || !nested.attribute("color"))
-                        throw std::runtime_error("Invalid native table cell border");
-                    const std::string_view side = nested.attribute("side").value();
-                    const auto which = side == "top"      ? CellSide::Top
-                                       : side == "right"  ? CellSide::Right
-                                       : side == "bottom" ? CellSide::Bottom
-                                       : side == "left"     ? CellSide::Left
-                                       : v20 && side == "diagonalDown" ? CellSide::DiagonalDown
-                                       : v20 && side == "diagonalUp"
-                                           ? CellSide::DiagonalUp
-                                           : throw std::runtime_error("Invalid cell border side");
-                    table.cellBorders.push_back(
-                        {index(nested, "row", true), index(nested, "column", true), which,
-                         {number(nested, "width", 0, 0, 6),
-                          static_cast<std::uint32_t>(number(nested, "color", 0, 0, 4294967295.0)),
-                          borderStyle(nested, "style")}});
-                } else if (v11 && name == "shade") {
-                    attributes(nested, {"row", "column", "color"});
-                    if (nested.first_child() || table.shading.size() >= 10000)
-                        throw std::runtime_error("Invalid native table shading");
-                    table.shading.push_back(
-                        {index(nested, "row", true), index(nested, "column", true),
-                         static_cast<std::uint32_t>(number(nested, "color", 0, 0, 4294967295.0))});
-                } else if (v8 && name == "column" && table.merges.empty() &&
-                           table.shading.empty()) {
-                    attributes(nested, {"width"});
-                    if (!nested.attribute("width") || nested.first_child())
-                        throw std::runtime_error("Invalid native table column");
-                    table.widths.push_back(number(nested, "width", 0, 0.01, 2880));
-                } else if (v8 && name == "merge") {
-                    attributes(nested, {"row", "column", "rows", "columns"});
-                    if (nested.first_child() || table.merges.size() >= 10000)
-                        throw std::runtime_error("Invalid native table merge");
-                    table.merges.push_back({index(nested, "row", true),
-                                            index(nested, "column", true), index(nested, "rows"),
-                                            index(nested, "columns")});
-                } else
-                    throw std::runtime_error("Unexpected native table metadata content");
-            }
-            if (!table.rowHeights.empty() && table.rowHeights.size() != table.rows)
-                throw std::runtime_error("Incomplete native row heights");
-            document.tables.push_back(std::move(table));
+            document.tables.push_back(readTable(p));
             continue;
         }
         if ((version == "4" || version == "5" || v6) &&
