@@ -26,19 +26,18 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.30 | 0aa095d | Published 2026-12-27 with tag v0.6.30 (run 52020736684), checksums verified |
-| Snap edge (amd64 203 / arm64 204) | 0.6.30-preview | 0aa095d | Publication run 52020730288 passed |
-| Snap stable (amd64 203 / arm64 204) | 0.6.30-preview | 0aa095d | Verified promotion run 52147255917 |
+| GitHub release (Windows x64/ARM64) | 0.6.31 | d422ceb | Published 2026-12-28 with tag v0.6.31 (run 52153764713), checksums verified |
+| Snap edge (amd64 205 / arm64 206) | 0.6.31-preview | d422ceb | Publication run 52153759186 passed; the arm64 upload needed a second attempt after a dropped connection |
+| Snap stable (amd64 205 / arm64 206) | 0.6.31-preview | d422ceb | Verified promotion run 52155850763 |
 
-Published channels read WFG1–29. Previous release: 0.6.29 (1d0e113), which cannot open WFG29.
-Release notes are in `docs/releases/v0.6.30.md`. Open items carry over to 0.6.31 (see
-`docs/compat/0.6.31.md`).
+Published channels read WFG1–30. Previous release: 0.6.30 (0aa095d), which cannot open WFG30.
+Release notes are in `docs/releases/v0.6.31.md`. Open items carry over to 0.6.32 (see
+`docs/compat/0.6.32.md`).
 
 ## 0.6.31
 
-- 0.6.31 is prepared (`docs/releases/v0.6.31.md`); its open items carry over to 0.6.32,
-  tracked in `docs/compat/0.6.32.md`. The release state table is updated once the tag's
-  installers, edge snaps and stable promotion are verified.
+- 0.6.31 is released (2026-12-28); its open items carry over to 0.6.32, tracked in
+  `docs/compat/0.6.32.md`.
 
 - Tracked formatting changes ([evidence](docs/evidence/2026-12-27-tracked-formatting.md)): text and
   paragraph formatting changes are read from Word, recorded with Track Changes on, shown with a

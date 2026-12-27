@@ -6,15 +6,20 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- 0.6.31 (branch `tracked-formatting`): `Run::formatChange` and `Paragraph::formatChange` hold the
-  formatting before a tracked change. Commands that format call `Editor::noteFormat`; new ones
-  must too, and code that changes styles must keep the earlier formatting consistent
-  (`inheritPrevious`, `keepPrevious`). WFG30 stores them; it may change until it ships.
+- 0.6.31 is released (2026-12-28, tag v0.6.31, commit d422ceb): GitHub release with
+  Windows x64/ARM64 installers (run 52153764713), and Snap stable amd64 205 / arm64 206
+  (promotion run 52155850763). It adds WFG30 (tracked formatting changes), which is now
+  frozen: new format changes need WFG31. `Run::formatChange` and `Paragraph::formatChange`
+  hold the formatting before a tracked change. Commands that format call
+  `Editor::noteFormat`; new ones must too, and code that changes styles must keep the earlier
+  formatting consistent (`inheritPrevious`, `keepPrevious`). `Run` is 248 bytes on Ubuntu,
+  against a limit of 256. Remaining items: `docs/compat/0.6.32.md`.
+
 - 0.6.30 is released (2026-12-27, tag v0.6.30, commit 0aa095d): GitHub release with
   Windows x64/ARM64 installers (run 52020736684), and Snap stable amd64 203 / arm64 204
-  (promotion run 52147255917). It adds WFG29 (tables inside table cells), which is now
-  frozen: new format changes need WFG30. In `Document::tables` an outer table comes before
-  the ones inside it (`Table::parent`). Remaining items: `docs/compat/0.6.31.md`.
+  (promotion run 52147255917). It adds WFG29 (tables inside table cells). In `Document::tables` an outer table comes before
+  the ones inside it (`Table::parent`). Remaining
+  items carried over to 0.6.31: `docs/compat/0.6.31.md`.
 
 - 0.6.29 is released (2026-12-27, tag v0.6.29, commit 1d0e113): GitHub release with
   Windows x64/ARM64 installers (run 52010688415), and Snap stable amd64 200 / arm64 199
