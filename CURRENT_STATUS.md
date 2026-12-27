@@ -34,7 +34,11 @@ Published channels read WFG1–30. Previous release: 0.6.30 (0aa095d), which can
 Release notes are in `docs/releases/v0.6.31.md`. Open items carry over to 0.6.32 (see
 `docs/compat/0.6.32.md`).
 
-## 0.6.32 (in development, not released)
+## 0.6.32
+
+- 0.6.32 is prepared (`docs/releases/v0.6.32.md`); its open items carry over to 0.6.33,
+  tracked in `docs/compat/0.6.33.md`. The release state table is updated once the tag's
+  installers, edge snaps and stable promotion are verified.
 
 - **Headers and footers are edited on the page** with their formatting, pictures and page
   numbers: double-click one, or use the Insert menu. Tables, lists and links are still not
