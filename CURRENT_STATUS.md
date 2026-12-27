@@ -42,6 +42,9 @@ Release notes are in `docs/releases/v0.6.31.md`. Open items carry over to 0.6.32
 - **Lines with a tab** use the text's own font height, as in Word; the corpus now has Word's
   page count in 113 of 114 documents.
 
+- **Help > Send feedback** opens a new GitHub issue in the browser, filled in with the version
+  and operating system. Nothing is sent until the user submits it.
+
 ## 0.6.31
 
 - 0.6.31 is released (2026-12-28); its open items carry over to 0.6.32, tracked in

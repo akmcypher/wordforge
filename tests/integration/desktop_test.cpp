@@ -16,6 +16,7 @@
 #include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -54,11 +55,20 @@
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUrlQuery>
 #include <QtTest>
 #include <include/core/SkSurface.h>
 #include <chrono>
 #include <filesystem>
 #include <thread>
+// Receives the addresses the application opens, instead of a browser.
+class UrlCatcher : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+public slots:
+    void open(const QUrl &url) { urls.push_back(url); }
+};
 class DesktopTest : public QObject {
     Q_OBJECT
   private slots:
@@ -771,7 +781,7 @@ class DesktopTest : public QObject {
             "marginsModerate", "marginsNarrow", "portrait", "landscape", "paperA4", "paperLetter",
             "zoom100", "zoomPageWidth", "focusMode", "formatPanel", "commandPalette", "wordCount",
             "spellCheck", "themeSystem", "themeLight", "themeDark",
-            "about"};
+            "feedback", "about"};
         for (const auto &id : ids) {
             auto *action = window.findChild<QAction *>(id + "Action");
             QVERIFY2(action, qPrintable(id));
@@ -784,6 +794,25 @@ class DesktopTest : public QObject {
         QVERIFY(window.findChild<QSpinBox *>("fontSizeSpin"));
         for (const auto &name : {"panelIndent", "panelSpaceBefore", "panelSpaceAfter"})
             QVERIFY2(window.findChild<QDoubleSpinBox *>(name), name);
+    }
+    void feedbackOpensAnIssueWithOnlyTheVersionAndSystem() {
+        wf::MainWindow window;
+        window.pageView()->insertText("secret text");
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        const auto restore = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        window.findChild<QAction *>("feedbackAction")->trigger();
+        QCOMPARE(catcher.urls.size(), 1);
+        const auto url = catcher.urls.front();
+        QCOMPARE(url.adjusted(QUrl::RemoveQuery).toString(),
+                 QString("https://github.com/akmcypher/wordforge/issues/new"));
+        const QUrlQuery query(url);
+        QCOMPARE(query.queryItems().size(), 1);
+        const auto body = query.queryItemValue("body", QUrl::FullyDecoded);
+        QVERIFY(body.startsWith("What happened, or what would you like?\n"));
+        QVERIFY(body.contains("Wordforge " + QApplication::applicationVersion()));
+        QVERIFY(body.contains(QSysInfo::prettyProductName()));
+        QVERIFY(!body.contains("secret"));
     }
     void toolbarAndFormatPanelEditTheDocument() {
         wf::MainWindow window;

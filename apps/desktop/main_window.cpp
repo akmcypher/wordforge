@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -35,7 +36,10 @@
 #include <QSlider>
 #include <QStatusBar>
 #include <QStyle>
+#include <QSysInfo>
 #include <QTimer>
+#include <QUrl>
+#include <QUrlQuery>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -947,6 +951,24 @@ void MainWindow::buildUi() {
                   "acceptAllChanges", "rejectAllChanges", "", "comment", "editComment",
                   "deleteComment", "", "restrictEditing", "editableRegion", "removeEditableRegion"});
     auto *help = new QMenu("&Help", this);
+    help->setToolTipsVisible(true);
+    auto *feedback = commands->add(named(help->addAction("Send feedback…"), "feedback"), "Help");
+    feedback->setToolTip("Opens a new public issue on GitHub in your browser (needs a GitHub "
+                         "account). It is filled in with the Wordforge version and your operating "
+                         "system; nothing is sent until you submit it.");
+    connect(feedback, &QAction::triggered, this, [this] {
+        const QString issues = "https://github.com/akmcypher/wordforge/issues";
+        QUrlQuery query;
+        query.addQueryItem(
+            "body", QString::fromLatin1(QUrl::toPercentEncoding(
+                        "What happened, or what would you like?\n\n\n---\nWordforge " +
+                        QApplication::applicationVersion() + " (" + WORDFORGE_BUILD_ID + "), " +
+                        QSysInfo::prettyProductName() + ", " + QSysInfo::buildCpuArchitecture())));
+        QUrl url(issues + "/new");
+        url.setQuery(query);
+        if (!QDesktopServices::openUrl(url))
+            showError("No browser could be opened. You can send feedback at " + issues);
+    });
     auto *about = commands->add(named(help->addAction("About Wordforge"), "about"), "Help");
     connect(about, &QAction::triggered, this, [this] {
         QMessageBox::about(
