@@ -26,19 +26,18 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.29 | 1d0e113 | Published 2026-12-27 with tag v0.6.29 (run 52010688415), checksums verified |
-| Snap edge (amd64 200 / arm64 199) | 0.6.29-preview | 1d0e113 | Publication run 52010662209 passed |
-| Snap stable (amd64 200 / arm64 199) | 0.6.29-preview | 1d0e113 | Verified promotion run 52012983181 |
+| GitHub release (Windows x64/ARM64) | 0.6.30 | 0aa095d | Published 2026-12-27 with tag v0.6.30 (run 52020736684), checksums verified |
+| Snap edge (amd64 203 / arm64 204) | 0.6.30-preview | 0aa095d | Publication run 52020730288 passed |
+| Snap stable (amd64 203 / arm64 204) | 0.6.30-preview | 0aa095d | Verified promotion run 52147255917 |
 
-Published channels read WFG1–28. Previous release: 0.6.28 (4264d78), which cannot open WFG28.
-Release notes are in `docs/releases/v0.6.29.md`. Open items carry over to 0.6.30 (see
-`docs/compat/0.6.30.md`).
+Published channels read WFG1–29. Previous release: 0.6.29 (1d0e113), which cannot open WFG29.
+Release notes are in `docs/releases/v0.6.30.md`. Open items carry over to 0.6.31 (see
+`docs/compat/0.6.31.md`).
 
 ## 0.6.30
 
-- 0.6.30 is prepared (`docs/releases/v0.6.30.md`); its open items carry over to 0.6.31,
-  tracked in `docs/compat/0.6.31.md`. The release state table is updated once the tag's
-  installers, edge snaps and stable promotion are verified.
+- 0.6.30 is released (2026-12-27); its open items carry over to 0.6.31, tracked in
+  `docs/compat/0.6.31.md`.
 
 - **Tables inside table cells:** read from Word, laid out as Word does, edited, and written back;
   they used to be flattened. WFG29 stores them, only when used. HTML, Markdown, RTF, ODT and .doc
