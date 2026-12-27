@@ -3042,12 +3042,42 @@ class DesktopTest : public QObject {
         // What headers cannot hold is refused, and nothing changes.
         QSignalSpy refused(view, &wf::PageView::editRefused);
         const auto revision = view->document().revision;
-        QVERIFY(!view->insertTable(2, 2));
+        QVERIFY(!view->insertFootnote(u"note"));
         QCOMPARE(refused.size(), 1);
         view->formatParagraph([](auto &p) { p.list = wf::ListKind::Bullet; });
         QCOMPARE(refused.size(), 2);
         QCOMPARE(view->document().revision, revision);
         QVERIFY(view->activeDocument().paragraphs[0].list == wf::ListKind::None);
+        // A table in the header: typing, Tab from cell to cell and the table commands.
+        QTest::keyClick(view, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(view, Qt::Key_Return);
+        QVERIFY(view->insertTable(1, 2));
+        QVERIFY(action("tableRowBelow")->isEnabled());
+        QVERIFY(view->document().tables.empty());
+        QTest::keyClicks(view, "left");
+        QTest::keyClick(view, Qt::Key_Tab);
+        QTest::keyClicks(view, "right");
+        QTest::keyClick(view, Qt::Key_Tab); // adds a row
+        {
+            const auto &content = *view->document().page.header.content;
+            QCOMPARE(content.tables.size(), std::size_t{1});
+            QCOMPARE(content.tables[0].rows, std::size_t{2});
+            QCOMPARE(QString::fromStdU16String(content.paragraphs[2].text()), QString("right"));
+            QVERIFY(content.paragraphs[2].cell == (wf::TableCell{1, 0, 1}));
+        }
+        QVERIFY(view->selectedCell() && view->selectedCell()->row == 1);
+        QVERIFY(shown().y > 40);
+        QVERIFY(!view->layout().bandCells.empty());
+        QVERIFY(view->shadeCells(0xffffeecc));
+        QCOMPARE(view->document().page.header.content->tables[0].shading.size(), std::size_t{1});
+        QVERIFY(view->writingWidth() < view->document().page.contentWidth() / 2);
+        action("tableDeleteRow")->trigger();
+        QCOMPARE(view->document().page.header.content->tables[0].rows, std::size_t{1});
+        action("tableDelete")->trigger();
+        QVERIFY(view->document().page.header.content->tables.empty());
+        QVERIFY(!action("tableRowBelow")->isEnabled());
+        while (view->document().revision != revision && view->document().page.header.content->paragraphs.size() > 1)
+            view->undo();
         // The first page's own header, once there is one.
         auto page = view->sectionPage();
         page.differentFirstPage = true;

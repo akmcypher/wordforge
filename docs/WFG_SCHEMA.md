@@ -1,5 +1,16 @@
 # Native WFG schema and migration
 
+**WFG31 (tables in headers and footers; 0.6.33)** adds, inside `header`, `footer`, `evenHeader`,
+`evenFooter`, `firstHeader` and `firstFooter`:
+
+- `table` elements, before the `p` elements and written like the document's. Their `id` counts
+  from 1 in each header and has nothing to do with the document's tables.
+- `table`, `row` and `column` on the header's `p`, naming a cell of those tables.
+
+A header with tables holds up to 2,000 paragraphs and 200 tables (200 paragraphs without).
+WFG31 is written only for documents that use them; others still open in 0.6.32. It includes
+everything in WFG30. WFG1–30 reject the new content.
+
 **WFG30 (tracked formatting changes; 0.6.31)** adds, inside `p`:
 
 - `formatWas`, first: the paragraph's format before the change. `revision` names a `revision`;

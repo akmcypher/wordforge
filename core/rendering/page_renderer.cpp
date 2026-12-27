@@ -218,7 +218,8 @@ std::string pageKey(const Layout &layout, std::size_t page) {
     for (const auto &[notePage, noteY] : layout.noteSeparators)
         if (notePage == page)
             keyValue(key, noteY);
-    for (const auto &cell : layout.cellsOnPage(page)) {
+    for (const auto &cells : {layout.bandCellsOnPage(page), layout.cellsOnPage(page)})
+    for (const auto &cell : cells) {
         keyValue(key, cell.x);
         keyValue(key, cell.y);
         keyValue(key, cell.width);
@@ -412,12 +413,24 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
                 SkSamplingOptions(SkFilterMode::kLinear), nullptr);
         }
     };
-    const auto paintLines = [&](const auto &source) {
+    const auto bandCells = layout.bandCellsOnPage(page);
+    // A placed picture of a header or footer: a band line of its own.
+    const auto placed = [](const Line &line) {
+        return !line.shaped.runs.empty() && line.shaped.runs.front().image &&
+               line.shaped.runs.front().image->floating;
+    };
+    const auto paintLines = [&](const auto &source, auto &&shows) {
+    const bool band = &source == &layout.bands;
     for (const auto &line : pageLines(source, page)) {
-        const bool clip = line.box != noBox && layout.cells[line.box].clipContent;
+        if (!shows(line))
+            continue;
+        const auto *box = line.box == noBox ? nullptr
+                          : band            ? &*(bandCells.begin() + static_cast<std::ptrdiff_t>(line.box))
+                                            : &layout.cells[line.box];
+        const bool clip = box && box->clipContent;
         SkAutoCanvasRestore restore(canvas, clip);
         if (clip) {
-            const auto &cell = layout.cells[line.box];
+            const auto &cell = *box;
             canvas->clipRect(SkRect::MakeXYWH(cell.x, cell.y, cell.width, cell.height));
         }
         paintRuns(line, [&](const GlyphRun &run, double x) {
@@ -496,11 +509,9 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
         });
     }
     };
-    // Headers and footers are behind everything else on the page, as in Word.
-    paintLines(layout.bands);
-    paintFloating(true);
+    const auto paintCells = [&](const auto &cells) {
     // Cell fills first, then every border over them.
-    for (const auto &cell : layout.cellsOnPage(page))
+    for (const auto &cell : cells)
         if (cell.fill) {
             SkPaint fill;
             fill.setColor(cell.fill);
@@ -508,7 +519,7 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
         }
     // Each side on its own; a shared side is drawn alike by both cells. Lines reach past
     // the corners by half their width so that sides meet like a rectangle's.
-    for (const auto &cell : layout.cellsOnPage(page))
+    for (const auto &cell : cells)
         if (cell.page == page)
             for (int side = 0; side < 6; ++side) {
                 const auto &line = cell.borders[side];
@@ -555,6 +566,14 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
                         break;
                 }
             }
+    };
+    // Headers and footers are behind everything else on the page, as in Word: their placed
+    // pictures, then their tables and text.
+    paintLines(layout.bands, placed);
+    paintCells(bandCells);
+    paintLines(layout.bands, [&](const Line &line) { return !placed(line); });
+    paintFloating(true);
+    paintCells(layout.cellsOnPage(page));
     for (const auto &[notePage, noteY] : layout.noteSeparators)
         if (notePage == page) {
             SkPaint rule;
@@ -576,8 +595,9 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
             canvas->drawRect(SkRect::MakeXYWH(left, top, 0.75f, static_cast<float>(line.height)),
                              bar);
         }
-    paintLines(layout.lines);
-    paintLines(layout.notes);
+    const auto every = [](const Line &) { return true; };
+    paintLines(layout.lines, every);
+    paintLines(layout.notes, every);
     paintFloating(false);
     auto picture = recorder.finishRecordingAsPicture();
     const auto bytes = picture->approximateBytesUsed() + textBytes;

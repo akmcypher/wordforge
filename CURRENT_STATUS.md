@@ -26,19 +26,25 @@ per-feature support table.
 
 | Channel | Version | Source | Notes |
 |---|---|---|---|
-| GitHub release (Windows x64/ARM64) | 0.6.31 | d422ceb | Published 2026-12-28 with tag v0.6.31 (run 52153764713), checksums verified |
-| Snap edge (amd64 205 / arm64 206) | 0.6.31-preview | d422ceb | Publication run 52153759186 passed; the arm64 upload needed a second attempt after a dropped connection |
-| Snap stable (amd64 205 / arm64 206) | 0.6.31-preview | d422ceb | Verified promotion run 52155850763 |
+| GitHub release (Windows x64/ARM64) | 0.6.32 | 008e473 | Published 2026-12-28 with tag v0.6.32 (run 52164996966), checksums verified |
+| Snap edge (amd64 210 / arm64 209) | 0.6.32-preview | 008e473 | Publication run 52164986602 passed |
+| Snap stable (amd64 210 / arm64 209) | 0.6.32-preview | 008e473 | Verified promotion run 52167088696 |
 
-Published channels read WFG1–30. Previous release: 0.6.30 (0aa095d), which cannot open WFG30.
-Release notes are in `docs/releases/v0.6.31.md`. Open items carry over to 0.6.32 (see
-`docs/compat/0.6.32.md`).
+Published channels read WFG1–30. Previous release: 0.6.31 (d422ceb), which reads the same files.
+Release notes are in `docs/releases/v0.6.32.md`. Open items carry over to 0.6.33 (see
+`docs/compat/0.6.33.md`).
+
+## 0.6.33 (in development)
+
+- **Tables in headers and footers** are read from Word, laid out on every page with their
+  borders, fills, merged cells, row heights and nested tables, edited on the page with the table
+  commands, and written back. They were lines of text before. WFG31 stores them, only when
+  used. See `docs/evidence/2026-12-28-header-tables.md`.
 
 ## 0.6.32
 
-- 0.6.32 is prepared (`docs/releases/v0.6.32.md`); its open items carry over to 0.6.33,
-  tracked in `docs/compat/0.6.33.md`. The release state table is updated once the tag's
-  installers, edge snaps and stable promotion are verified.
+- 0.6.32 is released (2026-12-28); its open items carry over to 0.6.33, tracked in
+  `docs/compat/0.6.33.md`.
 
 - **Headers and footers are edited on the page** with their formatting, pictures and page
   numbers: double-click one, or use the Insert menu. Tables, lists and links are still not

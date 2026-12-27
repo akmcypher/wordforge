@@ -2,6 +2,8 @@
 // the edited draft back.
 #include "core/document/document.hpp"
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <stdexcept>
 
 namespace wf {
@@ -62,6 +64,19 @@ void readTexts(PageBand &band) {
             text->clear();
     }
 }
+// Gives each table a new id, here and in the cells that name it.
+void renumberTables(std::vector<Table> &tables, std::vector<Paragraph> &paragraphs,
+                    const std::function<std::uint64_t()> &next) {
+    std::map<std::uint64_t, std::uint64_t> ids;
+    for (auto &table : tables) // an outer table comes before those inside it
+        table.id = ids[table.id] = next();
+    for (auto &table : tables)
+        if (table.parent)
+            table.parent->tableId = ids.at(table.parent->tableId);
+    for (auto &paragraph : paragraphs)
+        if (paragraph.cell)
+            paragraph.cell->tableId = ids.at(paragraph.cell->tableId);
+}
 } // namespace
 
 CharacterStyle plainBandStyle(const Document &document) {
@@ -94,9 +109,10 @@ Document bandDraft(const Document &document, const BandPlace &place) {
     draft.page.marginRight = page.marginRight;
     draft.images = document.images;
     std::vector<Paragraph> paragraphs;
-    if (band.content)
+    if (band.content) {
         paragraphs = band.content->paragraphs;
-    else {
+        draft.tables = band.content->tables;
+    } else {
         // Plain text in three places becomes a line with a centred and a right tab.
         Paragraph line;
         line.lineSpacing = 1;
@@ -113,6 +129,7 @@ Document bandDraft(const Document &document, const BandPlace &place) {
     }
     // Identifiers the document has not given out, so pictures added here can join it.
     draft.nextId = document.nextId;
+    renumberTables(draft.tables, paragraphs, [&] { return draft.allocateId(); });
     ParagraphList list;
     for (auto &paragraph : paragraphs) {
         paragraph.id = draft.allocateId();
@@ -130,8 +147,6 @@ std::shared_ptr<const BandContent> bandContent(const Document &draft) {
     for (const auto &source : draft.paragraphs) {
         if (source.list != ListKind::None)
             throw std::invalid_argument("Lists cannot be used in headers and footers yet");
-        if (source.cell)
-            throw std::invalid_argument("Tables cannot be used in headers and footers yet");
         auto paragraph = source;
         paragraph.id = paragraph.revision = 0;
         paragraph.style = "Normal";
@@ -144,10 +159,29 @@ std::shared_ptr<const BandContent> bandContent(const Document &draft) {
         }
         content->paragraphs.push_back(std::move(paragraph));
     }
+    content->tables = draft.tables;
+    numberBandTables(*content);
     const auto &first = content->paragraphs.front();
-    if (content->paragraphs.size() == 1 && first.text().empty())
+    if (content->tables.empty() && content->paragraphs.size() == 1 && first.text().empty())
         return nullptr;
     return content;
+}
+Document bandDocument(const BandContent &content) {
+    Document result;
+    result.tables = content.tables;
+    for (const auto &table : content.tables)
+        result.nextId = std::max(result.nextId, table.id + 1);
+    ParagraphList paragraphs;
+    for (auto paragraph : content.paragraphs) {
+        paragraph.id = result.allocateId();
+        paragraphs.push_back(std::move(paragraph));
+    }
+    result.paragraphs = std::move(paragraphs);
+    return result;
+}
+void numberBandTables(BandContent &content) {
+    std::uint64_t last = 0;
+    renumberTables(content.tables, content.paragraphs, [&] { return ++last; });
 }
 std::size_t outsideBandField(const std::u16string &text, std::size_t offset, int direction) {
     for (const auto token : fieldTokens)

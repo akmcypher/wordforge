@@ -41,6 +41,11 @@ void expectSame(const Layout &a, const Layout &b) {
     ASSERT_EQ(aFurniture.size(), bFurniture.size());
     for (std::size_t i = 0; i < aFurniture.size(); ++i)
         expectSameLine(aFurniture[i], bFurniture[i], "furniture", i);
+    ASSERT_EQ(a.bandCells.size(), b.bandCells.size());
+    for (std::size_t i = 0; i < a.bandCells.size(); ++i) {
+        EXPECT_EQ(a.bandCells[i].page, b.bandCells[i].page) << i;
+        EXPECT_DOUBLE_EQ(a.bandCells[i].y, b.bandCells[i].y) << i;
+    }
     ASSERT_EQ(a.cells.size(), b.cells.size());
     for (std::size_t i = 0; i < a.cells.size(); ++i) {
         SCOPED_TRACE(testing::Message() << "cell " << i);

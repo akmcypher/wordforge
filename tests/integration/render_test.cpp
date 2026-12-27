@@ -600,6 +600,33 @@ TEST(Rendering, HeaderPicturesAreBehindThePage) {
     EXPECT_EQ(pixels.getColor(20,20) & 0xffffff, 0xff0000); // the header's
     EXPECT_EQ(pixels.getColor(60,20) & 0xffffff, 0xff0000); // the body's covers its blue half
 }
+TEST(Rendering, HeaderTablesShowTheirFillsAndLines) {
+    Editor e, header;
+    header.insertTable(1, 2);
+    header.setTableBorder({2, 0xff00ff00});
+    header.shadeCells(0xff0000ff);
+    e.setBand({0, true, BandKind::Default}, header.document, 12);
+    Shaper shaper(systemFontFiles()); const auto layout = LayoutEngine(shaper).compose(e.document);
+    PageRenderer renderer; renderer.synchronize(layout);
+    auto surface = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(700,900));
+    renderer.drawPage(*surface->getCanvas(),0);
+    SkPixmap pixels; surface->peekPixels(&pixels);
+    ASSERT_EQ(layout.bandCells.size(), 2u);
+    const auto at = [&](double x, double y) { return pixels.getColor(static_cast<int>(x), static_cast<int>(y)) & 0xffffff; };
+    const auto &left = layout.bandCells[0], &right = layout.bandCells[1];
+    EXPECT_EQ(at(left.x + left.width / 2, left.y + left.height / 2), 0x0000ffu);
+    EXPECT_EQ(at(right.x + right.width / 2, right.y + right.height / 2), 0xffffffu);
+    // A two-point line on the cells' shared side.
+    int green = 0;
+    for (int n = -3; n < 3; ++n)
+        green += at(right.x + n, right.y + right.height / 2) == 0x00ff00u;
+    EXPECT_GE(green, 1);
+    // A changed fill is drawn again.
+    auto other = layout;
+    other.pageStamps.clear();
+    other.bandCells.edit(0).fill = 0xffff0000;
+    EXPECT_EQ(renderer.synchronize(other), 1u);
+}
 TEST(Rendering, FloatingBehindTextLayerIsBelowForegroundImage) {
     std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path()/"fixtures/red-blue.png", std::ios::binary);
     auto resource = std::make_shared<const ImageResource>(ImageResource{4,2,std::string((std::istreambuf_iterator<char>(file)), {})});

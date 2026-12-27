@@ -1859,13 +1859,17 @@ TEST(FormattedHeaders, FixedMarginsTablesAndBlankHeaders) {
     word["word/hF.xml"] = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
                           "<w:p/></w:hdr>";
     const auto imported = parseDocx(opc::write(word));
-    EXPECT_EQ(imported.warnings.size(), 1u); // the table's cells are lines of text
+    EXPECT_TRUE(imported.warnings.empty());
     const auto first = sectionPage(imported.document, 0);
     ASSERT_TRUE(first.header.content);
     std::vector<std::u16string> lines;
     for (const auto &p : first.header.content->paragraphs)
         lines.push_back(p.text());
     EXPECT_EQ(lines, (std::vector<std::u16string>{u"left cell", u"right cell", u"below", u""}));
+    ASSERT_EQ(first.header.content->tables.size(), 1u);
+    EXPECT_EQ(first.header.content->paragraphs[2].cell, (TableCell{1, 0, 1}));
+    EXPECT_FALSE(first.header.content->paragraphs[3].cell);
+    EXPECT_TRUE(imported.document.tables.empty()); // the body has none
     EXPECT_TRUE(sectionPage(imported.document, 1).firstHeader.empty());
     for (const auto &document : {imported.document, parseDocx(serializeDocx(imported.document)).document,
                                  parseNative(serializeNative(imported.document))}) {
@@ -1873,6 +1877,106 @@ TEST(FormattedHeaders, FixedMarginsTablesAndBlankHeaders) {
         EXPECT_FALSE(sectionPage(document, 0).fixedBottom);
         EXPECT_DOUBLE_EQ(sectionPage(document, 0).marginTop, 72);
     }
+}
+TEST(FormattedHeaders, TablesSurviveWordAndNativeFiles) {
+    auto word = sectionDocument();
+    const std::string open = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>";
+    const std::string number = "<w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>"
+                               "<w:r><w:fldChar w:fldCharType='end'/></w:r>";
+    word["word/hB.xml"] = open +
+        "<w:tbl><w:tblPr><w:tblBorders><w:top w:val='single' w:sz='8' w:color='FF0000'/></w:tblBorders></w:tblPr>"
+        "<w:tblGrid><w:gridCol w:w='2000'/><w:gridCol w:w='4000'/><w:gridCol w:w='2000'/></w:tblGrid>"
+        "<w:tr><w:trPr><w:trHeight w:val='600' w:hRule='exact'/></w:trPr>"
+        "<w:tc><w:tcPr><w:vMerge w:val='restart'/><w:shd w:val='clear' w:fill='DDEBF7'/><w:vAlign w:val='center'/></w:tcPr>"
+        "<w:bookmarkStart w:id='7' w:name='inHeader'/><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Logo</w:t></w:r></w:p><w:bookmarkEnd w:id='7'/></w:tc>"
+        "<w:tc><w:tcPr><w:gridSpan w:val='2'/></w:tcPr><w:sdt><w:sdtContent><w:p><w:pPr><w:jc w:val='right'/></w:pPr>" + number + "</w:p></w:sdtContent></w:sdt></w:tc></w:tr>"
+        "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc>"
+        "<w:tc><w:p><w:r><w:t>last</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:hdr>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_TRUE(imported.warnings.empty());
+    EXPECT_TRUE(imported.document.bookmarks.empty());
+    EXPECT_TRUE(imported.document.controls.empty());
+    const auto check = [&](const Document &document) {
+        EXPECT_NO_THROW(validateDocument(document));
+        EXPECT_TRUE(document.tables.empty());
+        const auto &content = headerOf(document).content;
+        ASSERT_TRUE(content);
+        ASSERT_EQ(content->tables.size(), 2u);
+        const auto &outer = content->tables[0], &inner = content->tables[1];
+        EXPECT_EQ(outer.id, 1u);
+        EXPECT_EQ(inner.id, 2u);
+        EXPECT_EQ(inner.parent, (TableCell{1, 1, 1}));
+        EXPECT_EQ(outer.merges.size(), 2u);
+        EXPECT_EQ(outer.fillAt(0, 0), 0xffddebf7u);
+        EXPECT_EQ(outer.alignmentAt(0, 0), CellVerticalAlignment::Center);
+        ASSERT_EQ(outer.rowHeights.size(), 2u);
+        EXPECT_EQ(outer.rowHeights[0], (RowHeight{RowHeightRule::Exact, 30}));
+        const auto at = [&](const std::u16string &text) {
+            for (const auto &p : content->paragraphs)
+                if (p.text() == text)
+                    return p;
+            return Paragraph{};
+        };
+        EXPECT_EQ(at(u"Logo").cell, (TableCell{1, 0, 0}));
+        EXPECT_TRUE(at(u"Logo").runs[0].style.bold);
+        EXPECT_EQ(at(u"{PAGE}").cell, (TableCell{1, 0, 1}));
+        EXPECT_EQ(at(u"{PAGE}").alignment, Alignment::Right);
+        EXPECT_EQ(at(u"inner").cell, (TableCell{2, 0, 0}));
+        EXPECT_EQ(at(u"last").cell, (TableCell{1, 1, 2}));
+        EXPECT_FALSE(content->paragraphs.back().cell);
+    };
+    check(imported.document);
+    const auto native = serializeNative(imported.document);
+    check(parseNative(native));
+    EXPECT_EQ(serializeNative(parseNative(native)), native);
+    const auto again = parseDocx(serializeDocx(imported.document));
+    EXPECT_TRUE(again.warnings.empty());
+    check(again.document);
+    // Editing it changes nothing by itself.
+    const auto place = BandPlace{sectionStart(imported.document, 0) ? 0u : 1u, true, BandKind::Default};
+    const auto draft = bandDraft(imported.document, place);
+    EXPECT_NO_THROW(validateDocument(draft));
+    const auto same = bandContent(draft);
+    ASSERT_TRUE(same);
+    EXPECT_EQ(same->tables, headerOf(imported.document).content->tables);
+    EXPECT_EQ(same->paragraphs.size(), headerOf(imported.document).content->paragraphs.size());
+}
+TEST(FormattedHeaders, TablesHeadersCannotHoldBecomeText) {
+    auto word = sectionDocument();
+    std::string row = "<w:tr>";
+    for (int n = 0; n < 11; ++n)
+        row += "<w:tc><w:p><w:r><w:t>c" + std::to_string(n) + "</w:t></w:r></w:p></w:tc>";
+    word["word/hB.xml"] = "<w:hdr xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+                          "<w:tbl>" + row + "</w:tr></w:tbl><w:p/></w:hdr>";
+    const auto imported = parseDocx(opc::write(word));
+    EXPECT_EQ(imported.warnings.size(), 1u);
+    ASSERT_TRUE(headerOf(imported.document).content);
+    EXPECT_TRUE(headerOf(imported.document).content->tables.empty());
+    EXPECT_EQ(headerOf(imported.document).content->paragraphs.size(), 12u);
+}
+TEST(FormattedHeaders, InvalidTablesAreRefused) {
+    Editor e, header;
+    header.insertTable(1, 2);
+    e.setBand({0, true, BandKind::Default}, header.document, 12);
+    const auto good = *e.document.page.header.content;
+    const auto refused = [&](const auto &change) {
+        auto content = good;
+        change(content);
+        auto document = e.document;
+        document.page.header.content = std::make_shared<const BandContent>(std::move(content));
+        EXPECT_THROW(validateDocument(document), std::invalid_argument);
+    };
+    refused([](BandContent &c) { c.tables.clear(); });
+    refused([](BandContent &c) { c.tables.push_back(c.tables[0]); });
+    refused([](BandContent &c) { c.paragraphs.erase(c.paragraphs.begin()); });
+    refused([](BandContent &c) { c.paragraphs[0].cell->column = 5; });
+    // Before WFG31 no header held a table.
+    auto bytes = serializeNative(e.document);
+    const auto at = bytes.find("version=\"31\"");
+    ASSERT_NE(at, std::string::npos);
+    bytes.replace(at, 12, "version=\"30\"");
+    EXPECT_THROW(parseNative(bytes), std::runtime_error);
 }
 TEST(SectionHeaders, SharedHeadersNeedNoneOfTheirOwn) {
     auto word = sectionDocument();

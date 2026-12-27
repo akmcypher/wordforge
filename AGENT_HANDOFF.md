@@ -6,11 +6,21 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
-- In development for 0.6.32: headers and footers edited in place
-  (`docs/evidence/2026-12-28-header-editing.md`). `PageView::editor_` is always the document;
+- 0.6.33 is in development (`docs/compat/0.6.33.md`). It adds WFG31, tables in headers and
+  footers. A header's tables are in `BandContent::tables`, not `Document::tables`, numbered from
+  1. `LayoutEngine::composeBandTables` lays such a header out with an engine of its own, so it
+  shares all table layout with the body. Its cells are in `Layout::bandCells`; a band line's
+  `box` counts from its page's first band cell. The DOCX reader puts the body aside and reads a
+  header's tables with the body's `readTable`; `enterCells` writes both.
+
+- 0.6.32 is released (2026-12-28, tag v0.6.32, commit 008e473): GitHub release with
+  Windows x64/ARM64 installers (run 52164996966), and Snap stable amd64 210 / arm64 209
+  (promotion run 52167088696). It adds headers and footers edited in place
+  (`docs/evidence/2026-12-28-header-editing.md`) and Help > Send feedback. `PageView::editor_` is always the document;
   while a header is edited, `active()` is the header's draft and `edit()` commits it through
   `Editor::setBand`. New commands that use the caret must go through `edit()` and say whether
-  they work in a header. No new native format.
+  they work in a header. No new native format: WFG30 is still the latest and frozen.
+  Remaining items: `docs/compat/0.6.33.md`.
 
 - 0.6.31 is released (2026-12-28, tag v0.6.31, commit d422ceb): GitHub release with
   Windows x64/ARM64 installers (run 52153764713), and Snap stable amd64 205 / arm64 206
@@ -19,7 +29,7 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
   hold the formatting before a tracked change. Commands that format call
   `Editor::noteFormat`; new ones must too, and code that changes styles must keep the earlier
   formatting consistent (`inheritPrevious`, `keepPrevious`). `Run` is 248 bytes on Ubuntu,
-  against a limit of 256. Remaining items: `docs/compat/0.6.32.md`.
+  against a limit of 256. Remaining items carried over to 0.6.32: `docs/compat/0.6.32.md`.
 
 - 0.6.30 is released (2026-12-27, tag v0.6.30, commit 0aa095d): GitHub release with
   Windows x64/ARM64 installers (run 52020736684), and Snap stable amd64 203 / arm64 204

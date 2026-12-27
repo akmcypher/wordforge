@@ -1546,7 +1546,11 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     const PageStyle *bandSheet = nullptr;
     auto opaqueWarning = [&](const std::string &message) {
         if (bandPath) {
-            warn(warnings, "Some pictures in headers and footers are simplified or omitted.");
+            warn(warnings, message.starts_with("Tracked changes to tables")
+                               ? "Tracked changes to tables in headers and footers are shown as accepted."
+                           : message.starts_with("Unsupported table content")
+                               ? message
+                               : "Some pictures in headers and footers are simplified or omitted.");
             return;
         }
         opaqueContent = true;
@@ -1556,6 +1560,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
     // A bookmark mark between paragraphs (in the body, a table, a row or a cell): a start
     // goes to the next paragraph's start, an end to the end of the paragraph before it.
     auto blockBookmark = [&](pugi::xml_node node) {
+        if (bandPath) // headers and footers keep none
+            return is(node, "permStart") || is(node, "permEnd") || is(node, "bookmarkStart") ||
+                   is(node, "bookmarkEnd");
         if (is(node, "permStart")) {
             const auto key = "p" + attr(node, "id");
             regionInfo[key] = regionFrom(node);
@@ -2726,6 +2733,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         return last.cell && last.cell != cell &&
                (!cell || cellWithin(document, last, cell->tableId) == cell);
     };
+    // A paragraph of a header or footer (see readBandContent).
+    std::function<void(pugi::xml_node, const std::optional<TableCell> &)> readBandParagraph;
     std::function<void(pugi::xml_node, const std::optional<TableCell> &, unsigned)> readCell =
         [&](pugi::xml_node cellNode, const std::optional<TableCell> &cell, unsigned depth) {
             if (depth > 16)
@@ -2734,7 +2743,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 if (item.type() != pugi::node_element || is(item, "tcPr"))
                     continue;
                 if (is(item, "p"))
-                    readParagraph(item, cell);
+                    (bandPath ? readBandParagraph : readParagraph)(item, cell);
+                else if (is(item, "sdt") && bandPath)
+                    readCell(child(item, "sdtContent"), cell, depth + 1);
                 else if (is(item, "sdt"))
                     readBlockSdt(item, cell, 0);
                 else if (is(item, "tbl") && (!cell || tableDepth < maximumTableDepth))
@@ -2838,9 +2849,12 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         }
         if (rows.empty() || !columns)
             return;
-        if (columns > 10 || rows.size() > 1000) {
+        const bool narrow = bandSheet && !parent && // no room for its columns
+                            static_cast<double>(columns) * minimumColumnWidth > bandSheet->contentWidth();
+        if (columns > 10 || rows.size() > 1000 || narrow) {
             warn(warnings,
-                 "A table with more than 10 columns or 1000 rows was imported as paragraphs.");
+                 narrow ? "A table too wide for its header or footer was imported as paragraphs."
+                        : "A table with more than 10 columns or 1000 rows was imported as paragraphs.");
             for (const auto &row : rows)
                 for (auto cell : row)
                     if (cell)
@@ -3286,32 +3300,39 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             }
         --tableDepth;
     };
-    // A header's or footer's paragraphs with their formatting, pictures and page numbers.
+    // A header's or footer's paragraphs and tables with their formatting, pictures and page
+    // numbers. They are read into `document`, as the body's are, whose own are put aside.
     auto readBandContent = [&](pugi::xml_node root) {
-        auto content = std::make_shared<BandContent>();
+        auto bodyParagraphs = std::exchange(document.paragraphs, ParagraphList{});
+        auto bodyTables = std::exchange(document.tables, {});
+        document.paragraphs.clear();
+        cellStyle.clear();
         bool shown = false; // more than blank lines
         bool framed = false; // the last paragraph is in a frame, beside the one after it
-        std::function<void(pugi::xml_node)> readBlocks = [&](pugi::xml_node parent) {
-            for (auto block : parent.children()) {
-                if (block.type() != pugi::node_element || content->paragraphs.size() >= 200)
-                    continue;
-                if (is(block, "tbl") || is(block, "tr") || is(block, "tc") || is(block, "sdt") ||
-                    is(block, "sdtContent")) {
-                    if (is(block, "tbl"))
-                        warn(warnings, "Tables in headers and footers are shown as lines of text.");
-                    readBlocks(block);
-                    continue;
-                }
-                if (!is(block, "p"))
-                    continue;
+        std::optional<TableCell> framedIn;
+        readBandParagraph = [&](pugi::xml_node block, const std::optional<TableCell> &cell) {
                 Paragraph paragraph = defaultParagraph;
-                paragraph.id = paragraph.revision = 0;
+                paragraph.id = document.allocateId();
                 paragraph.runs.clear();
                 auto base = defaultRun;
                 const auto properties = child(block, "pPr");
                 auto styleId = val(child(properties, "pStyle"));
+                if (styleId.empty())
+                    styleId = defaultStyle;
                 std::set<std::string> seen;
-                applyStyle(styleId.empty() ? defaultStyle : styleId, paragraph, base, seen);
+                // The table style's part for the cell, as in the body (see readParagraph).
+                const auto applyTableStyle = [&] {
+                    if (cell)
+                        for (auto node : cellStyle) {
+                            paragraphProperties(child(node, "pPr"), paragraph, warnings);
+                            runProperties(child(node, "rPr"), base, warnings, true);
+                        }
+                };
+                if (styleId != defaultStyle)
+                    applyTableStyle();
+                applyStyle(styleId, paragraph, base, seen);
+                if (styleId == defaultStyle)
+                    applyTableStyle();
                 // Word's page number gallery puts the number in a frame, on the line of the
                 // paragraph after it, which is usually blank.
                 const auto frame = child(properties, "framePr");
@@ -3326,8 +3347,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     paragraph.alignment = frameAlign == "center" ? Alignment::Center
                                           : frameAlign == "right" ? Alignment::Right
                                                                   : Alignment::Left;
-                paragraph.style = "Normal";
-                paragraph.direct = AllParagraphFields;
+                paragraph.cell = cell;
                 paragraph.list = ListKind::None;
                 paragraph.listId = 0;
                 paragraph.listLevel = 0;
@@ -3426,8 +3446,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                                 if (paragraph.runs.empty())
                                     paragraph.runs.push_back(Run(u"", style));
                                 paragraph.spaceAfter = 0;
-                                content->paragraphs.push_back(std::move(paragraph));
+                                document.paragraphs.push_back(std::move(paragraph));
                                 paragraph = std::move(rest);
+                                paragraph.id = document.allocateId();
                             } else if (is(part, "drawing")) {
                                 if (auto picture = readPicture(part, style)) {
                                     picture->direct = AllCharacterFields;
@@ -3447,22 +3468,58 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     runProperties(child(properties, "rPr"), base, warnings);
                     paragraph.runs.push_back(Run(u"", base));
                 }
-                for (auto &run : paragraph.runs)
-                    run.direct = AllCharacterFields;
                 const bool blank = paragraph.runs.size() == 1 && !paragraph.runs[0].atom() &&
                                    paragraph.runs[0].text().empty();
-                if (framed && !simpleFrame && blank) {
+                if (framed && framedIn == cell && !simpleFrame && blank) {
                     framed = false;
-                    continue; // the frame's text is shown on this blank line
+                    return; // the frame's text is shown on this blank line
                 }
                 if (framed)
                     warn(warnings, "Framed text in headers and footers is shown on a line of its own.");
                 framed = simpleFrame;
-                content->paragraphs.push_back(std::move(paragraph));
+                framedIn = cell;
+                document.paragraphs.push_back(std::move(paragraph));
+        };
+        std::function<void(pugi::xml_node)> readBlocks = [&](pugi::xml_node parent) {
+            for (auto block : parent.children()) {
+                if (is(block, "sdt") || is(block, "sdtContent"))
+                    readBlocks(block);
+                else if (is(block, "p") && document.paragraphs.size() < 200)
+                    readBandParagraph(block, std::nullopt);
+                else if (is(block, "tbl")) {
+                    const auto paragraphs = document.paragraphs.size(), tables = document.tables.size();
+                    readTable(block, std::nullopt);
+                    if (document.paragraphs.size() > 1500 || document.tables.size() > 200) {
+                        warn(warnings, "A very large table in a header or footer was omitted.");
+                        while (document.paragraphs.size() > paragraphs)
+                            document.paragraphs.pop_back();
+                        document.tables.resize(tables);
+                    }
+                }
             }
         };
         readBlocks(root);
-        return shown ? std::shared_ptr<const BandContent>(std::move(content)) : nullptr;
+        if (afterTable(std::nullopt)) // Word ends every header with a paragraph
+            document.paragraphs.push_back(emptyParagraph(std::nullopt));
+        BandContent content;
+        for (auto paragraph : document.paragraphs) {
+            paragraph.id = paragraph.revision = 0;
+            paragraph.style = "Normal";
+            paragraph.direct = AllParagraphFields;
+            for (auto &run : paragraph.runs) {
+                run.characterStyle.clear();
+                run.direct = AllCharacterFields;
+            }
+            content.paragraphs.push_back(std::move(paragraph));
+        }
+        content.tables = std::move(document.tables);
+        numberBandTables(content);
+        document.paragraphs = std::move(bodyParagraphs);
+        document.tables = std::move(bodyTables);
+        readBandParagraph = nullptr;
+        return (shown || !content.tables.empty()) && !content.paragraphs.empty()
+                   ? std::make_shared<const BandContent>(std::move(content))
+                   : nullptr;
     };
     // Headers and footers: what they show, and beside it their text as left, centre and right
     // parts split at tabs, for editing as plain text.
@@ -4580,8 +4637,166 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         geometry.append_attribute("prst") = "rect";
         geometry.append_child("a:avLst");
     };
+    const auto writeMargins = [&](pugi::xml_node margins, const CellPadding &padding) {
+        for (const auto &[name, points] :
+             {std::pair{"top", padding.top}, {"left", padding.left},
+              {"bottom", padding.bottom}, {"right", padding.right}}) {
+            auto margin = element(margins, name);
+            set(margin, "w", points * 20);
+            set(margin, "type", std::string("dxa"));
+        }
+    };
+    // The tables being written, each in a cell of the one before it.
+    struct OpenTable {
+        const Table *table = nullptr;
+        std::optional<TableCell> cell; // being written
+        pugi::xml_node tableNode, rowNode, cellNode;
+        std::vector<double> edges;
+        std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
+        pugi::xml_node cellOwner, cellTarget; // the tc, and its innermost open control
+        std::vector<std::size_t> cellControls;
+    };
+    using TableIndex = std::map<std::uint64_t, const Table *>;
+    // Opens and closes tables, rows and cells up to the one paragraph `paragraphIndex` of
+    // `document` (the document or a header) is in, writing outermost tables to `parent`.
+    // Returns where the paragraph goes: `parent` outside tables, nothing when it is an empty
+    // paragraph of a cell covered by a merged one.
+    const auto enterCells = [&](const Document &document, const TableIndex &tables,
+                                std::vector<OpenTable> &openTables, std::size_t paragraphIndex,
+                                double contentWidth, pugi::xml_node parent, const auto &newCell,
+                                const auto &openControls) {
+        const auto &paragraph = document.paragraphs[paragraphIndex];
+        std::vector<TableCell> cells; // the paragraph's, from the outermost table inwards
+        for (auto cell = paragraph.cell; cell; cell = tables.at(cell->tableId)->parent)
+            cells.insert(cells.begin(), *cell);
+        while (openTables.size() > cells.size() ||
+               (!openTables.empty() &&
+                openTables.back().table->id != cells[openTables.size() - 1].tableId))
+            openTables.pop_back();
+        for (std::size_t level = 0; level < cells.size(); ++level) {
+            const auto &cell = cells[level];
+            if (openTables.size() == level) {
+                OpenTable opened;
+                opened.table = tables.at(cell.tableId);
+                const auto &table = *opened.table;
+                opened.tableNode = element(parent, "tbl");
+                auto &tableNode = opened.tableNode;
+                auto properties = element(tableNode, "tblPr");
+                const auto points =
+                    tableWidth(document, table.id, contentWidth);
+                const auto width = points * 20;
+                opened.edges = columnEdges(table, points);
+                const auto &edges = opened.edges;
+                auto tableWidth = element(properties, "tblW");
+                set(tableWidth, "w", width);
+                set(tableWidth, "type", std::string("dxa"));
+                auto borders = element(properties, "tblBorders");
+                for (const auto *side : {"top", "left", "bottom", "right", "insideH", "insideV"})
+                    writeBorder(element(borders, side), table.border);
+                set(element(properties, "tblLayout"), "type", std::string("fixed"));
+                writeMargins(element(properties, "tblCellMar"), table.padding);
+                auto grid = element(tableNode, "tblGrid");
+                for (std::size_t column = 0; column < table.columns; ++column)
+                    set(element(grid, "gridCol"), "w", (edges[column + 1] - edges[column]) * 20);
+                openTables.push_back(std::move(opened));
+            }
+            auto &[tablePointer, openCell, tableNode, rowNode, cellNode, edges, anchors, cellOwner,
+                   cellTarget, cellControls] = openTables[level];
+            const auto &table = *tablePointer;
+            const auto *merge = table.mergeAt(cell.row, cell.column);
+            const bool anchor = !merge || (merge->row == cell.row && merge->column == cell.column);
+            if (openCell != cell) {
+                if (!cell.column) {
+                    rowNode = element(tableNode, "tr");
+                    auto rowProperties = element(rowNode, "trPr");
+                    if (!table.rowCantSplit.empty() && table.rowCantSplit[cell.row])
+                        element(rowProperties, "cantSplit");
+                    if (cell.row < table.headerRows)
+                        element(rowProperties, "tblHeader");
+                    auto height = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[cell.row];
+                    if (height.rule != RowHeightRule::Exact && table.minimumRowHeight > 0 &&
+                        (height.rule == RowHeightRule::Auto || height.points < table.minimumRowHeight))
+                        height = {RowHeightRule::AtLeast, table.minimumRowHeight};
+                    auto heightNode = element(rowProperties, "trHeight");
+                    set(heightNode, "val", height.points * 20);
+                    set(heightNode, "hRule", std::string(height.rule == RowHeightRule::Exact ? "exact" :
+                        height.rule == RowHeightRule::AtLeast ? "atLeast" : "auto"));
+                }
+                // A tc for each anchor and for the first column of a merge's later rows
+                // (a vMerge continuation); cells covered across are spanned by gridSpan.
+                if (anchor || merge->column == cell.column) {
+                    cellNode = element(rowNode, "tc");
+                    auto properties = element(cellNode, "tcPr");
+                    const auto span = merge ? merge->columns : 1;
+                    auto width = element(properties, "tcW");
+                    set(width, "w", (edges[cell.column + span] - edges[cell.column]) * 20);
+                    set(width, "type", std::string("dxa"));
+                    if (span > 1)
+                        property(properties, "gridSpan", static_cast<double>(span));
+                    if (merge && merge->rows > 1) {
+                        auto vertical = element(properties, "vMerge");
+                        if (anchor)
+                            set(vertical, "val", std::string("restart"));
+                    }
+                    // The cell's own sides (a merged cell's, on each of its parts).
+                    const auto ownRow = merge ? merge->row : cell.row,
+                               ownColumn = merge ? merge->column : cell.column;
+                    pugi::xml_node cellBorders;
+                    static constexpr const char *sideNames[] = {"top",    "right", "bottom",
+                                                                "left",   "tl2br", "tr2bl"};
+                    // the schema's order: top, left, bottom, right, then the diagonals
+                    for (int side : {0, 3, 2, 1, 4, 5}) {
+                        const auto *own =
+                            table.ownBorder(ownRow, ownColumn, static_cast<CellSide>(side));
+                        if (!own)
+                            continue;
+                        if (!cellBorders)
+                            cellBorders = element(properties, "tcBorders");
+                        writeBorder(element(cellBorders, sideNames[side]), *own);
+                    }
+                    if (const auto fill = merge ? table.fillAt(merge->row, merge->column)
+                                                : table.fillAt(cell.row, cell.column)) {
+                        auto shading = element(properties, "shd");
+                        set(shading, "val", std::string("clear"));
+                        set(shading, "color", std::string("auto"));
+                        set(shading, "fill", hex(fill));
+                    }
+                    const auto padding = table.paddingAt(ownRow, ownColumn);
+                    if (padding != table.padding)
+                        writeMargins(element(properties, "tcMar"), padding);
+                    const auto alignment = table.alignmentAt(ownRow, ownColumn);
+                    property(properties, "vAlign", std::string(alignment == CellVerticalAlignment::Center ?
+                        "center" : alignment == CellVerticalAlignment::Bottom ? "bottom" : "top"));
+                    if (anchor)
+                        anchors[{cell.row, cell.column}] = cellNode;
+                    else
+                        element(cellNode, "p"); // Word requires a paragraph in every cell
+                }
+                newCell();
+                openCell = cell;
+            }
+            if (!anchor) {
+                // Content typed into a covered cell is shown in, and saved to, the merged cell.
+                // An empty paragraph there is only written to follow a nested table.
+                if (level + 1 == cells.size() && paragraph.text().empty() &&
+                    !(paragraphIndex && document.paragraphs[paragraphIndex - 1].cell != paragraph.cell &&
+                      cellWithin(document, document.paragraphs[paragraphIndex - 1], cell.tableId) == cell)) {
+                    return pugi::xml_node();
+                }
+                parent = anchors.at({merge->row, merge->column});
+            } else
+                parent = cellNode;
+            if (parent != cellOwner) {
+                cellOwner = cellTarget = parent;
+                cellControls.clear();
+            }
+            openControls(cell, openTables[level]);
+            parent = cellTarget;
+        }
+        return parent;
+    };
     // A header or footer as formatted paragraphs, every property written out.
-    const auto contentPart = [&](bool header, const BandContent &content,
+    const auto contentPart = [&](bool header, const BandContent &content, double width,
                                  std::set<std::uint64_t> &ids) {
         pugi::xml_document part;
         auto root = part.append_child(header ? "w:hdr" : "w:ftr");
@@ -4594,8 +4809,18 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             root.append_attribute(name) = uri;
         const auto normal = resolveStyle(document.styles, "Normal");
         const auto flag = [](bool on) { return std::string(on ? "1" : "0"); };
-        for (const auto &paragraph : content.paragraphs) {
-            auto p = element(root, "p");
+        const auto owner = bandDocument(content);
+        TableIndex index;
+        for (const auto &table : owner.tables)
+            index.emplace(table.id, &table);
+        std::vector<OpenTable> open;
+        for (std::size_t at = 0; at < owner.paragraphs.size(); ++at) {
+            const auto &paragraph = owner.paragraphs[at];
+            const auto parent = enterCells(owner, index, open, at, width, root, [] {},
+                                           [](const TableCell &, OpenTable &) {});
+            if (!parent)
+                continue;
+            auto p = element(parent, "p");
             auto ppr = element(p, "pPr");
             property(ppr, "keepNext", flag(false));
             property(ppr, "keepLines", flag(false));
@@ -4703,7 +4928,8 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                     std::none_of(bandParts.begin(), bandParts.end(),
                                  [&](const auto &written) { return written.first == part; }))
                     bandParts.emplace_back(part, band.content
-                                                     ? contentPart(header, *band.content, bandImages[part])
+                                                     ? contentPart(header, *band.content, page.contentWidth(),
+                                                                   bandImages[part])
                                                      : bandPart(header, band, page.contentWidth()));
             };
             reference(true, "default", "", page.header);
@@ -4751,26 +4977,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         if (title)
             element(section, "titlePg");
     };
-    auto writeMargins = [&](pugi::xml_node margins, const CellPadding &padding) {
-        for (const auto &[name, points] :
-             {std::pair{"top", padding.top}, {"left", padding.left},
-              {"bottom", padding.bottom}, {"right", padding.right}}) {
-            auto margin = element(margins, name);
-            set(margin, "w", points * 20);
-            set(margin, "type", std::string("dxa"));
-        }
-    };
     std::optional<TableCell> previousCell;
-    // The tables being written, each in a cell of the one before it.
-    struct OpenTable {
-        const Table *table = nullptr;
-        std::optional<TableCell> cell; // being written
-        pugi::xml_node tableNode, rowNode, cellNode;
-        std::vector<double> edges;
-        std::map<std::pair<std::size_t, std::size_t>, pugi::xml_node> anchors;
-        pugi::xml_node cellOwner, cellTarget; // the tc, and its innermost open control
-        std::vector<std::size_t> cellControls;
-    };
     std::vector<OpenTable> openTables;
     // Open block content controls: where body content and cell content go, and the
     // paragraphs they end at.
@@ -4911,146 +5118,23 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                     bodyControls.push_back(open.end);
                 }
         auto parent = bodyTarget;
-        std::vector<TableCell> cells; // the paragraph's, from the outermost table inwards
-        for (auto cell = paragraph.cell; cell; cell = tables.at(cell->tableId)->parent)
-            cells.insert(cells.begin(), *cell);
-        while (openTables.size() > cells.size() ||
-               (!openTables.empty() &&
-                openTables.back().table->id != cells[openTables.size() - 1].tableId))
-            openTables.pop_back();
-        bool covered = false; // an empty covered cell of a merged one: not written
-        for (std::size_t level = 0; level < cells.size(); ++level) {
-            const auto &cell = cells[level];
-            if (openTables.size() == level) {
-                OpenTable opened;
-                opened.table = tables.at(cell.tableId);
-                const auto &table = *opened.table;
-                opened.tableNode = element(parent, "tbl");
-                auto &tableNode = opened.tableNode;
-                auto properties = element(tableNode, "tblPr");
-                const auto points =
-                    tableWidth(document, table.id, document.page.contentWidth());
-                const auto width = points * 20;
-                opened.edges = columnEdges(table, points);
-                const auto &edges = opened.edges;
-                auto tableWidth = element(properties, "tblW");
-                set(tableWidth, "w", width);
-                set(tableWidth, "type", std::string("dxa"));
-                auto borders = element(properties, "tblBorders");
-                for (const auto *side : {"top", "left", "bottom", "right", "insideH", "insideV"})
-                    writeBorder(element(borders, side), table.border);
-                set(element(properties, "tblLayout"), "type", std::string("fixed"));
-                writeMargins(element(properties, "tblCellMar"), table.padding);
-                auto grid = element(tableNode, "tblGrid");
-                for (std::size_t column = 0; column < table.columns; ++column)
-                    set(element(grid, "gridCol"), "w", (edges[column + 1] - edges[column]) * 20);
-                openTables.push_back(std::move(opened));
-            }
-            auto &[tablePointer, openCell, tableNode, rowNode, cellNode, edges, anchors, cellOwner,
-                   cellTarget, cellControls] = openTables[level];
-            const auto &table = *tablePointer;
-            const auto *merge = table.mergeAt(cell.row, cell.column);
-            const bool anchor = !merge || (merge->row == cell.row && merge->column == cell.column);
-            if (openCell != cell) {
-                if (!cell.column) {
-                    rowNode = element(tableNode, "tr");
-                    auto rowProperties = element(rowNode, "trPr");
-                    if (!table.rowCantSplit.empty() && table.rowCantSplit[cell.row])
-                        element(rowProperties, "cantSplit");
-                    if (cell.row < table.headerRows)
-                        element(rowProperties, "tblHeader");
-                    auto height = table.rowHeights.empty() ? RowHeight{} : table.rowHeights[cell.row];
-                    if (height.rule != RowHeightRule::Exact && table.minimumRowHeight > 0 &&
-                        (height.rule == RowHeightRule::Auto || height.points < table.minimumRowHeight))
-                        height = {RowHeightRule::AtLeast, table.minimumRowHeight};
-                    auto heightNode = element(rowProperties, "trHeight");
-                    set(heightNode, "val", height.points * 20);
-                    set(heightNode, "hRule", std::string(height.rule == RowHeightRule::Exact ? "exact" :
-                        height.rule == RowHeightRule::AtLeast ? "atLeast" : "auto"));
-                }
-                // A tc for each anchor and for the first column of a merge's later rows
-                // (a vMerge continuation); cells covered across are spanned by gridSpan.
-                if (anchor || merge->column == cell.column) {
-                    cellNode = element(rowNode, "tc");
-                    auto properties = element(cellNode, "tcPr");
-                    const auto span = merge ? merge->columns : 1;
-                    auto width = element(properties, "tcW");
-                    set(width, "w", (edges[cell.column + span] - edges[cell.column]) * 20);
-                    set(width, "type", std::string("dxa"));
-                    if (span > 1)
-                        property(properties, "gridSpan", static_cast<double>(span));
-                    if (merge && merge->rows > 1) {
-                        auto vertical = element(properties, "vMerge");
-                        if (anchor)
-                            set(vertical, "val", std::string("restart"));
-                    }
-                    // The cell's own sides (a merged cell's, on each of its parts).
-                    const auto ownRow = merge ? merge->row : cell.row,
-                               ownColumn = merge ? merge->column : cell.column;
-                    pugi::xml_node cellBorders;
-                    static constexpr const char *sideNames[] = {"top",    "right", "bottom",
-                                                                "left",   "tl2br", "tr2bl"};
-                    // the schema's order: top, left, bottom, right, then the diagonals
-                    for (int side : {0, 3, 2, 1, 4, 5}) {
-                        const auto *own =
-                            table.ownBorder(ownRow, ownColumn, static_cast<CellSide>(side));
-                        if (!own)
-                            continue;
-                        if (!cellBorders)
-                            cellBorders = element(properties, "tcBorders");
-                        writeBorder(element(cellBorders, sideNames[side]), *own);
-                    }
-                    if (const auto fill = merge ? table.fillAt(merge->row, merge->column)
-                                                : table.fillAt(cell.row, cell.column)) {
-                        auto shading = element(properties, "shd");
-                        set(shading, "val", std::string("clear"));
-                        set(shading, "color", std::string("auto"));
-                        set(shading, "fill", hex(fill));
-                    }
-                    const auto padding = table.paddingAt(ownRow, ownColumn);
-                    if (padding != table.padding)
-                        writeMargins(element(properties, "tcMar"), padding);
-                    const auto alignment = table.alignmentAt(ownRow, ownColumn);
-                    property(properties, "vAlign", std::string(alignment == CellVerticalAlignment::Center ?
-                        "center" : alignment == CellVerticalAlignment::Bottom ? "bottom" : "top"));
-                    if (anchor)
-                        anchors[{cell.row, cell.column}] = cellNode;
-                    else
-                        element(cellNode, "p"); // Word requires a paragraph in every cell
-                }
-                ownNum = {};
-                openCell = cell;
-            }
-            if (!anchor) {
-                // Content typed into a covered cell is shown in, and saved to, the merged cell.
-                // An empty paragraph there is only written to follow a nested table.
-                if (level + 1 == cells.size() && paragraph.text().empty() &&
-                    !(paragraphIndex && document.paragraphs[paragraphIndex - 1].cell != paragraph.cell &&
-                      cellWithin(document, document.paragraphs[paragraphIndex - 1], cell.tableId) == cell)) {
-                    covered = true;
-                    break;
-                }
-                parent = anchors.at({merge->row, merge->column});
-            } else
-                parent = cellNode;
-            if (parent != cellOwner) {
-                cellOwner = cellTarget = parent;
-                cellControls.clear();
-            }
-            if (opens != blockOpens.end())
-                for (const auto &open : opens->second)
-                    if (open.cell == cell) {
-                        openControl(cellTarget, open.index);
-                        cellControls.push_back(open.end);
-                    }
-            parent = cellTarget;
-        }
+        const auto entered = enterCells(
+            document, tables, openTables, paragraphIndex, document.page.contentWidth(), parent,
+            [&] { ownNum = {}; },
+            [&](const TableCell &cell, OpenTable &open) {
+                if (opens != blockOpens.end())
+                    for (const auto &opening : opens->second)
+                        if (opening.cell == cell) {
+                            openControl(open.cellTarget, opening.index);
+                            open.cellControls.push_back(opening.end);
+                        }
+            });
         if (paragraph.cell != previousCell)
             ownNum = {};
         previousCell = paragraph.cell;
-        if (covered)
+        if (!entered)
             continue;
-        auto p = element(parent, "p");
+        auto p = element(entered, "p");
         auto ppr = element(p, "pPr");
         const auto ownBefore = ownNum;
         const bool restyled =

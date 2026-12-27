@@ -1741,6 +1741,147 @@ std::vector<std::tuple<std::u16string, double, double>> bandGlyphs(const Layout 
     return result;
 }
 }
+namespace {
+// A two-column table: `rows` rows of `text` beside the page number, then a blank line.
+PageBand tableBand(std::size_t rows, const std::u16string &text) {
+    Editor header;
+    header.insertTable(rows, 2);
+    for (std::size_t row = 0; row < rows; ++row) {
+        header.replace(text);
+        header.nextCell();
+        header.replace(u"Page {PAGE} of {NUMPAGES}");
+        if (row + 1 < rows)
+            header.nextCell();
+    }
+    PageBand band;
+    band.left = text;
+    band.content = bandContent(header.document);
+    return band;
+}
+}
+TEST(FormattedHeaders, TablesAreLaidOutOnEveryPage) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({3});
+    e.document.page.headerDistance = e.document.page.footerDistance = 30;
+    e.document.page.header = tableBand(5, u"Acme");
+    e.document.page.footer = tableBand(1, u"foot");
+    LayoutEngine engine(shaper);
+    const auto layout = engine.compose(e.document);
+    ASSERT_EQ(layout.pageCount, 3u);
+    EXPECT_TRUE(layout.cells.empty()); // the body has no tables
+    ASSERT_EQ(layout.bandCells.size(), 3 * 12u);
+    const auto &sheet = e.document.page;
+    for (std::size_t page = 0; page < 3; ++page) {
+        const auto cells = layout.bandCellsOnPage(page);
+        ASSERT_EQ(cells.end() - cells.begin(), 12);
+        const auto &first = *cells.begin();
+        EXPECT_DOUBLE_EQ(first.x, sheet.marginLeft);
+        EXPECT_NEAR(first.y, 30, 0.3); // below half its top line
+        EXPECT_NEAR(first.width * 2, sheet.contentWidth(), 0.01);
+        // Every line is inside its own cell.
+        std::size_t inCells = 0;
+        std::u16string numbers;
+        for (const auto &line : layout.bands) {
+            if (line.page != page || line.box == noBox)
+                continue;
+            ++inCells;
+            const auto &cell = cells.begin()[static_cast<std::ptrdiff_t>(line.box)];
+            EXPECT_GE(line.x, cell.x);
+            EXPECT_LE(line.x + line.shaped.width, cell.x + cell.width + 0.01);
+            EXPECT_GE(line.baseline - line.shaped.ascent, cell.y - 0.01);
+            EXPECT_LE(line.baseline + line.shaped.descent, cell.y + cell.height + 0.01);
+            for (const auto &run : line.shaped.runs)
+                numbers += run.text;
+        }
+        EXPECT_EQ(inCells, 12u);
+        EXPECT_NE(numbers.find(u"Page " + utf16(std::to_string(page + 1)) + u" of 3"), std::u16string::npos);
+        // The table pushes the text down.
+        const auto &last = cells.begin()[9];
+        const auto body = layout.linesOnPages(page, page);
+        EXPECT_GE(body.begin()->baseline - body.begin()->shaped.ascent, last.y + last.height - 0.01);
+        EXPECT_LE(cells.begin()[11].y + cells.begin()[11].height, sheet.height - 30 + 0.01);
+    }
+    // On a page too narrow for the columns the text is shown as lines.
+    auto narrow = e.document;
+    narrow.page.width = 72 + 60;
+    narrow.page.marginLeft = narrow.page.marginRight = 36;
+    const auto lines = LayoutEngine(shaper).compose(narrow);
+    EXPECT_TRUE(lines.bandCells.empty());
+    EXPECT_FALSE(lines.bands.empty());
+}
+TEST(FormattedHeaders, TablesAgreeBetweenIncrementalAndFullLayout) {
+    Shaper shaper(systemFontFiles());
+    auto e = sections({3, 6});
+    e.document.page.header = tableBand(2, u"odd");
+    e.document.page.evenHeader = tallBand(3, u"even {PAGE}");
+    e.document.page.footer = tableBand(1, u"foot");
+    e.document.page.differentOddEven = true;
+    LayoutEngine engine(shaper);
+    auto layout = engine.compose(e.document);
+    const auto check = [&] {
+        layout = engine.compose(e.document, std::move(layout));
+        const auto full = LayoutEngine(shaper).compose(e.document);
+        ASSERT_EQ(layout.pageCount, full.pageCount);
+        EXPECT_EQ(headers(layout), headers(full));
+        ASSERT_EQ(layout.bandCells.size(), full.bandCells.size());
+        for (std::size_t n = 0; n < full.bandCells.size(); ++n) {
+            ASSERT_EQ(layout.bandCells[n].page, full.bandCells[n].page) << n;
+            ASSERT_DOUBLE_EQ(layout.bandCells[n].y, full.bandCells[n].y) << n;
+            ASSERT_EQ(layout.bandCells[n].fill, full.bandCells[n].fill) << n;
+            ASSERT_EQ(layout.bandCells[n].borders, full.bandCells[n].borders) << n;
+        }
+        ASSERT_EQ(layout.bands.size(), full.bands.size());
+        for (std::size_t n = 0; n < full.bands.size(); ++n)
+            ASSERT_EQ(layout.bands[n].box, full.bands[n].box) << n;
+    };
+    for (const std::size_t at : {4u, 1u, 7u}) {
+        e.selection = {{at, 1}, {at, 1}};
+        std::u16string words;
+        for (int n = 0; n < 900; ++n)
+            words += u"word ";
+        e.replace(words);
+        check();
+    }
+    e.undo();
+    check();
+    // What only the table's look changes is laid out again too.
+    const BandPlace place{1, true, BandKind::Default};
+    for (int n = 0; n < 2; ++n) {
+        Editor draft;
+        draft.reset(bandDraft(e.document, place));
+        if (n)
+            draft.setTableBorder({0.5, 0xff805a3b, BorderStyle::Dashed});
+        else
+            draft.shadeCells(0xffffeecc);
+        e.setBand(place, draft.document, engine.plainBandHeight(e.document));
+        check();
+    }
+}
+TEST(BandEditing, CaretsAndClicksFindTheCells) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto e = sections({2});
+    e.document.page.headerDistance = 30;
+    e.document.page.header = tableBand(2, u"Acme");
+    const auto shown = engine.compose(e.document);
+    const auto draft = bandDraft(e.document, {0, true, BandKind::Default});
+    const auto layout = engine.layoutBand(draft, shown, 1, true, e.document.page);
+    ASSERT_EQ(layout.cells.size(), 4u);
+    const auto cells = shown.bandCellsOnPage(1);
+    for (std::size_t n = 0; n < 4; ++n) {
+        const auto &cell = layout.cells[n];
+        EXPECT_EQ(cell.page, 1u);
+        EXPECT_DOUBLE_EQ(cell.y, cells.begin()[static_cast<std::ptrdiff_t>(n)].y);
+        const auto hit = layout.hitTest(cell.x + cell.width - 2, cell.y + cell.height / 2, 1);
+        EXPECT_EQ(hit.paragraph, n);
+        EXPECT_EQ(hit.offset, draft.paragraphs[n].text().size());
+        const auto caret = layout.caret({n, 0});
+        EXPECT_EQ(caret.page, 1u);
+        EXPECT_GT(caret.x, cell.x);
+        EXPECT_GE(caret.y, cell.y - 0.01);
+        EXPECT_LT(caret.y, cell.y + cell.height);
+    }
+}
 TEST(BandEditing, APlainHeaderStaysWhereItWasWhenEdited) {
     Shaper shaper(systemFontFiles());
     LayoutEngine engine(shaper);

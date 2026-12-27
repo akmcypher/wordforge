@@ -83,6 +83,9 @@ struct Layout {
     // Footnote and endnote lines, and header and footer lines (bands), each sorted by page;
     // not hit-tested. On a page the notes are drawn first.
     ChunkedVector<Line> notes, bands;
+    // The cells of tables in headers and footers, in page order. A band line's `box` is its
+    // cell's place among those of its page, so that a page's can be reused on their own.
+    ChunkedVector<CellRectangle> bandCells;
     // The notes and bands merged in page order, notes first on each page (a copy).
     std::vector<Line> furniture() const;
     // The rule above each page's footnotes: (page, y).
@@ -121,6 +124,7 @@ struct Layout {
     ImageResources images;
     // The table cells on `page`; cells are kept in page order.
     ChunkedVector<CellRectangle>::Range cellsOnPage(std::size_t page) const;
+    ChunkedVector<CellRectangle>::Range bandCellsOnPage(std::size_t page) const;
     // The body lines on pages [first, last], found by binary search (lines are in page
     // order).
     ChunkedVector<Line>::Range linesOnPages(std::size_t first, std::size_t last) const;
@@ -284,13 +288,17 @@ class LayoutEngine {
     std::size_t budget_ = defaultMeasurementBudget, cacheBytes_ = 0;
     std::uint64_t uses_ = 0;
     void forget(std::uint64_t id);
-    // A formatted header's or footer's lines from its top at 0, and its height.
+    // A formatted header's or footer's lines and table cells from its top left at (0, 0), and
+    // its height. `paragraph` counts from its first one; `box` is an index into `cells`.
     struct BandLines {
         std::vector<Line> lines;
+        std::vector<CellRectangle> cells;
         double height = 0;
     };
-    BandLines composeBand(const std::vector<Paragraph> &, double width, const std::u16string &number,
+    BandLines composeBand(const BandContent &, double width, const std::u16string &number,
                           const std::u16string &pages);
+    BandLines composeBandTables(const BandContent &, double width, const std::u16string &number,
+                                const std::u16string &pages);
     // Heights of the bands in use, kept from one composition to the next.
     std::map<std::pair<std::shared_ptr<const BandContent>, double>, double> bandHeights_;
     // Drops least recently used measurements until at most `target` bytes remain.
