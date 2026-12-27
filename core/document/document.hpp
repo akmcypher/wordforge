@@ -206,7 +206,9 @@ struct CharacterChange {
 class Run {
   public:
     Run(std::u16string text = {}, CharacterStyle style = {});
-    CharacterStyle style;
+    // no_unique_address: `direct` goes into the unused bytes at the end of `style`, which
+    // keeps a run 8 bytes smaller.
+    [[no_unique_address]] CharacterStyle style;
     CharacterMask direct = 0; // fields of `style` set directly, not inherited from the styles
     std::string characterStyle; // named character style; empty for none
     // Hyperlink target: a web or mail address ("https://...", "mailto:...") or "#name" for a
