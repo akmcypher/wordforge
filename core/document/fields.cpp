@@ -85,11 +85,15 @@ std::uint64_t Editor::insertTableOfContents(const PageOf &pageOf) {
             e.insertParagraphBreak();
             e.selection.focus = e.selection.anchor = {e.selection.focus.paragraph - 1, 0};
         }
-        e.applyStyle("Normal");
+        {
+            const Untracked guard(e); // made with the table, as its paragraphs are
+            e.applyStyle("Normal");
+        }
         const auto first = e.selection.focus.paragraph;
         const auto entries = tocEntries(e.document, pageOf, {});
         e.replace(entries.text);
         const auto last = e.selection.focus;
+        const Untracked guard(e);
         for (std::size_t k = 0; k < entries.indented.size(); ++k)
             formatTocEntry(e, first + k, entries.indented[k], bool(pageOf));
         e.document.nextId = std::max(e.document.nextId, e.idHighWater_);
@@ -134,6 +138,7 @@ bool Editor::updateTablesOfContents(const PageOf &pageOf) {
             e.replace(entries.text);
             const auto last = e.selection.focus;
             const auto first = last.paragraph + 1 - entries.indented.size();
+            const Untracked guard(e);
             for (std::size_t k = 0; k < entries.indented.size(); ++k) {
                 formatTocEntry(e, first + k, entries.indented[k], bool(pageOf));
             }

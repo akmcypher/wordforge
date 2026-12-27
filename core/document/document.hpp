@@ -194,6 +194,15 @@ struct Equation {
     bool display = false;
     bool operator==(const Equation &) const = default;
 };
+// A tracked formatting change of a run: the Revision that made it, and the run's formatting
+// before it. Fields the old formatting did not set follow the paragraph's current style.
+struct CharacterChange {
+    std::uint64_t revision = 0;
+    CharacterStyle style;
+    CharacterMask direct = 0;
+    std::string characterStyle;
+    bool operator==(const CharacterChange &) const = default;
+};
 class Run {
   public:
     Run(std::u16string text = {}, CharacterStyle style = {});
@@ -209,6 +218,7 @@ class Run {
     bool tracked() const {
         return inserted || deleted;
     }
+    HeapOptional<CharacterChange> formatChange; // its formatting was changed with tracking on
     const std::u16string &text() const;
     const InlineImage *image() const;
     const NoteReference *note() const;
@@ -415,6 +425,14 @@ struct SectionBreak {
     bool ownBands = false;
     bool operator==(const SectionBreak &) const = default;
 };
+// A tracked formatting change of a paragraph: the Revision, and the format before it.
+struct ParagraphChange {
+    std::uint64_t revision = 0;
+    ParagraphFormat format;
+    std::string style = "Normal";
+    ParagraphMask direct = 0;
+    bool operator==(const ParagraphChange &) const = default;
+};
 struct Paragraph : ParagraphFormat {
     Paragraph(std::uint64_t identifier = 0) : id(identifier) {}
     std::uint64_t id = 0, revision = 0;
@@ -425,6 +443,7 @@ struct Paragraph : ParagraphFormat {
     // Never in a table cell. On the heap, since nearly every paragraph has none and a long
     // document has hundreds of thousands of paragraphs (520 bytes each inline).
     HeapOptional<SectionBreak> sectionBreak;
+    HeapOptional<ParagraphChange> formatChange; // its format was changed with tracking on
     std::u16string text() const;
     std::vector<std::size_t> boundaries() const;
     bool operator==(const Paragraph &) const = default;
@@ -875,7 +894,7 @@ struct Document {
     std::vector<EditableRegion> editableRegions;
     Protection protection;           // enforced editing restrictions
     std::vector<Comment> comments;
-    std::vector<Revision> revisions; // each used by at least one run
+    std::vector<Revision> revisions; // each used by a run or a paragraph
     ListDefinitions lists;           // numbering that list paragraphs may refer to
     const ListDefinition *list(std::uint64_t id) const;
     bool trackChanges = false;       // record edits as tracked changes
@@ -902,6 +921,10 @@ struct Document {
     const Footnote *footnote(std::uint64_t id) const;
     const Revision *findRevision(std::uint64_t id) const;
 };
+// What a tracked formatting change did, for people to read ("Bold, 20 pt"); empty when the
+// run or paragraph has none.
+std::string describeFormatChange(const Run &);
+std::string describeFormatChange(const Document &, const Paragraph &);
 // Throws unless `document` is consistent. `validated`, when given, is a document that
 // already passed; paragraphs `document` still shares with it skip their own checks, and
 // the checks that join them with the rest (identifiers, references, tables, anchors)
@@ -1126,8 +1149,9 @@ class Editor {
     std::optional<Selection> commentRange(std::uint64_t id) const;
     // Tracked changes. While document.trackChanges is set, typing and deleting text are
     // recorded under `reviewer` and `reviewDate` (set by the application) instead of being
-    // applied: deleted text stays, marked, until accepted. Paragraph breaks, pictures,
-    // footnotes, formatting and table structure are not tracked.
+    // applied: deleted text stays, marked, until accepted. Formatting is applied, and the
+    // formatting before it kept until accepted. Paragraph breaks, pictures, footnotes and
+    // table structure are not tracked.
     std::string reviewer = "Author", reviewDate;
     void setTrackChanges(bool);
     // Accept or reject the tracked changes in the selection, or the change at the caret.
@@ -1137,8 +1161,11 @@ class Editor {
     void acceptAllChanges();
     void rejectAllChanges();
     // Selects the next tracked change after the caret, wrapping; false when there is none.
+    // A paragraph's formatting change comes after the changes in its text and selects all
+    // of the paragraph.
     bool nextChange();
-    // The tracked change the caret is in, or whether the selection holds one.
+    // The tracked change the caret is in (in the text, else of the paragraph's format), or
+    // whether the selection holds one.
     std::optional<Selection> changeAtCaret() const;
     bool selectionHasChanges() const;
     void resizeImage(double width, double height);
@@ -1189,6 +1216,24 @@ class Editor {
     const std::string *forcedCharacterStyle_ = nullptr;
     const std::string *forcedLink_ = nullptr; // the link of pasted text, while pasting
     bool untracked_ = false; // set while tracked-change machinery edits directly
+    struct Untracked { // edits are applied directly while this lives
+        bool &flag;
+        bool saved;
+        explicit Untracked(Editor &editor) : flag(editor.untracked_), saved(flag) {
+            flag = true;
+        }
+        Untracked(const Untracked &) = delete;
+        Untracked &operator=(const Untracked &) = delete;
+        ~Untracked() {
+            flag = saved;
+        }
+    };
+    bool recording() const {
+        return document.trackChanges && !untracked_;
+    }
+    // Records what changed in the formatting from `before` to `now`, when tracking.
+    void noteFormat(Run &now, const Run &before);
+    void noteFormat(Paragraph &now, const Paragraph &before);
     void checkpoint();
     void validate(Selection) const;
     void tracked(const std::function<void(Editor &)> &);

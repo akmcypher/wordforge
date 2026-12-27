@@ -6,6 +6,10 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- 0.6.31 (branch `tracked-formatting`): `Run::formatChange` and `Paragraph::formatChange` hold the
+  formatting before a tracked change. Commands that format call `Editor::noteFormat`; new ones
+  must too, and code that changes styles must keep the earlier formatting consistent
+  (`inheritPrevious`, `keepPrevious`). WFG30 stores them; it may change until it ships.
 - 0.6.30 is released (2026-12-27, tag v0.6.30, commit 0aa095d): GitHub release with
   Windows x64/ARM64 installers (run 52020736684), and Snap stable amd64 203 / arm64 204
   (promotion run 52147255917). It adds WFG29 (tables inside table cells), which is now

@@ -120,6 +120,7 @@ Run Run::slice(std::size_t start, std::size_t end) const {
     part.link = link;
     part.inserted = inserted;
     part.deleted = deleted;
+    part.formatChange = formatChange;
     return part;
 }
 void Run::appendText(const std::u16string &text) {
@@ -147,11 +148,16 @@ void validateImageResource(const ImageResource &resource) {
 void Document::pruneUnusedImages() {
     if (!revisions.empty()) {
         std::unordered_set<std::uint64_t> marks;
-        for (const auto &paragraph : paragraphs)
+        for (const auto &paragraph : paragraphs) {
+            if (paragraph.formatChange)
+                marks.insert(paragraph.formatChange->revision);
             for (const auto &run : paragraph.runs) {
                 marks.insert(run.inserted);
                 marks.insert(run.deleted);
+                if (run.formatChange)
+                    marks.insert(run.formatChange->revision);
             }
+        }
         std::erase_if(revisions, [&](const Revision &r) { return !marks.contains(r.id); });
     }
     if (images.empty() && footnotes.empty())

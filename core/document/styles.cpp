@@ -576,7 +576,21 @@ void adoptStyles(Document &document) {
                     .first;
         paragraph.direct |= differingFields(static_cast<const ParagraphFormat &>(paragraph),
                                             found->second.paragraph);
+        if (auto &was = paragraph.formatChange) {
+            if (!document.styles.find(was->style))
+                was->style = "Normal";
+            was->direct |=
+                differingFields(was->format, resolveStyle(document.styles, was->style).paragraph);
+        }
         for (auto &run : paragraph.runs) {
+            if (auto &was = run.formatChange) {
+                if (!was->characterStyle.empty() &&
+                    !document.styles.findCharacter(was->characterStyle))
+                    was->characterStyle.clear();
+                was->direct |= differingFields(
+                    was->style, inheritedCharacter(document.styles, found->second.character,
+                                                   was->characterStyle));
+            }
             if (!run.characterStyle.empty() && !document.styles.findCharacter(run.characterStyle))
                 run.characterStyle.clear();
             run.direct |= differingFields(

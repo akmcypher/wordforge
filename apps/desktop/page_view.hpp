@@ -136,6 +136,8 @@ class PageView : public QAbstractScrollArea {
         return editor_.linkRange();
     }
     // The link under a document position, or empty.
+    // The tracked change at a position, for its tooltip: what, who and when; empty for none.
+    QString changeAt(Position) const;
     std::string linkAt(Position) const;
     // Opens a web or mail link in the system's handler, or goes to a "#bookmark".
     bool openLink(const std::string &target);

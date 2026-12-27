@@ -235,6 +235,10 @@ std::string pageKey(const Layout &layout, std::size_t page) {
     for (const auto &line : pageLines(*source, page)) {
         keyValue(key, line.x);
         keyValue(key, line.baseline);
+        if (line.changed) {
+            keyValue(key, line.shaped.ascent);
+            keyValue(key, line.height);
+        }
         paintRuns(line, [&](const GlyphRun &run, double x) {
             key += run.fontPath;
             key += '\0';
@@ -560,6 +564,17 @@ PageRenderer::Impl::Recording PageRenderer::Impl::record(const Layout &layout,
             const auto left = static_cast<float>(layout.pageStyle(page).marginLeft);
             canvas->drawLine(left, static_cast<float>(noteY), left + 120,
                              static_cast<float>(noteY), rule);
+        }
+    // Lines with tracked changes have a bar halfway across the left margin, as in Word.
+    for (const auto &line : pageLines(layout.lines, page))
+        if (line.changed) {
+            SkPaint bar;
+            bar.setColor(0xff8a8f99);
+            const auto left =
+                static_cast<float>(layout.pageStyle(page).marginLeft / 2);
+            const auto top = static_cast<float>(line.baseline - line.shaped.ascent);
+            canvas->drawRect(SkRect::MakeXYWH(left, top, 0.75f, static_cast<float>(line.height)),
+                             bar);
         }
     paintLines(layout.lines);
     paintLines(layout.notes);

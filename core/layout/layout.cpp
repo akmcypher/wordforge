@@ -549,6 +549,15 @@ const std::vector<Line> &LayoutEngine::measure(const Paragraph &paragraph, doubl
             line.firstNote = static_cast<std::uint32_t>(firstNote);
             line.firstEndnote = static_cast<std::uint32_t>(firstEndnote);
             stops(line, paragraphBoundaries);
+            line.changed = paragraph.formatChange.has_value();
+            std::size_t at = 0;
+            for (const auto &run : paragraph.runs) {
+                if (line.changed || at >= std::max(fit, start + 1))
+                    break;
+                const auto next = at + run.text().size();
+                line.changed = (run.tracked() || run.formatChange) && (next > start || next == at);
+                at = next;
+            }
             lines.push_back(std::move(line));
             start = fit;
         } while (start < text.size());

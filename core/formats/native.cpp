@@ -1,5 +1,6 @@
 #include "core/formats/native.hpp"
 #include "core/formats/zip_package.hpp"
+#include <utility>
 #include <functional>
 #include <algorithm>
 #include <charconv>
@@ -681,11 +682,18 @@ std::string serializeNative(const Document &document) {
         });
     const bool nested = std::any_of(document.tables.begin(), document.tables.end(),
                                     [](const Table &table) { return table.parent.has_value(); });
-    const bool semantic = nested || formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
+    // WFG30 only for tracked formatting changes, so other files stay readable by 0.6.30.
+    const bool reformatted =
+        std::any_of(document.paragraphs.begin(), document.paragraphs.end(), [](const Paragraph &p) {
+            return p.formatChange || std::any_of(p.runs.begin(), p.runs.end(), [](const Run &r) {
+                       return r.formatChange.has_value();
+                   });
+        });
+    const bool semantic = reformatted || nested || formattedBands || fixedLines || fontThemed || controlled || equations || floating || styled || banded || preserving || noted || reviewed || decorated ||
                           themed || sectioned || tabbed || kept || widowed || baseline || spaced ||
                           paired || titled || margined || tableGeometry || rowPagination;
     // WFG29 only for tables inside tables, so other files stay readable by 0.6.29.
-    root.append_attribute("version") = nested ? "29" : formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
+    root.append_attribute("version") = reformatted ? "30" : nested ? "29" : formattedBands ? "28" : fixedLines ? "27" : fontThemed ? "26" : controlled ? "25" : equations ? "24" : floating || rowPagination ? "23" : tableGeometry ? "22" : margined ? "21" : titled ? "20" : paired ? "19" : spaced ? "18" : baseline ? "17" : widowed ? "16" : kept                         ? "15"
                                        : tabbed                     ? "14"
                                        : sectioned                  ? "13"
                                        : themed                     ? "12"
@@ -746,6 +754,80 @@ std::string serializeNative(const Document &document) {
         if (!revision.date.empty())
             node.append_attribute("date") = revision.date.c_str();
     }
+    const auto writeFormat = [&](pugi::xml_node node, const ParagraphFormat &format,
+                                 const std::string &style, ParagraphMask direct) {
+        node.append_attribute("align") = static_cast<int>(format.alignment);
+        node.append_attribute("after") = format.spaceAfter;
+        if (format.list != ListKind::None)
+            node.append_attribute("list") = static_cast<int>(format.list);
+        if (semantic) {
+            if (style != "Normal")
+                node.append_attribute("style") = style.c_str();
+            if (direct)
+                node.append_attribute("direct") = direct;
+        } else if (const auto preset = presetFor(style);
+                   preset && *preset != ParagraphPreset::Normal)
+            node.append_attribute("preset") = static_cast<int>(*preset);
+        if (format.indentLeft)
+            node.append_attribute("indent") = format.indentLeft;
+        if (format.indentFirstLine)
+            node.append_attribute("firstLine") = format.indentFirstLine;
+        if (!format.tabs.empty())
+            node.append_attribute("tabs") = writeTabs(format.tabs).c_str();
+        if (format.indentRight)
+            node.append_attribute("rightIndent") = format.indentRight;
+        if (format.spaceBefore)
+            node.append_attribute("before") = format.spaceBefore;
+        if (format.lineSpacing != 1.15)
+            node.append_attribute("line") = format.lineSpacing;
+        writeLineHeight(node, format.lineHeight);
+        if (format.pageBreakBefore)
+            node.append_attribute("break") = true;
+        if (format.keepWithNext)
+            node.append_attribute("keepNext") = true;
+        if (format.keepLines)
+            node.append_attribute("keepLines") = true;
+        if (format.widowControl)
+            node.append_attribute("widow") = true;
+        if (format.contextualSpacing)
+            node.append_attribute("contextual") = true;
+        if (format.listId)
+            node.append_attribute("listId") = static_cast<unsigned long long>(format.listId);
+        if (format.listLevel)
+            node.append_attribute("level") = static_cast<unsigned>(format.listLevel);
+    };
+    const auto writeCharacter = [&](pugi::xml_node node, const CharacterStyle &style,
+                                    CharacterMask direct, const std::string &characterStyle) {
+        node.append_attribute("family") = style.family.c_str();
+        writeThemeFont(node, style.themeFont, style.family);
+        node.append_attribute("size") = style.size;
+        node.append_attribute("bold") = style.bold;
+        node.append_attribute("italic") = style.italic;
+        node.append_attribute("underline") = style.underline;
+        if (style.underline && style.underlineStyle != UnderlineStyle::Single)
+            node.append_attribute("underlineStyle") =
+                underlineStyleNames[static_cast<int>(style.underlineStyle)];
+        node.append_attribute("color") = static_cast<unsigned long long>(style.color);
+        if (activeTheme(style.theme, style.color))
+            node.append_attribute("theme") = themeColorText(style.theme).c_str();
+        if (style.strike)
+            node.append_attribute("strike") = true;
+        if (style.caps)
+            node.append_attribute("caps") = true;
+        if (style.smallCaps)
+            node.append_attribute("smallCaps") = true;
+        if (style.baseline != TextBaseline::Normal)
+            node.append_attribute("baseline") = static_cast<unsigned>(style.baseline);
+        if (style.spacing)
+            node.append_attribute("spacing") = style.spacing;
+        if (style.highlight)
+            node.append_attribute("highlight") =
+                static_cast<unsigned long long>(style.highlight);
+        if (semantic && direct)
+            node.append_attribute("direct") = direct;
+        if (!characterStyle.empty())
+            node.append_attribute("cstyle") = characterStyle.c_str();
+    };
     const ParagraphWriter writeParagraph = [&](pugi::xml_node parent, const Paragraph &p) {
         auto paragraph = parent.append_child("p");
         paragraph.append_attribute("id") = static_cast<unsigned long long>(p.id);
@@ -754,45 +836,7 @@ std::string serializeNative(const Document &document) {
             paragraph.append_attribute("row") = static_cast<unsigned long long>(p.cell->row);
             paragraph.append_attribute("column") = static_cast<unsigned long long>(p.cell->column);
         }
-        paragraph.append_attribute("align") = static_cast<int>(p.alignment);
-        paragraph.append_attribute("after") = p.spaceAfter;
-        if (p.list != ListKind::None)
-            paragraph.append_attribute("list") = static_cast<int>(p.list);
-        if (semantic) {
-            if (p.style != "Normal")
-                paragraph.append_attribute("style") = p.style.c_str();
-            if (p.direct)
-                paragraph.append_attribute("direct") = p.direct;
-        } else if (const auto preset = presetFor(p.style);
-                   preset && *preset != ParagraphPreset::Normal)
-            paragraph.append_attribute("preset") = static_cast<int>(*preset);
-        if (p.indentLeft)
-            paragraph.append_attribute("indent") = p.indentLeft;
-        if (p.indentFirstLine)
-            paragraph.append_attribute("firstLine") = p.indentFirstLine;
-        if (!p.tabs.empty())
-            paragraph.append_attribute("tabs") = writeTabs(p.tabs).c_str();
-        if (p.indentRight)
-            paragraph.append_attribute("rightIndent") = p.indentRight;
-        if (p.spaceBefore)
-            paragraph.append_attribute("before") = p.spaceBefore;
-        if (p.lineSpacing != 1.15)
-            paragraph.append_attribute("line") = p.lineSpacing;
-        writeLineHeight(paragraph, p.lineHeight);
-        if (p.pageBreakBefore)
-            paragraph.append_attribute("break") = true;
-        if (p.keepWithNext)
-            paragraph.append_attribute("keepNext") = true;
-        if (p.keepLines)
-            paragraph.append_attribute("keepLines") = true;
-        if (p.widowControl)
-            paragraph.append_attribute("widow") = true;
-        if (p.contextualSpacing)
-            paragraph.append_attribute("contextual") = true;
-        if (p.listId)
-            paragraph.append_attribute("listId") = static_cast<unsigned long long>(p.listId);
-        if (p.listLevel)
-            paragraph.append_attribute("level") = static_cast<unsigned>(p.listLevel);
+        writeFormat(paragraph, p, p.style, p.direct);
         if (const auto &end = p.sectionBreak) {
             paragraph.append_attribute("section") = end->continuous ? "continuous" : "page";
             paragraph.append_attribute("sectionWidth") = end->page.width;
@@ -808,7 +852,19 @@ std::string serializeNative(const Document &document) {
             paragraph.append_attribute("sectionGap") = end->page.columnGap;
             writePageNumbers(paragraph, end->page, "section", showsBands(document, *end), formattedBands);
         }
+        // The formatting before a tracked change: the paragraph's first, and each run's
+        // right before the run.
+        if (const auto &was = p.formatChange) {
+            auto node = paragraph.append_child("formatWas");
+            node.append_attribute("revision") = static_cast<unsigned long long>(was->revision);
+            writeFormat(node, was->format, was->style, was->direct);
+        }
         for (const auto &r : p.runs) {
+            if (const auto &was = r.formatChange) {
+                auto node = paragraph.append_child("textWas");
+                node.append_attribute("revision") = static_cast<unsigned long long>(was->revision);
+                writeCharacter(node, was->style, was->direct, was->characterStyle);
+            }
             const auto *image = r.image();
             auto run = paragraph.append_child(image ? "image" : r.note() ? "note" : r.equation() ? "equation" : "r");
             if (const auto *equation = r.equation()) {
@@ -843,35 +899,7 @@ std::string serializeNative(const Document &document) {
                     run.append_attribute("locked") = f->locked;
                 }
             }
-            run.append_attribute("family") = r.style.family.c_str();
-            writeThemeFont(run, r.style.themeFont, r.style.family);
-            run.append_attribute("size") = r.style.size;
-            run.append_attribute("bold") = r.style.bold;
-            run.append_attribute("italic") = r.style.italic;
-            run.append_attribute("underline") = r.style.underline;
-            if (r.style.underline && r.style.underlineStyle != UnderlineStyle::Single)
-                run.append_attribute("underlineStyle") =
-                    underlineStyleNames[static_cast<int>(r.style.underlineStyle)];
-            run.append_attribute("color") = static_cast<unsigned long long>(r.style.color);
-            if (activeTheme(r.style.theme, r.style.color))
-                run.append_attribute("theme") = themeColorText(r.style.theme).c_str();
-            if (r.style.strike)
-                run.append_attribute("strike") = true;
-            if (r.style.caps)
-                run.append_attribute("caps") = true;
-            if (r.style.smallCaps)
-                run.append_attribute("smallCaps") = true;
-            if (r.style.baseline != TextBaseline::Normal)
-                run.append_attribute("baseline") = static_cast<unsigned>(r.style.baseline);
-            if (r.style.spacing)
-                run.append_attribute("spacing") = r.style.spacing;
-            if (r.style.highlight)
-                run.append_attribute("highlight") =
-                    static_cast<unsigned long long>(r.style.highlight);
-            if (semantic && r.direct)
-                run.append_attribute("direct") = r.direct;
-            if (!r.characterStyle.empty())
-                run.append_attribute("cstyle") = r.characterStyle.c_str();
+            writeCharacter(run, r.style, r.direct, r.characterStyle);
             if (!r.link.empty())
                 run.append_attribute("link") = r.link.c_str();
             if (r.inserted)
@@ -1139,7 +1167,8 @@ Document parseNative(const std::string &input) {
          version != "11" && version != "12" && version != "13" && version != "14" &&
          version != "15" && version != "16" && version != "17" && version != "18" &&
          version != "19" && version != "20" && version != "21" && version != "22" && version != "23" &&
-         version != "24" && version != "25" && version != "26" && version != "27" && version != "28" && version != "29"))
+         version != "24" && version != "25" && version != "26" && version != "27" && version != "28" && version != "29" &&
+         version != "30"))
         throw std::runtime_error("Unsupported native document version");
     // WFG7 is WFG6 plus character styles; WFG8 adds headers and footers.
     // WFG9 adds DOCX package parts kept from an imported file.
@@ -1149,7 +1178,9 @@ Document parseNative(const std::string &input) {
     // WFG27 adds exact and minimum line heights.
     // WFG28 adds formatted headers and footers.
     // WFG29 adds tables inside table cells.
-    const bool v29 = version == "29";
+    // WFG30 adds tracked formatting changes.
+    const bool v30 = version == "30";
+    const bool v29 = version == "29" || v30;
     const bool v28 = version == "28" || v29;
     const bool v27 = version == "27" || v28;
     const bool v26 = version == "26" || v27;
@@ -1249,6 +1280,71 @@ Document parseNative(const std::string &input) {
         document.page.columns = static_cast<std::size_t>(columns);
         document.page.columnGap = number(root, "columnGap", 36, 0, 144);
     }
+    const auto readFormat = [&](pugi::xml_node p, Paragraph &paragraph) {
+        auto alignment = number(p, "align", 0, 0, v11 ? 3 : 2);
+        if (std::floor(alignment) != alignment)
+            throw std::runtime_error("Invalid alignment");
+        paragraph.alignment = static_cast<Alignment>(static_cast<int>(alignment));
+        paragraph.spaceAfter = number(p, "after", 8, 0, 200);
+        const auto list = number(p, "list", 0, 0, 2), preset = number(p, "preset", 0, 0, 3);
+        if (std::floor(list) != list || std::floor(preset) != preset)
+            throw std::runtime_error("Invalid paragraph enum");
+        paragraph.list = static_cast<ListKind>(static_cast<int>(list));
+        if (v6) {
+            if (p.attribute("style"))
+                paragraph.style = p.attribute("style").value();
+            if (p.attribute("direct"))
+                paragraph.direct = mask(p, v18 ? AllParagraphFields : v16 ? 0x3ff : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
+        } else
+            paragraph.style = presetStyleId(static_cast<ParagraphPreset>(static_cast<int>(preset)));
+        if (p.attribute("tabs"))
+            paragraph.tabs = readTabs(p);
+        paragraph.indentLeft = number(p, "indent", 0, 0, 360);
+        paragraph.indentFirstLine = number(p, "firstLine", 0, -360, 360);
+        paragraph.indentRight = number(p, "rightIndent", 0, 0, 360);
+        paragraph.spaceBefore = number(p, "before", 0, 0, 200);
+        paragraph.lineSpacing = number(p, "line", 1.15, 1, 3);
+        paragraph.lineHeight = readLineHeight(p).value_or(LineHeight{});
+        paragraph.pageBreakBefore = boolean(p, "break");
+        paragraph.keepWithNext = boolean(p, "keepNext");
+        paragraph.keepLines = boolean(p, "keepLines");
+        paragraph.widowControl = boolean(p, "widow");
+        paragraph.contextualSpacing = boolean(p, "contextual");
+        if (p.attribute("listId"))
+            paragraph.listId = identifier(p, "listId");
+        const auto level = number(p, "level", 0, 0, listLevels - 1);
+        if (std::floor(level) != level)
+            throw std::runtime_error("Invalid list level");
+        paragraph.listLevel = static_cast<std::uint8_t>(level);
+    };
+    const auto readCharacter = [&](pugi::xml_node r, CharacterStyle &style) {
+        style.family = r.attribute("family").as_string("Arial");
+        if (style.family.size() > 256)
+            throw std::runtime_error("Font family too long");
+        style.themeFont = readThemeFont(r, style.family);
+        style.size = number(r, "size", 12, 1, 200);
+        if (auto baseline = whole<unsigned>(r, "baseline", 2))
+            style.baseline = static_cast<TextBaseline>(*baseline);
+        style.spacing = number(r, "spacing", 0, -1584, 1584);
+        style.bold = boolean(r, "bold");
+        style.italic = boolean(r, "italic");
+        style.underline = boolean(r, "underline");
+        if (const auto drawn = underlineStyleAttribute(r)) {
+            if (!style.underline)
+                throw std::runtime_error("An underline style needs an underline");
+            style.underlineStyle = *drawn;
+        }
+        style.strike = boolean(r, "strike");
+        style.caps = boolean(r, "caps");
+        style.smallCaps = boolean(r, "smallCaps");
+        style.highlight =
+            static_cast<std::uint32_t>(number(r, "highlight", 0, 0, 4294967295.0));
+        style.color =
+            static_cast<std::uint32_t>(number(r, "color", 0xff202631, 0, 4294967295.0));
+        if (r.attribute("theme"))
+            style.theme =
+                parseThemeColorText(r.attribute("theme").value(), style.color);
+    };
     const auto readParagraph = [&](pugi::xml_node p) {
         if (version == "1")
             attributes(p,
@@ -1299,41 +1395,7 @@ Document parseNative(const std::string &input) {
         if (p.attribute("table") || p.attribute("row") || p.attribute("column"))
             paragraph.cell =
                 TableCell{identifier(p, "table"), index(p, "row", true), index(p, "column", true)};
-        auto alignment = number(p, "align", 0, 0, v11 ? 3 : 2);
-        if (std::floor(alignment) != alignment)
-            throw std::runtime_error("Invalid alignment");
-        paragraph.alignment = static_cast<Alignment>(static_cast<int>(alignment));
-        paragraph.spaceAfter = number(p, "after", 8, 0, 200);
-        const auto list = number(p, "list", 0, 0, 2), preset = number(p, "preset", 0, 0, 3);
-        if (std::floor(list) != list || std::floor(preset) != preset)
-            throw std::runtime_error("Invalid paragraph enum");
-        paragraph.list = static_cast<ListKind>(static_cast<int>(list));
-        if (v6) {
-            if (p.attribute("style"))
-                paragraph.style = p.attribute("style").value();
-            if (p.attribute("direct"))
-                paragraph.direct = mask(p, v18 ? AllParagraphFields : v16 ? 0x3ff : v15 ? 0x1ff : v14 ? 0x7f : 0x3f);
-        } else
-            paragraph.style = presetStyleId(static_cast<ParagraphPreset>(static_cast<int>(preset)));
-        if (p.attribute("tabs"))
-            paragraph.tabs = readTabs(p);
-        paragraph.indentLeft = number(p, "indent", 0, 0, 360);
-        paragraph.indentFirstLine = number(p, "firstLine", 0, -360, 360);
-        paragraph.indentRight = number(p, "rightIndent", 0, 0, 360);
-        paragraph.spaceBefore = number(p, "before", 0, 0, 200);
-        paragraph.lineSpacing = number(p, "line", 1.15, 1, 3);
-        paragraph.lineHeight = readLineHeight(p).value_or(LineHeight{});
-        paragraph.pageBreakBefore = boolean(p, "break");
-        paragraph.keepWithNext = boolean(p, "keepNext");
-        paragraph.keepLines = boolean(p, "keepLines");
-        paragraph.widowControl = boolean(p, "widow");
-        paragraph.contextualSpacing = boolean(p, "contextual");
-        if (p.attribute("listId"))
-            paragraph.listId = identifier(p, "listId");
-        const auto level = number(p, "level", 0, 0, listLevels - 1);
-        if (std::floor(level) != level)
-            throw std::runtime_error("Invalid list level");
-        paragraph.listLevel = static_cast<std::uint8_t>(level);
+        readFormat(p, paragraph);
         if (p.attribute("section")) {
             const std::string_view kind = p.attribute("section").value();
             if (kind != "page" && kind != "continuous")
@@ -1363,9 +1425,38 @@ Document parseNative(const std::string &input) {
             paragraph.sectionBreak = end;
         }
         paragraph.runs.clear();
+        std::optional<CharacterChange> textWas; // of the next run
         for (auto r : p.children()) {
             if (indentation(r))
                 continue;
+            if (v30 && std::string_view(r.name()) == "formatWas") {
+                attributes(r, {"revision", "align", "after", "list", "style", "direct", "indent",
+                               "firstLine", "rightIndent", "before", "line", "break", "tabs",
+                               "keepNext", "keepLines", "widow", "contextual", "listId", "level",
+                               "lineRule", "lineHeight"});
+                if (r.first_child() || paragraph.formatChange || !paragraph.runs.empty() || textWas)
+                    throw std::runtime_error("Misplaced earlier paragraph format");
+                Paragraph was;
+                readFormat(r, was);
+                paragraph.formatChange =
+                    ParagraphChange{identifier(r, "revision"), static_cast<const ParagraphFormat &>(was),
+                                    was.style, was.direct};
+                continue;
+            }
+            if (v30 && std::string_view(r.name()) == "textWas") {
+                attributes(r, {"revision", "family", "size", "bold", "italic", "underline", "color",
+                               "strike", "highlight", "direct", "cstyle", "theme", "baseline",
+                               "spacing", "underlineStyle", "caps", "smallCaps", "themeFont"});
+                if (r.first_child() || textWas)
+                    throw std::runtime_error("Misplaced earlier text formatting");
+                textWas.emplace();
+                textWas->revision = identifier(r, "revision");
+                readCharacter(r, textWas->style);
+                if (r.attribute("direct"))
+                    textWas->direct = mask(r, AllCharacterFields);
+                textWas->characterStyle = r.attribute("cstyle").value();
+                continue;
+            }
             const bool image =
                 (version == "4" || version == "5" || v6) && std::string_view(r.name()) == "image";
             const bool note = v9 && std::string_view(r.name()) == "note";
@@ -1427,32 +1518,7 @@ Document parseNative(const std::string &input) {
             for (auto ch : run.text())
                 if (ch < 32 && ch != u'\t')
                     throw std::runtime_error("Invalid character in paragraph");
-            run.style.family = r.attribute("family").as_string("Arial");
-            if (run.style.family.size() > 256)
-                throw std::runtime_error("Font family too long");
-            run.style.themeFont = readThemeFont(r, run.style.family);
-            run.style.size = number(r, "size", 12, 1, 200);
-            if (auto baseline = whole<unsigned>(r, "baseline", 2))
-                run.style.baseline = static_cast<TextBaseline>(*baseline);
-            run.style.spacing = number(r, "spacing", 0, -1584, 1584);
-            run.style.bold = boolean(r, "bold");
-            run.style.italic = boolean(r, "italic");
-            run.style.underline = boolean(r, "underline");
-            if (const auto drawn = underlineStyleAttribute(r)) {
-                if (!run.style.underline)
-                    throw std::runtime_error("An underline style needs an underline");
-                run.style.underlineStyle = *drawn;
-            }
-            run.style.strike = boolean(r, "strike");
-            run.style.caps = boolean(r, "caps");
-            run.style.smallCaps = boolean(r, "smallCaps");
-            run.style.highlight =
-                static_cast<std::uint32_t>(number(r, "highlight", 0, 0, 4294967295.0));
-            run.style.color =
-                static_cast<std::uint32_t>(number(r, "color", 0xff202631, 0, 4294967295.0));
-            if (r.attribute("theme"))
-                run.style.theme =
-                    parseThemeColorText(r.attribute("theme").value(), run.style.color);
+            readCharacter(r, run.style);
             if (note)
                 run = Run::fromNote({identifier(r, "id"), boolean(r, "endnote")}, run.style);
             if (equation) {
@@ -1509,8 +1575,11 @@ Document parseNative(const std::string &input) {
                 if (run.characterStyle.empty())
                     throw std::runtime_error("Empty character style reference");
             }
+            run.formatChange = std::exchange(textWas, std::nullopt);
             paragraph.runs.push_back(std::move(run));
         }
+        if (textWas)
+            throw std::runtime_error("Misplaced earlier text formatting");
         if (paragraph.runs.empty())
             paragraph.runs.push_back({u"", {}});
         return paragraph;

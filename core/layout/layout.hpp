@@ -44,6 +44,7 @@ struct Line {
     // height and its text range are exact. Drawing, hit testing or a caret in it needs
     // LayoutEngine::restore first.
     bool released = false;
+    bool changed = false; // holds a tracked change, or its paragraph's format is one
     // The marker as shaped and its text; empty on lines that show none.
     const ShapedLine &marker() const;
     const std::u16string &markerText() const;

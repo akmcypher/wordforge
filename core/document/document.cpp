@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -208,12 +209,20 @@ void validateDocument(const Document &document, const Document *validated) {
     auto checkReferences = [&](const Paragraph &paragraph) {
         if (paragraph.listId && !listIds.contains(paragraph.listId))
             throw std::invalid_argument("Paragraph refers to a missing list");
+        if (const auto &was = paragraph.formatChange) {
+            if (was->format.listId && !listIds.contains(was->format.listId))
+                throw std::invalid_argument("Paragraph refers to a missing list");
+            if (!revisionIds.contains(was->revision))
+                throw std::invalid_argument("Tracked change without a revision");
+        }
         for (const auto &run : paragraph.runs) {
             if (const auto *image = run.image(); image && !document.images.contains(image->resourceId))
                 throw std::invalid_argument("Missing image resource");
             for (const auto mark : {run.inserted, run.deleted})
                 if (mark && !revisionIds.contains(mark))
                     throw std::invalid_argument("Tracked change without a revision");
+            if (run.formatChange && !revisionIds.contains(run.formatChange->revision))
+                throw std::invalid_argument("Tracked change without a revision");
             if (const auto *note = run.note())
                 if (!noteIds.contains(note->id) || !noteReferences.insert(note->id).second)
                     throw std::invalid_argument("Footnote reference without a unique footnote");
@@ -244,7 +253,25 @@ void validateDocument(const Document &document, const Document *validated) {
                              style->second.paragraph) &
              ~paragraph.direct))
             throw std::invalid_argument("Paragraph formatting disagrees with its style");
+        if (const auto &was = paragraph.formatChange) {
+            validateParagraphFormat(was->format);
+            if (paragraph.cell && was->format.pageBreakBefore)
+                throw std::invalid_argument("Page breaks inside table cells are not supported");
+            if ((was->direct & ~AllParagraphFields) ||
+                (differingFields(was->format, resolveStyle(document.styles, was->style).paragraph) &
+                 ~was->direct))
+                throw std::invalid_argument("Paragraph formatting disagrees with its style");
+        }
         for (const auto &run : paragraph.runs) {
+            if (const auto &was = run.formatChange) {
+                validateCharacterStyle(was->style);
+                if ((was->direct & ~AllCharacterFields) ||
+                    (differingFields(was->style,
+                                     inheritedCharacter(document.styles, style->second.character,
+                                                        was->characterStyle)) &
+                     ~was->direct))
+                    throw std::invalid_argument("Character formatting disagrees with its style");
+            }
             if ((run.direct & ~AllCharacterFields) ||
                 (differingFields(run.style,
                                  inheritedCharacter(document.styles, style->second.character,
@@ -696,7 +723,7 @@ void append(std::vector<Run> &runs, Run run) {
     if (!run.atom() && !runs.empty() && !runs.back().atom() && runs.back().style == run.style &&
         runs.back().direct == run.direct && runs.back().characterStyle == run.characterStyle &&
         runs.back().link == run.link && runs.back().inserted == run.inserted &&
-        runs.back().deleted == run.deleted)
+        runs.back().deleted == run.deleted && runs.back().formatChange == run.formatChange)
         runs.back().appendText(run.text());
     else
         runs.push_back(std::move(run));
@@ -718,6 +745,18 @@ std::pair<Position, Position> ordered(Selection selection) {
 }
 // Gives a paragraph a style and drops all its direct formatting; runs keep their
 // character styles.
+// The formatting before a tracked change follows the styles as the run's own does...
+void inheritPrevious(Run &run, const CharacterStyle &paragraphCharacter, const StyleSheet &sheet) {
+    if (auto &was = run.formatChange)
+        inheritFields(was->style, inheritedCharacter(sheet, paragraphCharacter, was->characterStyle),
+                      was->direct);
+}
+// ...or keeps its look under other styles, by setting what differs directly.
+void keepPrevious(Run &run, const CharacterStyle &paragraphCharacter, const StyleSheet &sheet) {
+    if (auto &was = run.formatChange)
+        was->direct |= differingFields(
+            was->style, inheritedCharacter(sheet, paragraphCharacter, was->characterStyle));
+}
 void setStyle(Paragraph &paragraph, const std::string &id, const ResolvedStyle &style,
               const StyleSheet &sheet) {
     const bool pageBreak = paragraph.pageBreakBefore;
@@ -728,6 +767,7 @@ void setStyle(Paragraph &paragraph, const std::string &id, const ResolvedStyle &
     for (auto &run : paragraph.runs) {
         run.style = inheritedCharacter(sheet, style.character, run.characterStyle);
         run.direct = 0;
+        inheritPrevious(run, style.character, sheet);
     }
 }
 Run styledRun(std::u16string text, const CharacterStyle &value, const CharacterStyle &inherited) {
@@ -1032,9 +1072,11 @@ void Editor::replaceRange(const std::u16string &input, Selection range, const Ru
     const auto inherited = resolveStyle(document.styles, prototype.style).character;
     // Text joining from another paragraph keeps its look under this paragraph's style.
     if (end.paragraph != start.paragraph)
-        for (auto &run : suffix)
+        for (auto &run : suffix) {
             run.direct |= differingFields(
                 run.style, inheritedCharacter(document.styles, inherited, run.characterStyle));
+            keepPrevious(run, inherited, document.styles);
+        }
     // Typed text joins a link only inside it, not at its start or end (as in Word).
     const auto typedLink =
         forcedLink_ ? *forcedLink_ : linkInside(document.paragraphs[start.paragraph], start.offset);
@@ -1169,6 +1211,10 @@ void Editor::format(const std::function<void(CharacterStyle &)> &change) {
         typingStyle = updated;
         return;
     }
+    if (recording() && !inTransaction_) {
+        transact([&](Editor &e) { e.format(change); });
+        return;
+    }
     checkpoint();
     typingStyle = updated;
     for (auto i = start.paragraph; i <= end.paragraph; ++i) {
@@ -1178,16 +1224,20 @@ void Editor::format(const std::function<void(CharacterStyle &)> &change) {
         auto runs = slice(p, 0, a), selected = slice(p, a, b),
              suffix = slice(p, b, p.text().size());
         for (auto &run : selected) {
-            const auto before = run.style;
+            const auto before = run;
             change(run.style);
-            run.direct |= differingFields(before, run.style);
+            run.direct |= differingFields(before.style, run.style);
+            noteFormat(run, before);
             append(runs, std::move(run));
         }
         for (auto &run : suffix)
             append(runs, std::move(run));
-        if (runs.empty())
+        if (runs.empty()) {
             runs.push_back(
                 styledRun(u"", updated, resolveStyle(document.styles, p.style).character));
+            runs.back().formatChange = p.runs.front().formatChange;
+            noteFormat(runs.back(), p.runs.front());
+        }
         p.runs = std::move(runs);
         p.revision = serial_ + 1;
     }
@@ -1212,13 +1262,19 @@ void Editor::formatParagraph(const std::function<void(ParagraphFormat &)> &chang
     }
     if (!changed)
         return;
+    if (recording() && !inTransaction_) {
+        transact([&](Editor &e) { e.formatParagraph(change); });
+        return;
+    }
     checkpoint();
     document.revision = ++serial_;
     for (auto i = first; i <= last; ++i) {
         auto &paragraph = document.paragraphs.edit(i);
+        const auto before = paragraph;
         paragraph.direct |=
             differingFields(static_cast<const ParagraphFormat &>(paragraph), updated[i - first]);
         static_cast<ParagraphFormat &>(paragraph) = updated[i - first];
+        noteFormat(paragraph, before);
         paragraph.revision = serial_;
     }
 }
@@ -1229,11 +1285,18 @@ void Editor::applyStyle(const std::string &id) {
     validate(selection);
     const auto style = resolveStyle(document.styles, id);
     const auto [first, last] = selectedParagraphs(selection);
+    if (recording() && !inTransaction_) {
+        transact([&](Editor &e) { e.applyStyle(id); });
+        return;
+    }
     checkpoint();
     document.revision = ++serial_;
     for (auto i = first; i <= last; ++i) {
-        setStyle(document.paragraphs.edit(i), id, style, document.styles);
-        document.paragraphs.edit(i).revision = serial_;
+        auto &paragraph = document.paragraphs.edit(i);
+        const auto before = paragraph;
+        setStyle(paragraph, id, style, document.styles);
+        noteFormat(paragraph, before);
+        paragraph.revision = serial_;
     }
     typingStyle = style.character;
 }
@@ -1246,6 +1309,10 @@ void Editor::clearCharacterFormatting() {
         typingStyle = caretStyle.character;
         return;
     }
+    if (recording() && !inTransaction_) {
+        transact([](Editor &e) { e.clearCharacterFormatting(); });
+        return;
+    }
     checkpoint();
     for (auto i = start.paragraph; i <= end.paragraph; ++i) {
         auto &p = document.paragraphs.edit(i);
@@ -1254,9 +1321,11 @@ void Editor::clearCharacterFormatting() {
                    b = i == end.paragraph ? end.offset : p.text().size();
         auto runs = slice(p, 0, a);
         for (auto &run : slice(p, a, b)) {
+            const auto before = run;
             run.style = inherited;
             run.direct = 0;
             run.characterStyle.clear();
+            noteFormat(run, before);
             append(runs, std::move(run));
         }
         for (auto &run : slice(p, b, p.text().size()))
@@ -1280,11 +1349,16 @@ void Editor::restyle() {
                     .first;
         const auto before = paragraph;
         inheritFields(paragraph, found->second.paragraph, paragraph.direct);
-        for (auto &run : paragraph.runs)
+        if (auto &was = paragraph.formatChange)
+            inheritFields(was->format, resolveStyle(document.styles, was->style).paragraph,
+                          was->direct);
+        for (auto &run : paragraph.runs) {
             inheritFields(
                 run.style,
                 inheritedCharacter(document.styles, found->second.character, run.characterStyle),
                           run.direct);
+            inheritPrevious(run, found->second.character, document.styles);
+        }
         if (paragraph != before) {
             paragraph.revision = serial_ + 1;
             document.paragraphs.edit(index) = std::move(paragraph);
@@ -1329,15 +1403,19 @@ std::string Editor::createStyleFromSelection(const std::string &name) {
     const auto resolved = resolveStyle(document.styles, style.id);
     const auto [first, last] = selectedParagraphs(selection);
     for (auto i = first; i <= last; ++i) {
+        const auto before = document.paragraphs[i];
         // Same appearance; only what differs from the new style stays direct.
         auto &paragraph = document.paragraphs.edit(i);
         paragraph.style = style.id;
         paragraph.direct =
             differingFields(static_cast<const ParagraphFormat &>(paragraph), resolved.paragraph);
-        for (auto &run : paragraph.runs)
+        for (auto &run : paragraph.runs) {
             run.direct =
                 differingFields(run.style, inheritedCharacter(document.styles, resolved.character,
                                                               run.characterStyle));
+            keepPrevious(run, resolved.character, document.styles);
+        }
+        noteFormat(paragraph, before);
         paragraph.revision = serial_ + 1;
     }
     document.revision = ++serial_;
@@ -1378,11 +1456,14 @@ void Editor::deleteStyle(const std::string &id) {
         checkpoint();
         document.styles = std::move(styles);
         document.paragraphs.editEach([&](Paragraph &paragraph) {
-            for (auto &run : paragraph.runs)
+            for (auto &run : paragraph.runs) {
                 if (run.characterStyle == id) {
                     run.characterStyle = removed.basedOn;
                     paragraph.revision = serial_ + 1;
                 }
+                if (run.formatChange && run.formatChange->characterStyle == id)
+                    run.formatChange->characterStyle = removed.basedOn;
+            }
         });
         restyle();
         typingStyle = document.styleAt(selection.focus);
@@ -1411,6 +1492,8 @@ void Editor::deleteStyle(const std::string &id) {
     document.paragraphs.editEach([&](Paragraph &paragraph) {
         if (paragraph.style == id)
             paragraph.style = replacement;
+        if (paragraph.formatChange && paragraph.formatChange->style == id)
+            paragraph.formatChange->style = replacement;
     });
     restyle();
     typingStyle = document.styleAt(selection.focus);
@@ -1427,6 +1510,10 @@ void Editor::applyCharacterStyle(const std::string &id) {
         typingStyle = inheritedCharacter(document.styles, caret.character, id);
         return;
     }
+    if (recording() && !inTransaction_) {
+        transact([&](Editor &e) { e.applyCharacterStyle(id); });
+        return;
+    }
     checkpoint();
     for (auto i = start.paragraph; i <= end.paragraph; ++i) {
         auto &p = document.paragraphs.edit(i);
@@ -1435,9 +1522,11 @@ void Editor::applyCharacterStyle(const std::string &id) {
                    b = i == end.paragraph ? end.offset : p.text().size();
         auto runs = slice(p, 0, a);
         for (auto &run : slice(p, a, b)) {
+            const auto before = run;
             run.characterStyle = id;
             run.style = inheritedCharacter(document.styles, paragraphCharacter, id);
             run.direct = 0;
+            noteFormat(run, before);
             append(runs, std::move(run));
         }
         for (auto &run : slice(p, b, p.text().size()))
@@ -1480,8 +1569,10 @@ std::string Editor::createCharacterStyleFromSelection(const std::string &name) {
         auto runs = slice(p, 0, a);
         for (auto &run : slice(p, a, b)) {
             // Same appearance; only what differs from the new style stays direct.
+            const auto before = run;
             run.characterStyle = style.id;
             run.direct = differingFields(run.style, inherited);
+            noteFormat(run, before);
             append(runs, std::move(run));
         }
         for (auto &run : slice(p, b, p.text().size()))
@@ -1515,6 +1606,7 @@ void Editor::insertParagraphBreak() {
         const auto resolved = resolveStyle(document.styles, next);
         auto &created = document.paragraphs.edit(selection.focus.paragraph);
         setStyle(created, next, resolved, document.styles);
+        created.formatChange.reset(); // a new paragraph has no earlier format
         created.revision = document.revision;
         typingStyle = resolved.character;
     }
@@ -1522,6 +1614,7 @@ void Editor::insertParagraphBreak() {
 void Editor::insertPageBreak() {
     auto command = [](Editor &editor) {
         editor.replace(u"\n");
+        Untracked guard(editor); // as the paragraph break is
         editor.formatParagraph([](auto &paragraph) { paragraph.pageBreakBefore = true; });
     };
     if (inTransaction_)
@@ -1593,6 +1686,7 @@ std::vector<Paragraph> Editor::copySelection() const {
                                i == end.paragraph ? end.offset : source.text().size()))
             if (!run.atom() && !run.deleted) {
                 run.inserted = 0;
+                run.formatChange.reset();
                 p.runs.push_back(std::move(run));
             }
         if (p.runs.empty())
@@ -1615,6 +1709,11 @@ void Editor::insertFragment(const std::vector<Paragraph> &fragment) {
         for (std::size_t i = 0; i < fragment.size(); ++i) {
             if (i)
                 e.replace(u"\n");
+            std::optional<Untracked> guard; // a new paragraph has no earlier format
+            if (i) {
+                guard.emplace(e);
+                e.document.paragraphs.edit(e.selection.focus.paragraph).formatChange.reset();
+            }
             // A style this document lacks (pasted from elsewhere) arrives as direct formatting.
             if (i || targetEmpty)
                 e.applyStyle(e.document.styles.find(fragment[i].style) ? fragment[i].style
@@ -1627,6 +1726,7 @@ void Editor::insertFragment(const std::vector<Paragraph> &fragment) {
                     if (format.listId && !e.document.list(format.listId))
                         format.listId = 0;
                 });
+            guard.reset();
             for (const auto &run : fragment[i].runs) {
                 if (run.atom() || run.text().empty())
                     continue;
@@ -1645,16 +1745,20 @@ void Editor::insertFragment(const std::vector<Paragraph> &fragment) {
 }
 // Tracked changes.
 namespace {
-struct Raise {
-    bool &flag;
-    bool saved;
-    explicit Raise(bool &value) : flag(value), saved(value) {
-        flag = true;
-    }
-    ~Raise() {
-        flag = saved;
-    }
-};
+std::uint64_t formatRevision(const Run &run) {
+    return run.formatChange ? run.formatChange->revision : 0;
+}
+// Whether the formatting of the paragraph itself changed. An empty paragraph's text
+// formatting is its mark's, so it belongs to the paragraph.
+bool paragraphChanged(const Paragraph &paragraph) {
+    return paragraph.formatChange || (paragraph.runs.size() == 1 && paragraph.runs[0].formatChange &&
+                                      paragraph.runs[0].text().empty());
+}
+// Whether the range [start, end] takes in all of paragraph `index`, or its end mark.
+bool coversMark(const Paragraph &paragraph, std::size_t index, Position start, Position end) {
+    return index < end.paragraph ||
+           (start <= Position{index, 0} && end.offset == paragraph.text().size());
+}
 // Runs of text with the same tracked change, as [begin, end) offsets in one paragraph.
 std::vector<std::pair<std::size_t, std::size_t>> changeSpans(const Paragraph &paragraph) {
     std::vector<std::pair<std::size_t, std::size_t>> spans;
@@ -1662,9 +1766,10 @@ std::vector<std::pair<std::size_t, std::size_t>> changeSpans(const Paragraph &pa
     std::size_t offset = 0;
     for (const auto &run : paragraph.runs) {
         const auto size = run.text().size();
-        if (run.tracked()) {
+        if (size && (run.tracked() || run.formatChange)) {
             if (previous && !spans.empty() && spans.back().second == offset &&
-                previous->inserted == run.inserted && previous->deleted == run.deleted)
+                previous->inserted == run.inserted && previous->deleted == run.deleted &&
+                formatRevision(*previous) == formatRevision(run))
                 spans.back().second += size;
             else
                 spans.emplace_back(offset, offset + size);
@@ -1680,6 +1785,101 @@ const Revision *Document::findRevision(std::uint64_t id) const {
         if (revision.id == id)
             return &revision;
     return nullptr;
+}
+namespace {
+// Lists what differs, as "Bold, 20 pt".
+struct Listing {
+    std::string text;
+    void add(const std::string &item) {
+        text += (text.empty() ? "" : ", ") + item;
+    }
+    void toggle(const std::string &name, bool on) {
+        add(on ? name : "Not " + std::string(1, static_cast<char>(name[0] + ('a' - 'A'))) + name.substr(1));
+    }
+    static std::string points(double value) {
+        char number[32];
+        std::snprintf(number, sizeof number, "%.4g pt", value);
+        return number;
+    }
+};
+} // namespace
+std::string describeFormatChange(const Run &run) {
+    if (!run.formatChange)
+        return {};
+    const auto &was = run.formatChange->style;
+    const auto &now = run.style;
+    Listing list;
+    if (run.characterStyle != run.formatChange->characterStyle)
+        list.add(run.characterStyle.empty() ? "No character style" : "Style: " + run.characterStyle);
+    const auto fields = differingFields(now, was);
+    if (fields & FamilyField)
+        list.add(now.family);
+    if (fields & SizeField)
+        list.add(Listing::points(now.size));
+    if (fields & BoldField)
+        list.toggle("Bold", now.bold);
+    if (fields & ItalicField)
+        list.toggle("Italic", now.italic);
+    if (fields & UnderlineField)
+        list.toggle("Underlined", now.underline);
+    if (fields & StrikeField)
+        list.toggle("Struck through", now.strike);
+    if (fields & CapsField)
+        list.add(now.caps ? "All caps" : now.smallCaps ? "Small caps" : "Not capitals");
+    if (fields & ColorField)
+        list.add("Font colour");
+    if (fields & HighlightField)
+        list.toggle("Highlighted", now.highlight != 0);
+    if (fields & BaselineField)
+        list.add(now.baseline == TextBaseline::Superscript ? "Superscript"
+                 : now.baseline == TextBaseline::Subscript ? "Subscript"
+                                                           : "On the baseline");
+    if (fields & SpacingField)
+        list.add("Character spacing");
+    return list.text.empty() ? "Formatting" : list.text;
+}
+std::string describeFormatChange(const Document &document, const Paragraph &paragraph) {
+    if (!paragraph.formatChange)
+        return paragraphChanged(paragraph) ? describeFormatChange(paragraph.runs[0]) : std::string();
+    const auto &was = *paragraph.formatChange;
+    const auto &now = static_cast<const ParagraphFormat &>(paragraph);
+    Listing list;
+    auto fields = differingFields(now, was.format);
+    if (paragraph.style != was.style) {
+        const auto *style = document.styles.find(paragraph.style);
+        list.add("Style: " + (style ? style->name : paragraph.style));
+        fields &= paragraph.direct | was.direct; // the rest comes with the style
+    }
+    if (fields & AlignmentField) {
+        static const char *names[] = {"Aligned left", "Centred", "Aligned right", "Justified"};
+        list.add(names[static_cast<int>(now.alignment)]);
+    }
+    if ((fields & ListField) || now.listId != was.format.listId ||
+        now.listLevel != was.format.listLevel)
+        list.add(now.list == ListKind::None     ? "Not a list"
+                 : now.list == ListKind::Bullet ? "Bulleted"
+                                                : "Numbered");
+    if (fields & IndentField)
+        list.add("Indents");
+    if (fields & SpaceBeforeField)
+        list.add("Space before: " + Listing::points(now.spaceBefore));
+    if (fields & SpaceAfterField)
+        list.add("Space after: " + Listing::points(now.spaceAfter));
+    if (fields & LineSpacingField)
+        list.add("Line spacing");
+    if (fields & TabsField)
+        list.add("Tab stops");
+    if (now.pageBreakBefore != was.format.pageBreakBefore)
+        list.toggle("Page break before", now.pageBreakBefore);
+    if (fields & KeepWithNextField)
+        list.toggle("Kept with next", now.keepWithNext);
+    if (fields & KeepLinesField)
+        list.toggle("Lines kept together", now.keepLines);
+    if (fields & WidowControlField)
+        list.toggle("Widow control", now.widowControl);
+    if (fields & ContextualSpacingField)
+        list.toggle("No space between paragraphs of this style", now.contextualSpacing);
+    return list.text.empty() ? "Paragraph format" : list.text;
 }
 CharacterStyle shownStyle(const Run &run) {
     auto style = run.style;
@@ -1712,6 +1912,49 @@ std::uint64_t Editor::currentRevision() {
     document.revisions.push_back({id, reviewer, reviewDate});
     return id;
 }
+void Editor::noteFormat(Run &now, const Run &before) {
+    if (!recording())
+        return;
+    if (!differingFields(now.style, before.style) && now.characterStyle == before.characterStyle)
+        return;
+    if (auto &was = now.formatChange) {
+        // Back to what it was before the change: nothing is left to review.
+        if (!differingFields(now.style, was->style) && now.characterStyle == was->characterStyle) {
+            now.direct = was->direct;
+            was.reset();
+        } else
+            was->revision = currentRevision(); // whoever changed it last, as in Word
+    } else
+        now.formatChange =
+            CharacterChange{currentRevision(), before.style, before.direct, before.characterStyle};
+}
+void Editor::noteFormat(Paragraph &now, const Paragraph &before) {
+    if (!recording())
+        return;
+    const auto &format = static_cast<const ParagraphFormat &>(now);
+    if (format != static_cast<const ParagraphFormat &>(before) || now.style != before.style) {
+        if (auto &was = now.formatChange) {
+            if (format == was->format && now.style == was->style) {
+                now.direct = was->direct;
+                was.reset();
+            } else
+                was->revision = currentRevision();
+        } else
+            now.formatChange = ParagraphChange{
+                currentRevision(), static_cast<const ParagraphFormat &>(before), before.style,
+                before.direct};
+    }
+    // A new style also changes its text; only what the text had of its own is recorded there.
+    if (now.style == before.style || now.runs.size() != before.runs.size())
+        return;
+    const auto inherited = resolveStyle(document.styles, now.style).character;
+    for (std::size_t i = 0; i < now.runs.size(); ++i) {
+        auto own = before.runs[i];
+        inheritFields(own.style,
+                      inheritedCharacter(document.styles, inherited, own.characterStyle), own.direct);
+        noteFormat(now.runs[i], own);
+    }
+}
 void Editor::markRuns(std::size_t index, std::size_t from, std::size_t to,
                       const std::function<void(Run &)> &change) {
     if (from >= to)
@@ -1729,7 +1972,7 @@ void Editor::markRuns(std::size_t index, std::size_t from, std::size_t to,
 }
 std::size_t Editor::resolveRange(Position start, Position end,
                                  const std::function<bool(Run &)> &decide) {
-    Raise guard(untracked_);
+    Untracked guard(*this);
     std::size_t droppedAtEnd = 0;
     for (auto i = end.paragraph + 1; i-- > start.paragraph;) {
         auto &paragraph = document.paragraphs.edit(i);
@@ -1785,7 +2028,7 @@ Position Editor::trackedDelete(Position start, Position end) {
     return {end.paragraph, end.offset - dropped};
 }
 void Editor::trackedReplace(const std::u16string &input, Selection range) {
-    Raise guard(untracked_);
+    Untracked guard(*this);
     validate(range);
     const auto [start, end] = ordered(range);
     const auto caret = start == end ? start : trackedDelete(start, end);
@@ -1801,7 +2044,7 @@ void Editor::trackedReplace(const std::u16string &input, Selection range) {
                  [id](Run &run) { run.inserted = id; });
 }
 void Editor::trackedErase(bool backward) {
-    Raise guard(untracked_);
+    Untracked guard(*this);
     auto [start, end] = ordered(selection);
     if (start != end) {
         trackedDelete(start, end);
@@ -1839,21 +2082,29 @@ std::optional<Selection> Editor::changeAtCaret() const {
     for (const auto &[begin, end] : changeSpans(document.paragraphs[caret.paragraph]))
         if (begin <= caret.offset && caret.offset <= end)
             return Selection{{caret.paragraph, begin}, {caret.paragraph, end}};
+    if (paragraphChanged(document.paragraphs[caret.paragraph]))
+        return Selection{{caret.paragraph, 0},
+                         {caret.paragraph, document.paragraphs[caret.paragraph].text().size()}};
     return {};
 }
 bool Editor::selectionHasChanges() const {
     const auto [start, end] = ordered(selection);
     if (start == end)
         return changeAtCaret().has_value();
-    for (auto i = start.paragraph; i <= end.paragraph; ++i)
-        for (const auto &[begin, finish] : changeSpans(document.paragraphs[i]))
+    for (auto i = start.paragraph; i <= end.paragraph; ++i) {
+        const auto &paragraph = document.paragraphs[i];
+        if (paragraphChanged(paragraph) && coversMark(paragraph, i, start, end))
+            return true;
+        for (const auto &[begin, finish] : changeSpans(paragraph))
             if ((i != start.paragraph || finish > start.offset) &&
                 (i != end.paragraph || begin < end.offset))
                 return true;
+    }
     return false;
 }
 bool Editor::resolveChanges(bool accept, bool all) {
     Position start, end;
+    bool text = true, marks = true; // changes in the text, and of the paragraphs' formats
     if (all) {
         end = {document.paragraphs.size() - 1, document.paragraphs.back().text().size()};
     } else if (selection.anchor != selection.focus) {
@@ -1861,19 +2112,64 @@ bool Editor::resolveChanges(bool accept, bool all) {
     } else if (const auto span = changeAtCaret()) {
         start = span->anchor;
         end = span->focus;
+        const auto spans = changeSpans(document.paragraphs[start.paragraph]);
+        const auto caret = selection.focus.offset;
+        text = std::any_of(spans.begin(), spans.end(), [&](const auto &change) {
+            return change.first <= caret && caret <= change.second;
+        });
+        marks = !text;
     } else
         return false;
     bool found = false;
     tracked([&](Editor &e) {
-        e.resolveRange(start, end, [&](Run &run) {
-            if (!run.tracked())
-                return false;
+        const auto settle = [&](Run &run) {
+            if (!accept) {
+                run.style = run.formatChange->style;
+                run.direct = run.formatChange->direct;
+                run.characterStyle = run.formatChange->characterStyle;
+            }
+            run.formatChange.reset();
             found = true;
-            if (accept ? run.deleted != 0 : run.inserted != 0)
-                return true;
-            run.inserted = run.deleted = 0;
-            return false;
-        });
+        };
+        // Formats first: they need the offsets the text's changes may move.
+        for (auto i = start.paragraph; marks && i <= end.paragraph; ++i) {
+            const auto &paragraph = std::as_const(e.document.paragraphs)[i];
+            if (!paragraphChanged(paragraph) || !coversMark(paragraph, i, start, end))
+                continue;
+            auto &edited = e.document.paragraphs.edit(i);
+            if (edited.runs.size() == 1 && edited.runs[0].text().empty() &&
+                edited.runs[0].formatChange)
+                settle(edited.runs[0]);
+            if (auto &was = edited.formatChange) {
+                if (!accept) {
+                    static_cast<ParagraphFormat &>(edited) = was->format;
+                    edited.style = was->style;
+                    edited.direct = was->direct;
+                    const auto inherited = resolveStyle(e.document.styles, edited.style).character;
+                    for (auto &run : edited.runs) {
+                        inheritFields(
+                            run.style,
+                            inheritedCharacter(e.document.styles, inherited, run.characterStyle),
+                            run.direct);
+                        inheritPrevious(run, inherited, e.document.styles);
+                    }
+                }
+                was.reset();
+                found = true;
+            }
+        }
+        if (text)
+            e.resolveRange(start, end, [&](Run &run) {
+                if (run.tracked()) {
+                    found = true;
+                    if (accept ? run.deleted != 0 : run.inserted != 0)
+                        return true;
+                    run.inserted = run.deleted = 0;
+                }
+                if (run.formatChange)
+                    settle(run);
+                return false;
+            });
         e.selection = {start, start};
     });
     return found;
@@ -1891,10 +2187,11 @@ void Editor::rejectAllChanges() {
     resolveChanges(false, true);
 }
 bool Editor::nextChange() {
-    const auto from = std::max(selection.anchor, selection.focus);
+    const auto [begun, from] = ordered(selection);
     std::optional<Selection> first;
-    for (std::size_t i = 0; i < document.paragraphs.size(); ++i)
-        for (const auto &[begin, end] : changeSpans(document.paragraphs[i])) {
+    for (std::size_t i = 0; i < document.paragraphs.size(); ++i) {
+        const auto &paragraph = document.paragraphs[i];
+        for (const auto &[begin, end] : changeSpans(paragraph)) {
             const Selection span{{i, begin}, {i, end}};
             if (!first)
                 first = span;
@@ -1903,6 +2200,18 @@ bool Editor::nextChange() {
                 return true;
             }
         }
+        if (!paragraphChanged(paragraph))
+            continue;
+        const Selection whole{{i, 0}, {i, paragraph.text().size()}};
+        if (!first)
+            first = whole;
+        // Not the one selected now.
+        if (i > from.paragraph ||
+            (i == from.paragraph && !(begun <= whole.anchor && from == whole.focus))) {
+            selection = whole;
+            return true;
+        }
+    }
     if (first)
         selection = *first;
     return first.has_value();

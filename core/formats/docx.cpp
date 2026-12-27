@@ -510,7 +510,8 @@ void runProperties(pugi::xml_node properties, CharacterStyle &style,
                 warn(warnings, "Some character options are kept but not shown: " +
                                    local(node.name()));
         } else if (!is(node, "rStyle") && !is(node, "szCs") && !is(node, "bCs") &&
-                   !is(node, "iCs") && !is(node, "lang") && !is(node, "noProof"))
+                   !is(node, "iCs") && !is(node, "lang") && !is(node, "noProof") &&
+                   (kept || !is(node, "rPrChange"))) // read with the run
             warn(warnings, "Some character options are not supported: " + local(node.name()));
     }
     for (auto [simple, complex] : {std::pair{"b", "bCs"}, std::pair{"i", "iCs"}}) {
@@ -706,7 +707,7 @@ void paragraphProperties(pugi::xml_node properties, Paragraph &paragraph,
                 warn(warnings, "Some paragraph options are kept but not shown: " +
                                    local(node.name()));
         } else if (!is(node, "pStyle") && !is(node, "numPr") && !is(node, "rPr") &&
-                   !is(node, "sectPr"))
+                   !is(node, "sectPr") && (kept || !is(node, "pPrChange"))) // read with the paragraph
             warn(warnings, "Some paragraph options are not supported: " + local(node.name()));
     }
 }
@@ -2205,130 +2206,159 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
         auto base = defaultRun;
         auto properties = child(node, "pPr");
         const auto markProperties = child(properties, "rPr");
-        if (child(properties, "pPrChange") || child(markProperties, "rPrChange") ||
-            child(markProperties, "ins") || child(markProperties, "del") ||
+        if (child(markProperties, "ins") || child(markProperties, "del") ||
             child(markProperties, "moveFrom") || child(markProperties, "moveTo"))
-            opaqueWarning("Paragraph formatting or paragraph-mark revisions are retained in the original DOCX.");
-        auto styleId = val(child(properties, "pStyle"));
-        if (styleId.empty())
-            styleId = defaultStyle;
-        std::set<std::string> seen;
-        // A table style's paragraph and text formatting for this cell: Word lets it override
-        // the default paragraph style, while other paragraph styles override it.
-        auto applyTableStyle = [&] {
-            if (cell)
-                for (auto node : cellStyle) {
-                    paragraphProperties(child(node, "pPr"), paragraph, warnings);
-                    runProperties(child(node, "rPr"), base, warnings, true);
+            opaqueWarning("Paragraph-mark revisions are retained in the original DOCX.");
+        // The format w:pPr gives a paragraph, and in `base` its text's.
+        const auto readFormat = [&](pugi::xml_node properties, Paragraph &paragraph,
+                                    CharacterStyle &base) {
+            auto styleId = val(child(properties, "pStyle"));
+            if (styleId.empty())
+                styleId = defaultStyle;
+            std::set<std::string> seen;
+            // A table style's paragraph and text formatting for this cell: Word lets it override
+            // the default paragraph style, while other paragraph styles override it.
+            auto applyTableStyle = [&] {
+                if (cell)
+                    for (auto node : cellStyle) {
+                        paragraphProperties(child(node, "pPr"), paragraph, warnings);
+                        runProperties(child(node, "rPr"), base, warnings, true);
+                    }
+            };
+            const bool tableStyleFirst = styleId != defaultStyle;
+            if (tableStyleFirst)
+                applyTableStyle();
+            applyStyle(styleId, paragraph, base, seen);
+            if (!tableStyleFirst)
+                applyTableStyle();
+            paragraph.style = styleId.empty() ? std::string("Normal") : importStyle(styleId);
+            paragraphProperties(properties, paragraph, warnings);
+            if (child(properties, "keepNext"))
+                paragraph.direct |= KeepWithNextField;
+            if (child(properties, "keepLines"))
+                paragraph.direct |= KeepLinesField;
+            if (child(properties, "widowControl"))
+                paragraph.direct |= WidowControlField;
+            if (child(properties, "contextualSpacing"))
+                paragraph.direct |= ContextualSpacingField;
+            if (cell) {
+                paragraph.cell = cell;
+                paragraph.pageBreakBefore = false; // not allowed inside a table
+            }
+            // Resolve numbering through the same base -> derived -> direct cascade as styles.
+            std::vector<pugi::xml_node> propertyChain{properties};
+            auto numberingStyle = styleId;
+            std::set<std::string> numberingSeen;
+            while (!numberingStyle.empty()) {
+                if (numberingSeen.size() >= 64 || !numberingSeen.insert(numberingStyle).second)
+                    throw std::runtime_error("Cyclic DOCX numbering style inheritance");
+                auto found = styleNodes.find(numberingStyle);
+                if (found == styleNodes.end())
+                    break;
+                propertyChain.push_back(child(found->second, "pPr"));
+                numberingStyle = val(child(found->second, "basedOn"));
+            }
+            std::string numberId, numberLevel;
+            bool hasNumbering = false;
+            for (auto item = propertyChain.rbegin(); item != propertyChain.rend(); ++item)
+                if (auto num = child(*item, "numPr")) {
+                    hasNumbering = true;
+                    if (child(num, "numId"))
+                        numberId = val(child(num, "numId"));
+                    if (child(num, "ilvl"))
+                        numberLevel = val(child(num, "ilvl"));
                 }
+            if (hasNumbering) {
+                const auto &id = numberId;
+                const auto &level = numberLevel;
+                const auto at = static_cast<std::size_t>(
+                    std::clamp(level.empty() ? 0 : std::atoi(level.c_str()), 0,
+                               static_cast<int>(listLevels) - 1));
+                paragraph.list = ListKind::None;
+                paragraph.listId = 0;
+                paragraph.listLevel = 0;
+                if (id != "0") {
+                    const auto found = numbering.find(id);
+                    if (found == numbering.end() || !found->second.defined[at])
+                        warn(warnings, "An unsupported list format was omitted.");
+                    else {
+                        const auto &list = found->second;
+                        auto &listId = numberingLists[id];
+                        if (!listId) {
+                            if (document.lists.size() >= 10000)
+                                throw std::runtime_error("Too many DOCX lists");
+                            listId = document.allocateId();
+                            document.lists.push_back({listId, list.levels});
+                        }
+                        paragraph.listId = listId;
+                        paragraph.listLevel = static_cast<std::uint8_t>(at);
+                        paragraph.list = list.levels[at].format == NumberFormat::Bullet
+                                             ? ListKind::Bullet
+                                             : ListKind::Decimal;
+                        for (const auto &note : list.approximated)
+                            if (note.starts_with("-:") || note.starts_with(std::to_string(at) + ":"))
+                                warn(warnings, "Some list options are approximated: " +
+                                                   note.substr(note.find(':') + 1));
+                    }
+                }
+                // Word: the paragraph's own indent, else its list level's, else its style's.
+                if (paragraph.list != ListKind::None && !child(properties, "ind")) {
+                    const auto &levels = levelIndents[id];
+                        if (auto found = levels.find(level.empty() ? "0" : level);
+                            found != levels.end())
+                        readIndent(found->second, paragraph, warnings);
+                }
+            }
+            if (paragraph.list != ListKind::None) {
+                // Word puts the number at left + firstLine and the text at left; Wordforge puts
+                // the number at indentLeft + indentFirstLine and the text 18 pt after indentLeft.
+                const double numberAt = paragraph.indentLeft + paragraph.indentFirstLine;
+                paragraph.indentLeft = std::max(0.0, paragraph.indentLeft - 18);
+                paragraph.indentFirstLine = numberAt - paragraph.indentLeft;
+            }
+            if (paragraph.indentLeft < 0 || paragraph.indentRight < 0) {
+                warn(warnings, "Indents into the page margin are shown at the margin.");
+                paragraph.indentLeft = std::max(0.0, paragraph.indentLeft);
+                paragraph.indentRight = std::max(0.0, paragraph.indentRight);
+            }
+            if (paragraph.indentFirstLine < -paragraph.indentLeft) {
+                warn(warnings, "Hanging indents into the page margin are shown at the margin.");
+                paragraph.indentFirstLine = -paragraph.indentLeft;
+            }
+            paragraph.indentLeft = std::min(paragraph.indentLeft, 360.0);
+            paragraph.indentRight = std::min(paragraph.indentRight, 360.0);
+                paragraph.indentFirstLine =
+                    std::clamp(paragraph.indentFirstLine, -paragraph.indentLeft, 360.0);
         };
-        const bool tableStyleFirst = styleId != defaultStyle;
-        if (tableStyleFirst)
-            applyTableStyle();
-        applyStyle(styleId, paragraph, base, seen);
-        if (!tableStyleFirst)
-            applyTableStyle();
-        paragraph.style = styleId.empty() ? std::string("Normal") : importStyle(styleId);
-        paragraphProperties(properties, paragraph, warnings);
-        if (child(properties, "keepNext"))
-            paragraph.direct |= KeepWithNextField;
-        if (child(properties, "keepLines"))
-            paragraph.direct |= KeepLinesField;
-        if (child(properties, "widowControl"))
-            paragraph.direct |= WidowControlField;
-        if (child(properties, "contextualSpacing"))
-            paragraph.direct |= ContextualSpacingField;
-        if (cell) {
-            paragraph.cell = cell;
-            paragraph.pageBreakBefore = false; // not allowed inside a table
-        } else if (pendingBreak) {
+        readFormat(properties, paragraph, base);
+        if (!cell && pendingBreak) {
             paragraph.pageBreakBefore = true;
             pendingBreak = false;
         }
-        // Resolve numbering through the same base -> derived -> direct cascade as styles.
-        std::vector<pugi::xml_node> propertyChain{properties};
-        auto numberingStyle = styleId;
-        std::set<std::string> numberingSeen;
-        while (!numberingStyle.empty()) {
-            if (numberingSeen.size() >= 64 || !numberingSeen.insert(numberingStyle).second)
-                throw std::runtime_error("Cyclic DOCX numbering style inheritance");
-            auto found = styleNodes.find(numberingStyle);
-            if (found == styleNodes.end())
-                break;
-            propertyChain.push_back(child(found->second, "pPr"));
-            numberingStyle = val(child(found->second, "basedOn"));
+        if (const auto change = child(properties, "pPrChange")) {
+            auto was = defaultParagraph;
+            auto wasBase = defaultRun;
+            readFormat(child(change, "pPr"), was, wasBase);
+            paragraph.formatChange = ParagraphChange{
+                revisionFor(change), static_cast<const ParagraphFormat &>(was), was.style, was.direct};
         }
-        std::string numberId, numberLevel;
-        bool hasNumbering = false;
-        for (auto item = propertyChain.rbegin(); item != propertyChain.rend(); ++item)
-            if (auto num = child(*item, "numPr")) {
-                hasNumbering = true;
-                if (child(num, "numId"))
-                    numberId = val(child(num, "numId"));
-                if (child(num, "ilvl"))
-                    numberLevel = val(child(num, "ilvl"));
-            }
-        if (hasNumbering) {
-            const auto &id = numberId;
-            const auto &level = numberLevel;
-            const auto at = static_cast<std::size_t>(
-                std::clamp(level.empty() ? 0 : std::atoi(level.c_str()), 0,
-                           static_cast<int>(listLevels) - 1));
-            paragraph.list = ListKind::None;
-            paragraph.listId = 0;
-            paragraph.listLevel = 0;
-            if (id != "0") {
-                const auto found = numbering.find(id);
-                if (found == numbering.end() || !found->second.defined[at])
-                    warn(warnings, "An unsupported list format was omitted.");
-                else {
-                    const auto &list = found->second;
-                    auto &listId = numberingLists[id];
-                    if (!listId) {
-                        if (document.lists.size() >= 10000)
-                            throw std::runtime_error("Too many DOCX lists");
-                        listId = document.allocateId();
-                        document.lists.push_back({listId, list.levels});
-                    }
-                    paragraph.listId = listId;
-                    paragraph.listLevel = static_cast<std::uint8_t>(at);
-                    paragraph.list = list.levels[at].format == NumberFormat::Bullet
-                                         ? ListKind::Bullet
-                                         : ListKind::Decimal;
-                    for (const auto &note : list.approximated)
-                        if (note.starts_with("-:") || note.starts_with(std::to_string(at) + ":"))
-                            warn(warnings, "Some list options are approximated: " +
-                                               note.substr(note.find(':') + 1));
-                }
-            }
-            // Word: the paragraph's own indent, else its list level's, else its style's.
-            if (paragraph.list != ListKind::None && !child(properties, "ind")) {
-                const auto &levels = levelIndents[id];
-                    if (auto found = levels.find(level.empty() ? "0" : level);
-                        found != levels.end())
-                    readIndent(found->second, paragraph, warnings);
-            }
-        }
-        if (paragraph.list != ListKind::None) {
-            // Word puts the number at left + firstLine and the text at left; Wordforge puts
-            // the number at indentLeft + indentFirstLine and the text 18 pt after indentLeft.
-            const double numberAt = paragraph.indentLeft + paragraph.indentFirstLine;
-            paragraph.indentLeft = std::max(0.0, paragraph.indentLeft - 18);
-            paragraph.indentFirstLine = numberAt - paragraph.indentLeft;
-        }
-        if (paragraph.indentLeft < 0 || paragraph.indentRight < 0) {
-            warn(warnings, "Indents into the page margin are shown at the margin.");
-            paragraph.indentLeft = std::max(0.0, paragraph.indentLeft);
-            paragraph.indentRight = std::max(0.0, paragraph.indentRight);
-        }
-        if (paragraph.indentFirstLine < -paragraph.indentLeft) {
-            warn(warnings, "Hanging indents into the page margin are shown at the margin.");
-            paragraph.indentFirstLine = -paragraph.indentLeft;
-        }
-        paragraph.indentLeft = std::min(paragraph.indentLeft, 360.0);
-        paragraph.indentRight = std::min(paragraph.indentRight, 360.0);
-            paragraph.indentFirstLine =
-                std::clamp(paragraph.indentFirstLine, -paragraph.indentLeft, 360.0);
+        // The text formatting before a tracked change of it (w:rPrChange).
+        const auto readCharacterChange =
+            [&](pugi::xml_node properties) -> std::optional<CharacterChange> {
+            const auto change = child(properties, "rPrChange");
+            if (!change)
+                return {};
+            const auto before = child(change, "rPr");
+            const auto name = val(child(before, "rStyle"));
+            CharacterChange was{revisionFor(change), base, 0, importCharacterStyle(name, 0)};
+            auto ignored = paragraph; // a character style has no paragraph formatting
+            std::set<std::string> known;
+            applyStyle(name, ignored, was.style, known);
+            runProperties(before, was.style, warnings);
+            if (readBaseline(before, warnings))
+                was.direct |= BaselineField;
+            return was;
+        };
         std::vector<CommentMark> marks; // offsets in this paragraph before line-break splits
         for (auto &key : pendingBookmarks)
             marks.push_back({std::move(key), true, 0, 0});
@@ -2441,8 +2471,8 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     const bool noteRun =
                         child(run, "footnoteReference") || child(run, "endnoteReference");
                     const auto properties = child(run, "rPr");
-                    if (child(properties, "rPrChange"))
-                        opaqueWarning("Character formatting revisions are retained in the original DOCX.");
+                    const auto change =
+                        noteRun ? std::nullopt : readCharacterChange(properties);
                     std::vector<std::string> ignored;
                     runProperties(properties, style, noteRun ? ignored : warnings);
                     std::u16string text;
@@ -2538,6 +2568,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                                 paragraph.runs[i].direct |= BaselineField;
                             paragraph.runs[i].inserted = insertedMark;
                             paragraph.runs[i].deleted = deletedMark;
+                            paragraph.runs[i].formatChange = change;
                         }
                 } else if (isOmml(run, "oMath") || isOmml(run, "oMathPara")) {
                     // Equations: a display equation (m:oMathPara) holds one or more m:oMath.
@@ -2584,8 +2615,10 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
             for (;;) {
                 const auto end = run.text().find_first_of(u"\n\f", start);
                 split.runs.push_back(run.slice(start, end == std::u16string::npos ? run.text().size() : end));
-                if (split.runs.back().text().empty())
+                if (split.runs.back().text().empty()) {
                     split.runs.back().inserted = split.runs.back().deleted = 0;
+                    split.runs.back().formatChange.reset();
+                }
                 if (end == std::u16string::npos)
                     break;
                 const bool pageBreak = !cell && run.text()[end] == u'\f';
@@ -2616,6 +2649,7 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                 std::vector<std::string> ignored;
                 runProperties(markProperties, mark, ignored);
                 split.runs = {{u"", mark}};
+                split.runs[0].formatChange = readCharacterChange(markProperties);
             } catch (const std::runtime_error &) { // unreadable: as if it had none
             }
         if (split.runs.empty())
@@ -2719,7 +2753,33 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                     opaqueWarning("Unsupported table content was omitted: " + local(item.name()));
             }
         };
+    // Whether tracked changes touched the table itself: its properties, rows or cells.
+    const auto tableRevised = [](pugi::xml_node table) {
+        const auto revised = [](pugi::xml_node properties) {
+            for (auto node : properties.children())
+                if (is(node, "tblPrChange") || is(node, "tblGridChange") || is(node, "ins") ||
+                    is(node, "del") || is(node, "trPrChange") || is(node, "tcPrChange") ||
+                    is(node, "cellIns") || is(node, "cellDel") || is(node, "cellMerge"))
+                    return true;
+            return false;
+        };
+        if (revised(child(table, "tblPr")) || revised(child(table, "tblGrid")))
+            return true;
+        for (auto row : table.children()) {
+            if (!is(row, "tr"))
+                continue;
+            if (revised(child(row, "trPr")))
+                return true;
+            for (auto cell : row.children())
+                if (is(cell, "tc") && revised(child(cell, "tcPr")))
+                    return true;
+        }
+        return false;
+    };
     readTable = [&](pugi::xml_node table, const std::optional<TableCell> &parent) {
+        if (tableRevised(table))
+            opaqueWarning("Tracked changes to tables are retained in the original DOCX; the "
+                          "table is shown with them accepted.");
         std::vector<std::vector<pugi::xml_node>> rows; // null nodes are cells covered by a span
         std::size_t columns = 0;
         struct Fill {
@@ -3322,6 +3382,9 @@ DocxImport parseDocx(const std::string &bytes, const PictureConverter &convertPi
                         auto ignored = paragraph; // a character style has no paragraph formatting
                         applyStyle(val(child(runFormat, "rStyle")), ignored, style, known);
                         runProperties(runFormat, style, warnings);
+                        if (child(runFormat, "rPrChange") || child(properties, "pPrChange"))
+                            warn(warnings, "Tracked formatting changes in headers and footers "
+                                           "are shown as accepted.");
                         if (simple) {
                             if (!number(attr(item, "instr"), style))
                                 readInline(item);
@@ -4719,39 +4782,114 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
         writeContentControl(*control, text, sdt, static_cast<int>(index + 1));
         into = element(sdt, "sdtContent");
     };
-    const auto writeRunFormat = [&](pugi::xml_node rpr, const Run &run) {
+    // Runs carry complete formatting, so a reader that ignores styles shows the same result.
+    // With `own` only what the run sets itself: under a tracked change of the paragraph's
+    // style, the rest must follow whichever style is kept.
+    const auto writeRunFormat = [&](pugi::xml_node rpr, const Run &run, bool own) {
+        const auto writes = [&](CharacterMask field) { return !own || (run.direct & field); };
         if (!run.characterStyle.empty())
             property(rpr, "rStyle", run.characterStyle);
-        writeFonts(rpr, run.style.family, run.style.themeFont);
-        property(rpr, "b", std::string(run.style.bold ? "1" : "0"));
-        property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
-        property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
-        property(rpr, "iCs", std::string(run.style.italic ? "1" : "0"));
-        if (run.style.caps || (run.direct & CapsField))
+        if (writes(FamilyField))
+            writeFonts(rpr, run.style.family, run.style.themeFont);
+        if (writes(BoldField)) {
+            property(rpr, "b", std::string(run.style.bold ? "1" : "0"));
+            property(rpr, "bCs", std::string(run.style.bold ? "1" : "0"));
+        }
+        if (writes(ItalicField)) {
+            property(rpr, "i", std::string(run.style.italic ? "1" : "0"));
+            property(rpr, "iCs", std::string(run.style.italic ? "1" : "0"));
+        }
+        if ((run.style.caps && !own) || (run.direct & CapsField))
             property(rpr, "caps", std::string(run.style.caps ? "1" : "0"));
-        if (run.style.smallCaps || (run.direct & CapsField))
+        if ((run.style.smallCaps && !own) || (run.direct & CapsField))
             property(rpr, "smallCaps", std::string(run.style.smallCaps ? "1" : "0"));
-        property(rpr, "strike", std::string(run.style.strike ? "1" : "0"));
+        if (writes(StrikeField))
+            property(rpr, "strike", std::string(run.style.strike ? "1" : "0"));
         if ((run.style.color >> 24) != 255 ||
             (run.style.highlight && (run.style.highlight >> 24) != 255))
             throw std::runtime_error(
                 "DOCX export cannot preserve transparent text colors; save as .wfg");
         // Wordforge's default ink is Word's automatic text colour.
-        writeColor(rpr, run.style.color, activeTheme(run.style.theme, run.style.color), true);
-        if (run.style.spacing || (run.direct & SpacingField))
+        if (writes(ColorField))
+            writeColor(rpr, run.style.color, activeTheme(run.style.theme, run.style.color), true);
+        if ((run.style.spacing && !own) || (run.direct & SpacingField))
             property(rpr, "spacing", run.style.spacing * 20);
         if (!run.note() && (run.direct & BaselineField))
             property(rpr, "vertAlign", baselineName(run.style.baseline));
-        property(rpr, "sz", run.style.size * 2);
-        property(rpr, "szCs", run.style.size * 2);
-        if (!run.style.highlight) // override a highlight the paragraph style may set
+        if (writes(SizeField)) {
+            property(rpr, "sz", run.style.size * 2);
+            property(rpr, "szCs", run.style.size * 2);
+        }
+        if (!run.style.highlight && writes(HighlightField)) // override a highlight the paragraph style may set
             property(rpr, "highlight", std::string("none"));
-        property(rpr, "u", underlineName(run.style.underline, run.style.underlineStyle));
-        if (run.style.highlight) {
+        if (writes(UnderlineField))
+            property(rpr, "u", underlineName(run.style.underline, run.style.underlineStyle));
+        if (run.style.highlight && writes(HighlightField)) {
             auto shading = element(rpr, "shd");
             set(shading, "val", std::string("clear"));
             set(shading, "fill", hex(run.style.highlight));
         }
+    };
+    // A paragraph's w:pPr, but for its mark's formatting and its section break.
+    const auto writeFormat = [&](pugi::xml_node ppr, const ParagraphFormat &format,
+                                 const std::string &style, ParagraphMask direct) {
+        // Complete, as the runs' formatting is.
+        property(ppr, "pStyle", style);
+        if (direct & KeepWithNextField)
+            property(ppr, "keepNext", format.keepWithNext ? 1.0 : 0.0);
+        if (direct & KeepLinesField)
+            property(ppr, "keepLines", format.keepLines ? 1.0 : 0.0);
+        if (direct & WidowControlField)
+            property(ppr, "widowControl", format.widowControl ? 1.0 : 0.0);
+        if (format.pageBreakBefore)
+            element(ppr, "pageBreakBefore");
+        if (format.list != ListKind::None) {
+            int instance = 0;
+            if (const auto found = listNums.find(format.listId); found != listNums.end())
+                instance = found->second;
+            else {
+                auto &own = ownNum[format.list == ListKind::Bullet ? 0 : 1];
+                if (!own) {
+                    own = ++numId;
+                    listInstances.emplace_back(own, format.list == ListKind::Bullet ? 0 : 1);
+                }
+                instance = own;
+            }
+            auto num = element(ppr, "numPr");
+            property(num, "ilvl", format.listLevel);
+            property(num, "numId", instance);
+        } else
+            ownNum = {};
+        auto spacing = element(ppr, "spacing");
+        set(spacing, "before", format.spaceBefore * 20);
+        set(spacing, "after", format.spaceAfter * 20);
+        writeLine(spacing, format);
+        writeTabs(ppr, format.tabs,
+                  resolveStyle(document.styles, style).paragraph.tabs);
+        writeIndent(element(ppr, "ind"), format);
+        if (direct & ContextualSpacingField)
+            property(ppr, "contextualSpacing", format.contextualSpacing ? 1.0 : 0.0);
+        property(ppr, "jc", jcValue(format.alignment));
+    };
+    const auto writeRevision = [&](pugi::xml_node node, std::uint64_t mark) {
+        set(node, "id", static_cast<double>(++changeId));
+        if (const auto *revision = document.findRevision(mark)) {
+            set(node, "author", revision->author);
+            if (!revision->date.empty())
+                set(node, "date", revision->date);
+        }
+    };
+    // The formatting before a tracked change, last in the run's w:rPr.
+    const auto writeCharacterChange = [&](pugi::xml_node rpr, const Run &run, bool own) {
+        if (!run.formatChange)
+            return;
+        const auto &was = *run.formatChange;
+        auto change = element(rpr, "rPrChange");
+        writeRevision(change, was.revision);
+        Run before(u"", was.style);
+        before.direct = was.direct;
+        before.characterStyle = was.characterStyle;
+        writeRunFormat(element(change, "rPr"), before, own);
     };
     for (std::size_t paragraphIndex = 0; paragraphIndex < document.paragraphs.size();
          ++paragraphIndex) {
@@ -4914,50 +5052,27 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             continue;
         auto p = element(parent, "p");
         auto ppr = element(p, "pPr");
-        // Paragraphs and runs still carry complete formatting, so a reader that ignores
-        // styles shows the same result.
-        property(ppr, "pStyle", paragraph.style);
-        if (paragraph.direct & KeepWithNextField)
-            property(ppr, "keepNext", paragraph.keepWithNext ? 1.0 : 0.0);
-        if (paragraph.direct & KeepLinesField)
-            property(ppr, "keepLines", paragraph.keepLines ? 1.0 : 0.0);
-        if (paragraph.direct & WidowControlField)
-            property(ppr, "widowControl", paragraph.widowControl ? 1.0 : 0.0);
-        if (paragraph.pageBreakBefore)
-            element(ppr, "pageBreakBefore");
-        if (paragraph.list != ListKind::None) {
-            int instance = 0;
-            if (const auto found = listNums.find(paragraph.listId); found != listNums.end())
-                instance = found->second;
-            else {
-                auto &own = ownNum[paragraph.list == ListKind::Bullet ? 0 : 1];
-                if (!own) {
-                    own = ++numId;
-                    listInstances.emplace_back(own, paragraph.list == ListKind::Bullet ? 0 : 1);
-                }
-                instance = own;
-            }
-            auto num = element(ppr, "numPr");
-            property(num, "ilvl", paragraph.listLevel);
-            property(num, "numId", instance);
-        } else
-            ownNum = {};
-        auto spacing = element(ppr, "spacing");
-        set(spacing, "before", paragraph.spaceBefore * 20);
-        set(spacing, "after", paragraph.spaceAfter * 20);
-        writeLine(spacing, paragraph);
-        writeTabs(ppr, paragraph.tabs,
-                  resolveStyle(document.styles, paragraph.style).paragraph.tabs);
-        writeIndent(element(ppr, "ind"), paragraph);
-        if (paragraph.direct & ContextualSpacingField)
-            property(ppr, "contextualSpacing", paragraph.contextualSpacing ? 1.0 : 0.0);
-        property(ppr, "jc", jcValue(paragraph.alignment));
+        const auto ownBefore = ownNum;
+        const bool restyled =
+            paragraph.formatChange && paragraph.formatChange->style != paragraph.style;
+        writeFormat(ppr, paragraph, paragraph.style, paragraph.direct);
         // The mark gives a paragraph without text its height.
-        if (paragraph.text().empty())
-            writeRunFormat(element(ppr, "rPr"), paragraph.runs.front());
+        if (paragraph.text().empty()) {
+            auto rpr = element(ppr, "rPr");
+            writeRunFormat(rpr, paragraph.runs.front(), restyled);
+            writeCharacterChange(rpr, paragraph.runs.front(), restyled);
+        }
         if (const auto &end = paragraph.sectionBreak) {
             writeSection(element(ppr, "sectPr"), end->page, previousContinuous);
             previousContinuous = end->continuous;
+        }
+        if (const auto &was = paragraph.formatChange) {
+            auto change = element(ppr, "pPrChange");
+            writeRevision(change, was->revision);
+            // Its list is the one it was in, not a new one.
+            const auto ownAfter = std::exchange(ownNum, ownBefore);
+            writeFormat(element(change, "pPr"), was->format, was->style, was->direct);
+            ownNum = ownAfter;
         }
         // Runs split where comment ranges start or end, with the markers between them.
         const auto paragraphMarkers = markers.find(paragraphIndex);
@@ -5089,12 +5204,7 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
                 if (!mark)
                     continue;
                 container = element(container, name);
-                set(container, "id", static_cast<double>(++changeId));
-                if (const auto *revision = document.findRevision(mark)) {
-                    set(container, "author", revision->author);
-                    if (!revision->date.empty())
-                        set(container, "date", revision->date);
-                }
+                writeRevision(container, mark);
             }
             if (const auto *equation = run.equation()) {
                 auto parent = equation->display ? container.append_child("m:oMathPara") : container;
@@ -5103,13 +5213,16 @@ std::string serializeDocx(const Document &document, std::optional<WordMacroPacka
             }
             auto r = element(container, "r");
             auto rpr = element(r, "rPr");
-            writeRunFormat(rpr, run);
+            writeRunFormat(rpr, run, restyled);
+            if (run.note())
+                property(rpr, "vertAlign", std::string("superscript"));
+            if (!run.text().empty()) // else it is the paragraph mark's
+                writeCharacterChange(rpr, run, restyled);
             if (const auto *image = run.image()) {
                 writeDrawing(r, *image, imageIds);
                 continue;
             }
             if (const auto *note = run.note()) {
-                property(rpr, "vertAlign", std::string("superscript"));
                 auto &order = note->endnote ? endnoteOrder : footnoteOrder;
                 order.push_back(note->id);
                 set(element(r, note->endnote ? "endnoteReference" : "footnoteReference"), "id",

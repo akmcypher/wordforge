@@ -28,6 +28,7 @@
 #include <QPrinter>
 #include <QSaveFile>
 #include <QScrollBar>
+#include <QStringList>
 #include <QWheelEvent>
 #include <algorithm>
 #include <chrono>
@@ -855,6 +856,40 @@ std::string PageView::linkAt(Position position) const {
     }
     return {};
 }
+QString PageView::changeAt(Position position) const {
+    const auto &document = editor_.document;
+    const auto &paragraph = document.paragraphs.at(position.paragraph);
+    QStringList changes;
+    const auto add = [&](const QString &what, std::uint64_t id) {
+        const auto *revision = document.findRevision(id);
+        if (!revision)
+            return;
+        auto who = QString::fromStdString(revision->author);
+        const auto when = QDateTime::fromString(QString::fromStdString(revision->date), Qt::ISODate);
+        if (when.isValid())
+            who += ", " + QLocale().toString(when, QLocale::ShortFormat);
+        changes += what + "\n" + who;
+    };
+    std::size_t offset = 0;
+    for (const auto &run : paragraph.runs) {
+        const auto end = offset + run.text().size();
+        if (position.offset >= offset && position.offset < end) {
+            if (run.inserted)
+                add("Inserted", run.inserted);
+            if (run.deleted)
+                add("Deleted", run.deleted);
+            if (run.formatChange)
+                add("Formatted: " + QString::fromStdString(describeFormatChange(run)),
+                    run.formatChange->revision);
+        }
+        offset = end;
+    }
+    if (paragraph.formatChange)
+        add("Paragraph formatted: " +
+                QString::fromStdString(describeFormatChange(document, paragraph)),
+            paragraph.formatChange->revision);
+    return changes.join("\n");
+}
 bool PageView::openLink(const std::string &target) {
     if (target.starts_with("#")) {
         for (const auto &bookmark : editor_.document.bookmarks)
@@ -1603,11 +1638,18 @@ void PageView::mousePressEvent(QMouseEvent *event) {
 void PageView::mouseMoveEvent(QMouseEvent *event) {
     if (event->buttons().testFlag(Qt::LeftButton))
         moveCaret(positionAt(event->position()), true);
-    else if (const auto link = linkAt(positionAt(event->position())); !link.empty())
-        QToolTip::showText(event->globalPosition().toPoint(),
-                           QString::fromStdString(link) + "\nCtrl+click to open", viewport());
-    else
-        QToolTip::hideText();
+    else {
+        const auto position = positionAt(event->position());
+        QStringList hints;
+        if (const auto link = linkAt(position); !link.empty())
+            hints += QString::fromStdString(link) + "\nCtrl+click to open";
+        if (const auto change = changeAt(position); !change.isEmpty())
+            hints += change;
+        if (hints.isEmpty())
+            QToolTip::hideText();
+        else
+            QToolTip::showText(event->globalPosition().toPoint(), hints.join("\n"), viewport());
+    }
 }
 void PageView::inputMethodEvent(QInputMethodEvent *event) {
     if (!event->commitString().isEmpty() && !allowed(Edit::Text, std::nullopt)) {

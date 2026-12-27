@@ -2551,6 +2551,31 @@ class DesktopTest : public QObject {
                 listed = menu->menu() && menu->menu()->actions().contains(track);
         QVERIFY(listed);
     }
+    void trackedFormattingFromTheReviewMenu() {
+        wf::MainWindow window;
+        window.show();
+        auto *view = window.pageView();
+        view->setDocument({});
+        view->insertText("Plain text");
+        QVERIFY(!view->layout().lines[0].changed);
+        window.findChild<QAction *>("trackChangesAction")->trigger();
+        view->selectRange({{0, 0}, {0, 5}});
+        window.findChild<QAction *>("boldAction")->trigger();
+        QVERIFY(view->document().paragraphs[0].runs[0].formatChange);
+        QVERIFY(view->layout().lines[0].changed);
+        QVERIFY(view->changeAt({0, 2}).startsWith("Formatted: Bold\n"));
+        QVERIFY(view->changeAt({0, 7}).isEmpty());
+        view->selectRange({{0, 9}, {0, 9}});
+        window.findChild<QAction *>("nextChangeAction")->trigger();
+        QCOMPARE(view->selection().focus, (wf::Position{0, 5}));
+        auto *reject = window.findChild<QAction *>("rejectChangeAction");
+        QVERIFY(reject->isEnabled());
+        reject->trigger();
+        QCOMPARE(view->document().paragraphs[0].runs.size(), std::size_t{1});
+        QVERIFY(!view->document().paragraphs[0].runs[0].style.bold);
+        QVERIFY(!view->layout().lines[0].changed);
+        QVERIFY(view->document().revisions.empty());
+    }
     void commentsAreAddedListedSelectedAndDeleted() {
         wf::MainWindow window;
         window.show();

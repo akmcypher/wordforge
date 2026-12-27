@@ -34,6 +34,13 @@ Published channels read WFG1–29. Previous release: 0.6.29 (1d0e113), which can
 Release notes are in `docs/releases/v0.6.30.md`. Open items carry over to 0.6.31 (see
 `docs/compat/0.6.31.md`).
 
+## 0.6.31 (in development)
+
+- Tracked formatting changes ([evidence](docs/evidence/2026-12-27-tracked-formatting.md)): text and
+  paragraph formatting changes are read from Word, recorded with Track Changes on, shown with a
+  change bar and hover text, accepted or rejected, and written back. WFG30 stores them, only when
+  used. Tracked changes to tables, sections and paragraph marks are still only kept in the original.
+
 ## 0.6.30
 
 - 0.6.30 is released (2026-12-27); its open items carry over to 0.6.31, tracked in

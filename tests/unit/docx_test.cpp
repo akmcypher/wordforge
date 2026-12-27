@@ -1343,6 +1343,86 @@ TEST(Docx, TrackedChangesRoundTripAndImportFromWord) {
     EXPECT_FALSE(fromWord.document.trackChanges);
     EXPECT_NO_THROW(validateDocument(fromWord.document));
 }
+TEST(Docx, TrackedFormattingRoundTripsAndImportsFromWord) {
+    Editor e;
+    e.replace(u"Alpha beta\n\nthird");
+    e.reviewer = "Ana Lima";
+    e.reviewDate = "2026-11-16T11:00:00Z";
+    e.setTrackChanges(true);
+    e.selection = {{0, 6}, {0, 10}};
+    e.format([](auto &s) { s.bold = true; });
+    e.selection = {{0, 0}, {2, 5}};
+    e.formatParagraph([](auto &p) { p.alignment = Alignment::Center; });
+    e.selection = {{1, 0}, {2, 5}};
+    e.format([](auto &s) { s.size = 20; });
+    e.selection = {{2, 0}, {2, 0}};
+    e.applyStyle("Heading1");
+    e.selection = {{0, 0}, {0, 0}};
+    e.insertFootnote(u"Note");
+    e.selection = {{0, 0}, {0, 1}};
+    e.format([](auto &s) { s.italic = true; });
+    const auto parts = opc::read(serializeDocx(e.document));
+    pugi::xml_document body;
+    ASSERT_TRUE(body.load_string(parts.at("word/document.xml").c_str()));
+    EXPECT_EQ(body.select_nodes("//w:p/w:pPr/w:pPrChange/w:pPr").size(), 3u);
+    EXPECT_EQ(body.select_nodes("//w:r/w:rPr/w:rPrChange/w:rPr").size(), 3u);
+    EXPECT_EQ(body.select_nodes("//w:pPr/w:rPr/w:rPrChange").size(), 1u); // the empty one
+    // Under a changed style, text carries only its own formatting: rejecting the style in
+    // Word must bring back the look of the one before.
+    EXPECT_FALSE(body.select_node("//w:p[3]/w:r/w:rPr/w:sz"));
+    EXPECT_TRUE(body.select_node("//w:p[1]/w:r/w:rPr/w:sz"));
+    for (const auto &found : body.select_nodes("//w:rPrChange | //w:pPrChange")) {
+        EXPECT_FALSE(found.node().next_sibling()); // last, as the schema has it
+        EXPECT_STREQ(found.node().attribute("w:author").value(), "Ana Lima");
+    }
+    const auto imported = parseDocx(opc::write(parts));
+    for (const auto &warning : imported.warnings)
+        ADD_FAILURE() << warning;
+    EXPECT_EQ(imported.document.revisions.size(), 1u);
+    auto rejected = imported.document;
+    Editor r, own;
+    r.reset(rejected);
+    r.rejectAllChanges();
+    own.reset(e.document);
+    own.rejectAllChanges();
+    EXPECT_TRUE(r.document.revisions.empty());
+    ASSERT_EQ(r.document.paragraphs.size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto &a = r.document.paragraphs[i], &b = own.document.paragraphs[i];
+        EXPECT_EQ(static_cast<const ParagraphFormat &>(a), static_cast<const ParagraphFormat &>(b));
+        EXPECT_EQ(a.style, b.style);
+        EXPECT_FALSE(a.runs.back().style.bold);
+        EXPECT_EQ(a.runs.back().style.size, b.runs.back().style.size) << i;
+    }
+
+    // Word: what it was is relative to the styles; a list and an insertion.
+    const auto fromWord = parseDocx(opc::write(wordDocument(
+        "<w:p><w:pPr><w:jc w:val='center'/><w:pPrChange w:id='1' w:author='Cy'><w:pPr>"
+        "<w:ind w:left='720'/><w:jc w:val='right'/></w:pPr></w:pPrChange></w:pPr>"
+        "<w:ins w:id='2' w:author='Cy'><w:r><w:rPr><w:b/><w:rPrChange w:id='3' w:author='Dee'>"
+        "<w:rPr><w:i/><w:sz w:val='40'/></w:rPr></w:rPrChange></w:rPr><w:t>new</w:t></w:r></w:ins>"
+        "</w:p><w:p><w:pPr><w:rPr><w:sz w:val='60'/><w:rPrChange w:id='4' w:author='Dee'><w:rPr>"
+        "<w:sz w:val='12'/></w:rPr></w:rPrChange></w:rPr></w:pPr></w:p>")));
+    for (const auto &warning : fromWord.warnings)
+        ADD_FAILURE() << warning;
+    const auto &first = fromWord.document.paragraphs[0];
+    ASSERT_TRUE(first.formatChange);
+    EXPECT_EQ(first.alignment, Alignment::Center);
+    EXPECT_EQ(first.indentLeft, 0);
+    EXPECT_EQ(first.formatChange->format.alignment, Alignment::Right);
+    EXPECT_EQ(first.formatChange->format.indentLeft, 36);
+    ASSERT_TRUE(first.runs[0].formatChange);
+    EXPECT_TRUE(first.runs[0].inserted && first.runs[0].style.bold);
+    EXPECT_TRUE(first.runs[0].formatChange->style.italic);
+    EXPECT_FALSE(first.runs[0].formatChange->style.bold);
+    EXPECT_EQ(first.runs[0].formatChange->style.size, 20);
+    const auto &mark = fromWord.document.paragraphs[1].runs[0];
+    EXPECT_EQ(mark.style.size, 30);
+    ASSERT_TRUE(mark.formatChange);
+    EXPECT_EQ(mark.formatChange->style.size, 6);
+    EXPECT_EQ(fromWord.document.revisions.size(), 2u);
+}
+
 TEST(Docx, TrackChangesSwitchFollowsKeptSettings) {
     const std::string w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const std::string rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
@@ -3122,12 +3202,14 @@ TEST(Docx, OpaqueRetentionIsExplicitAndOtherEditsRemainGuarded) {
     EXPECT_NO_THROW(serializeDocx(approximate.document));
 }
 
-TEST(Docx, KeepsOpaqueFormattingAndParagraphMarkRevisions) {
+TEST(Docx, KeepsOpaqueParagraphMarkAndTableRevisions) {
     for (const auto *body : {
-        "<w:p><w:pPr><w:pPrChange w:id='1' w:author='Corpus'><w:pPr><w:jc w:val='right'/>"
-        "</w:pPr></w:pPrChange></w:pPr><w:r><w:t>Text</w:t></w:r></w:p>",
-        "<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id='1' w:author='Corpus'><w:rPr/>"
-        "</w:rPrChange></w:rPr><w:t>Text</w:t></w:r></w:p>",
+        "<w:tbl><w:tblPr><w:tblPrChange w:id='1' w:author='Corpus'><w:tblPr/></w:tblPrChange>"
+        "</w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        "<w:tbl><w:tr><w:trPr><w:ins w:id='1' w:author='Corpus'/></w:trPr><w:tc><w:p><w:r>"
+        "<w:t>Text</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        "<w:p><w:pPr><w:rPr><w:ins w:id='1' w:author='Corpus'/></w:rPr></w:pPr>"
+        "<w:r><w:t>Text</w:t></w:r></w:p>",
         "<w:p><w:pPr><w:rPr><w:del w:id='1' w:author='Corpus'/></w:rPr></w:pPr>"
         "<w:r><w:t>Text</w:t></w:r></w:p>"}) {
         SCOPED_TRACE(body);

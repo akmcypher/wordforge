@@ -1,5 +1,15 @@
 # Native WFG schema and migration
 
+**WFG30 (tracked formatting changes; 0.6.31)** adds, inside `p`:
+
+- `formatWas`, first: the paragraph's format before the change. `revision` names a `revision`;
+  the other attributes are those of `p` from `align` to `level`, with `style` and `direct`.
+- `textWas`, right before a run: the run's formatting before the change, with `revision` and the
+  run's formatting attributes, `direct` and `cstyle`.
+
+WFG30 is written only for documents that use them; others still open in 0.6.30. It includes
+everything in WFG29.
+
 **WFG29 (tables inside table cells; 0.6.30)** adds:
 - **Nested tables:** `inTable`, `inRow` and `inColumn` on `table`, always together: the cell of
   another table that holds it, with zero-based indices. The other table comes first, and tables

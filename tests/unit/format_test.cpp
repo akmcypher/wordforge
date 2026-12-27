@@ -729,6 +729,42 @@ TEST(NativeFormat, TrackedChangesRoundTripInV10) {
     EXPECT_TRUE(parseNative(serializeNative(plain.document)).trackChanges);
 }
 
+TEST(NativeFormat, TrackedFormattingRoundTripsInV30) {
+    Editor e;
+    e.replace(u"keep old text\n");
+    e.reviewer = "Ana Lima";
+    e.setTrackChanges(true);
+    e.selection = {{0, 0}, {1, 0}};
+    e.applyStyle("Heading1");
+    e.selection = {{0, 5}, {0, 8}};
+    e.format([](auto &s) { s.italic = true, s.color = 0xff112233; });
+    e.selection = {{1, 0}, {1, 0}};
+    e.formatParagraph([](auto &p) { p.list = ListKind::Decimal, p.indentLeft = 18; });
+    const auto bytes = serializeNative(e.document);
+    EXPECT_NE(bytes.find("version=\"30\""), std::string::npos);
+    const auto restored = parseNative(bytes);
+    EXPECT_EQ(restored.revisions, e.document.revisions);
+    ASSERT_EQ(restored.paragraphs.size(), 2u);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(restored.paragraphs[i].formatChange, e.document.paragraphs[i].formatChange);
+        EXPECT_EQ(restored.paragraphs[i].runs, e.document.paragraphs[i].runs);
+    }
+    auto variant = [&](const std::string &from, const std::string &to) {
+        auto text = bytes;
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        text.replace(at, from.size(), to);
+        return text;
+    };
+    EXPECT_THROW(parseNative(variant("version=\"30\"", "version=\"29\"")), std::exception);
+    EXPECT_THROW(parseNative(variant("<formatWas ", "<formatWas id=\"1\" ")), std::exception);
+    EXPECT_THROW(parseNative(variant("<textWas revision=\"", "<textWas revision=\"9")),
+                 std::exception);
+    // Accepted, the file is again one that older versions open.
+    e.acceptAllChanges();
+    EXPECT_EQ(serializeNative(e.document).find("version=\"30\""), std::string::npos);
+}
+
 TEST(NativeFormat, TableBordersAndShadingRoundTripInV11) {
     Editor e;
     e.insertTable(2, 2);

@@ -729,6 +729,176 @@ TEST(TrackedChanges, TypingAndDeletingAreRecordedAndResolved) {
     EXPECT_EQ(copied[0].text(), u"Th cat sat");
     EXPECT_EQ(marks(copied[0]), "--");
 }
+TEST(TrackedChanges, TextFormattingIsRecordedAndResolved) {
+    Editor e;
+    e.replace(u"The cat sat");
+    e.reviewer = "Ana";
+    e.setTrackChanges(true);
+    const auto plain = e.document.paragraphs[0].runs[0];
+    const auto bold = [](auto &s) { s.bold = !s.bold; };
+    e.selection = {{0, 4}, {0, 7}};
+    e.format(bold);
+    ASSERT_EQ(e.document.paragraphs[0].runs.size(), 3u);
+    const auto changed = [&]() -> const wf::Run & { return e.document.paragraphs[0].runs[1]; };
+    ASSERT_TRUE(changed().formatChange);
+    EXPECT_TRUE(changed().style.bold);
+    EXPECT_FALSE(changed().formatChange->style.bold);
+    EXPECT_FALSE(changed().tracked()); // shown in its own colour
+    EXPECT_EQ(shownStyle(changed()).color, plain.style.color);
+    EXPECT_EQ(describeFormatChange(changed()), "Bold");
+    EXPECT_EQ(e.document.findRevision(changed().formatChange->revision)->author, "Ana");
+    EXPECT_NO_THROW(validateDocument(e.document));
+    // Undo takes one step; formatting it back leaves nothing to review, as in Word.
+    auto back = e;
+    EXPECT_TRUE(back.undo());
+    EXPECT_EQ(back.document.paragraphs[0].runs, std::vector<wf::Run>{plain});
+    back = e;
+    back.format(bold);
+    EXPECT_EQ(back.document.paragraphs[0].runs, std::vector<wf::Run>{plain});
+    EXPECT_TRUE(back.document.revisions.empty());
+    // A second change keeps the first formatting and names the later reviewer.
+    e.reviewer = "Bo";
+    e.format([](auto &s) { s.size = 20; });
+    EXPECT_EQ(changed().formatChange->style, plain.style);
+    EXPECT_EQ(describeFormatChange(changed()), "20 pt, Bold");
+    ASSERT_EQ(e.document.revisions.size(), 1u);
+    EXPECT_EQ(e.document.revisions[0].author, "Bo");
+    // A style edit reaches the earlier formatting too.
+    auto restyled = e;
+    restyled.setTrackChanges(false);
+    restyled.selection = {{0, 0}, {0, 3}};
+    restyled.format([](auto &s) { s.italic = true; });
+    restyled.selection = {{0, 1}, {0, 1}};
+    restyled.updateStyleFromSelection();
+    EXPECT_NO_THROW(validateDocument(restyled.document));
+    EXPECT_TRUE(restyled.document.paragraphs[0].runs[2].formatChange->style.italic);
+
+    e.selection = {{0, 0}, {0, 0}};
+    EXPECT_TRUE(e.nextChange());
+    EXPECT_EQ(e.selection.anchor, (Position{0, 4}));
+    EXPECT_EQ(e.selection.focus, (Position{0, 7}));
+    EXPECT_TRUE(e.selectionHasChanges());
+    auto accepted = e;
+    EXPECT_TRUE(accepted.acceptChanges());
+    EXPECT_TRUE(accepted.document.paragraphs[0].runs[1].style.bold);
+    EXPECT_FALSE(accepted.document.paragraphs[0].runs[1].formatChange);
+    EXPECT_TRUE(accepted.document.revisions.empty());
+    EXPECT_TRUE(e.rejectChanges());
+    EXPECT_EQ(e.document.paragraphs[0].runs, std::vector<wf::Run>{plain});
+    EXPECT_TRUE(e.document.revisions.empty());
+
+    // A deletion that was also formatted: rejecting restores both.
+    e.selection = {{0, 4}, {0, 7}};
+    e.format(bold);
+    e.replace(u"");
+    EXPECT_EQ(marks(e.document.paragraphs[0]), "-d-");
+    EXPECT_FALSE(e.copySelection()[0].runs[0].formatChange);
+    e.rejectAllChanges();
+    EXPECT_EQ(e.document.paragraphs[0].runs, std::vector<wf::Run>{plain});
+    // Character styles and clearing formatting.
+    e.selection = {{0, 0}, {0, 3}};
+    e.setTrackChanges(false);
+    const auto style = [&] {
+        auto marked = e;
+        marked.format(bold);
+        const auto id = marked.createCharacterStyleFromSelection("Loud");
+        e = marked;
+        return id;
+    }();
+    e.setTrackChanges(true);
+    const auto loud = e.document.paragraphs[0].runs;
+    e.clearCharacterFormatting();
+    ASSERT_TRUE(e.document.paragraphs[0].runs[0].formatChange);
+    EXPECT_EQ(e.document.paragraphs[0].runs[0].formatChange->characterStyle, style);
+    auto without = e;
+    without.deleteStyle(style); // the earlier formatting no longer names it
+    EXPECT_NO_THROW(validateDocument(without.document));
+    e.rejectAllChanges();
+    EXPECT_EQ(e.document.paragraphs[0].runs, loud);
+    // Invalid documents: an unknown revision.
+    e.selection = {{0, 0}, {0, 3}};
+    e.format([](auto &s) { s.italic = true; });
+    auto broken = e.document;
+    broken.paragraphs.edit(0).runs[0].formatChange->revision = 999999;
+    EXPECT_THROW(validateDocument(broken), std::invalid_argument);
+}
+TEST(TrackedChanges, ParagraphFormattingIsRecordedAndResolved) {
+    Editor e;
+    e.replace(u"one two\nsecond\n\nlast");
+    e.selection = {{0, 0}, {0, 3}};
+    e.format([](auto &s) { s.size = 18; });
+    const auto original = e.document.paragraphs;
+    const auto same = [&](std::size_t i) {
+        auto a = original[i], b = e.document.paragraphs[i];
+        a.revision = b.revision = 0;
+        return a == b;
+    };
+    e.setTrackChanges(true);
+    e.selection = {{0, 1}, {0, 1}};
+    e.align(Alignment::Center);
+    ASSERT_TRUE(e.document.paragraphs[0].formatChange);
+    EXPECT_EQ(describeFormatChange(e.document, e.document.paragraphs[0]), "Centred");
+    e.align(Alignment::Left); // back again: nothing to review
+    EXPECT_TRUE(same(0));
+    EXPECT_TRUE(e.document.revisions.empty());
+    // A style also drops the text's own formatting; rejecting brings both back.
+    e.applyStyle("Heading1");
+    EXPECT_EQ(describeFormatChange(e.document, e.document.paragraphs[0]), "Style: Heading 1");
+    ASSERT_TRUE(e.document.paragraphs[0].runs[0].formatChange);
+    EXPECT_EQ(e.document.paragraphs[0].runs[0].formatChange->style.size, 18);
+    EXPECT_FALSE(e.document.paragraphs[0].runs.back().formatChange); // it had none
+    EXPECT_NO_THROW(validateDocument(e.document));
+    {
+        auto one = e; // the text's change first, then the paragraph's, one at a time
+        one.selection = {{3, 4}, {3, 4}};
+        EXPECT_TRUE(one.nextChange());
+        EXPECT_EQ(one.selection.focus, (Position{0, 3}));
+        EXPECT_TRUE(one.nextChange());
+        EXPECT_EQ(one.selection.anchor, (Position{0, 0}));
+        EXPECT_EQ(one.selection.focus, (Position{0, 7}));
+        one.selection = {{0, 5}, {0, 5}}; // the caret beside no text change
+        EXPECT_TRUE(one.rejectChanges());
+        EXPECT_EQ(one.document.paragraphs[0].style, "Normal");
+        EXPECT_TRUE(one.document.paragraphs[0].runs[0].formatChange);
+        EXPECT_NO_THROW(validateDocument(one.document));
+    }
+    e.rejectAllChanges();
+    EXPECT_TRUE(same(0));
+    // Several paragraphs, one of them empty; its mark's size counts as its format.
+    e.selection = {{1, 0}, {3, 4}};
+    e.format([](auto &s) { s.size = 30; });
+    e.formatParagraph([](auto &p) { p.list = ListKind::Bullet; });
+    ASSERT_TRUE(e.document.paragraphs[2].runs[0].formatChange);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    e.selection = {{2, 0}, {2, 0}};
+    EXPECT_TRUE(e.selectionHasChanges());
+    EXPECT_TRUE(e.rejectChanges());
+    EXPECT_TRUE(same(2));
+    e.rejectAllChanges();
+    for (std::size_t i = 0; i < 4; ++i)
+        EXPECT_TRUE(same(i)) << i;
+    // Enter after a heading and page breaks make new paragraphs, with nothing to reject.
+    e.setTrackChanges(false);
+    e.selection = {{3, 4}, {3, 4}};
+    e.applyStyle("Heading1");
+    e.setTrackChanges(true);
+    e.insertParagraphBreak();
+    EXPECT_FALSE(e.document.paragraphs[4].formatChange);
+    e.insertPageBreak();
+    EXPECT_FALSE(e.document.paragraphs[5].formatChange);
+    // Styles deleted while a change remembers them.
+    e.setTrackChanges(false);
+    e.selection = {{1, 0}, {1, 0}};
+    e.align(Alignment::Right);
+    const auto id = e.createStyleFromSelection("Mine");
+    e.setTrackChanges(true);
+    e.applyStyle("Normal");
+    EXPECT_EQ(e.document.paragraphs[1].formatChange->style, id);
+    e.deleteStyle(id);
+    EXPECT_NO_THROW(validateDocument(e.document));
+    e.rejectAllChanges();
+    EXPECT_NO_THROW(validateDocument(e.document));
+}
 TEST(TrackedChanges, ParagraphsAndOtherContent) {
     Editor e;
     e.replace(u"one\ntwo");
