@@ -34,6 +34,14 @@ Published channels read WFG1–30. Previous release: 0.6.30 (0aa095d), which can
 Release notes are in `docs/releases/v0.6.31.md`. Open items carry over to 0.6.32 (see
 `docs/compat/0.6.32.md`).
 
+## 0.6.32 (in development, not released)
+
+- **Headers and footers are edited on the page** with their formatting, pictures and page
+  numbers: double-click one, or use the Insert menu. Tables, lists and links are still not
+  editable there. See `docs/evidence/2026-12-28-header-editing.md`.
+- **Lines with a tab** use the text's own font height, as in Word; the corpus now has Word's
+  page count in 113 of 114 documents.
+
 ## 0.6.31
 
 - 0.6.31 is released (2026-12-28); its open items carry over to 0.6.32, tracked in

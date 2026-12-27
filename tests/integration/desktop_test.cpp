@@ -2941,6 +2941,115 @@ class DesktopTest : public QObject {
         for (std::size_t n = 0; n < expected.size(); ++n)
             QVERIFY(furniture[n].shaped.runs[0].text == expected[n].shaped.runs[0].text);
     }
+    void headersAreEditedInPlace() {
+        wf::MainWindow window;
+        window.resize(1000, 900);
+        window.show();
+        auto *view = window.pageView();
+        wf::Editor e;
+        e.replace(u"body text");
+        e.document.page.header.left = u"Acme";
+        view->setDocument(e.document);
+        const auto action = [&](const char *name) {
+            auto *found = window.findChild<QAction *>(QString(name) + "Action");
+            return found;
+        };
+        const auto header = [&] { return QString::fromStdU16String(view->document().page.header.left); };
+        const auto shown = [&] { return view->caret(); };
+        QVERIFY(!action("insertPageNumber")->isEnabled());
+        // A double click in the top margin starts it; one in the text ends it.
+        const auto at = [&](double x, double y) {
+            // Points on the first page to the viewport, through the caret's own rectangle.
+            const auto caret = view->caret();
+            QInputMethodQueryEvent query(Qt::ImCursorRectangle);
+            QApplication::sendEvent(view, &query);
+            const auto rectangle = query.value(Qt::ImCursorRectangle).toRectF();
+            const auto scale = rectangle.height() / caret.height;
+            return QPoint(qRound(rectangle.x() + (x - caret.x) * scale),
+                          qRound(rectangle.y() + (y - caret.y) * scale));
+        };
+        QTest::mouseDClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, at(300, 28));
+        QVERIFY(view->editedBand());
+        QVERIFY(view->editedBand()->header);
+        QCOMPARE(view->activeSelection().focus, (wf::Position{0, 4})); // the nearest text
+        QVERIFY(shown().y < 40);
+        QVERIFY(action("insertPageNumber")->isEnabled());
+        QVERIFY(!view->document().page.header.content); // nothing changed yet
+        QTest::keyClicks(view, " Ltd ");
+        QCOMPARE(header(), QString("Acme Ltd "));
+        QCOMPARE(QString::fromStdU16String(view->document().paragraphs[0].text()), QString("body text"));
+        action("insertPageNumber")->trigger();
+        QCOMPARE(header(), QString("Acme Ltd {PAGE}"));
+        const auto after = shown().x;
+        QTest::keyClick(view, Qt::Key_Left); // over the number in one step
+        QCOMPARE(view->activeSelection().focus, (wf::Position{0, 9}));
+        QVERIFY(shown().x < after);
+        QTest::keyClick(view, Qt::Key_Right);
+        QCOMPARE(view->activeSelection().focus, (wf::Position{0, 15}));
+        QTest::keyClick(view, Qt::Key_Backspace);
+        QCOMPARE(header(), QString("Acme Ltd "));
+        // Formatting goes to the header, and the toolbar shows the header's.
+        QTest::keyClick(view, Qt::Key_Home);
+        for (int n = 0; n < 4; ++n)
+            QTest::keyClick(view, Qt::Key_Right, Qt::ShiftModifier);
+        QCOMPARE(view->selectedText(), QString("Acme"));
+        action("bold")->trigger();
+        QVERIFY(action("bold")->isChecked());
+        {
+            const auto &runs = view->document().page.header.content->paragraphs[0].runs;
+            QVERIFY(runs[0].style.bold && runs[0].text() == u"Acme" && !runs[1].style.bold);
+        }
+        QVERIFY(!view->document().paragraphs[0].runs[0].style.bold);
+        action("alignCenter")->trigger();
+        QVERIFY(view->document().page.header.content->paragraphs[0].alignment == wf::Alignment::Center);
+        QVERIFY(action("alignCenter")->isChecked());
+        // Undo goes back through the header's changes and the caret stays in it.
+        view->undo();
+        view->undo();
+        QVERIFY(view->editedBand());
+        QVERIFY(!view->document().page.header.content->paragraphs[0].runs[0].style.bold);
+        view->redo();
+        QVERIFY(view->document().page.header.content->paragraphs[0].runs[0].style.bold);
+        // What headers cannot hold is refused, and nothing changes.
+        QSignalSpy refused(view, &wf::PageView::editRefused);
+        const auto revision = view->document().revision;
+        QVERIFY(!view->insertTable(2, 2));
+        QCOMPARE(refused.size(), 1);
+        view->formatParagraph([](auto &p) { p.list = wf::ListKind::Bullet; });
+        QCOMPARE(refused.size(), 2);
+        QCOMPARE(view->document().revision, revision);
+        QVERIFY(view->activeDocument().paragraphs[0].list == wf::ListKind::None);
+        // The first page's own header, once there is one.
+        auto page = view->sectionPage();
+        page.differentFirstPage = true;
+        view->setHeaders(page, false);
+        QVERIFY(!view->editedBand()); // no page shows the edited one any more
+        action("editHeader")->trigger();
+        QVERIFY(view->editedBand()->kind == wf::BandKind::First);
+        QTest::keyClicks(view, "First");
+        QTest::keyClick(view, Qt::Key_Return);
+        QTest::keyClicks(view, "second line");
+        QCOMPARE(view->document().page.firstHeader.content->paragraphs.size(), std::size_t{2});
+        QTest::keyClick(view, Qt::Key_Up);
+        QCOMPARE(view->activeSelection().focus.paragraph, std::size_t{0});
+        // To the footer with one click, and back to the text.
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, at(300, 90));
+        QVERIFY(view->editedBand()->header);
+        action("editFooter")->trigger();
+        QVERIFY(!view->editedBand()->header);
+        QTest::keyClicks(view, "foot");
+        QCOMPARE(QString::fromStdU16String(view->document().page.firstFooter.left), QString("foot"));
+        QTest::keyClick(view, Qt::Key_Escape);
+        QVERIFY(!view->editedBand());
+        QTest::keyClicks(view, "X");
+        QCOMPARE(QString::fromStdU16String(view->document().paragraphs[0].text()), QString("Xbody text"));
+        // A protected document's headers stay closed.
+        wf::Protection readOnly;
+        readOnly.mode = wf::ProtectionMode::ReadOnly;
+        QVERIFY(view->setProtection(readOnly));
+        QVERIFY(!view->editBand(0, true));
+        QVERIFY(!view->editedBand());
+    }
     void headerDialogKeepsFormattedHeadersUntilTheirTextChanges() {
         wf::MainWindow window;
         window.show();

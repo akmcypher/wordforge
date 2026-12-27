@@ -102,6 +102,16 @@ struct Layout {
     // unchanged (even at a new index); recomposed pages get new stamps. Equal stamps mean
     // equal content, so renderers can skip comparing those pages.
     std::vector<std::uint64_t> pageStamps;
+    // Which header and footer each page shows: those of section `section` (counted from 0),
+    // for its title page or a page numbered `number`. One per page.
+    struct PageBands {
+        std::uint32_t section = 0;
+        bool title = false;
+        std::size_t number = 1;
+    };
+    std::vector<PageBands> pageBands;
+    // The header or footer (`header`) page `page` shows.
+    BandPlace bandPlace(const Document &, std::size_t page, bool header) const;
     PageStyle page; // the first page's
     // Each page's size, margins and columns (sections can differ); pageCount entries.
     ChunkedVector<PageStyle, 64> pageStyles;
@@ -153,6 +163,12 @@ class LayoutEngine {
     std::size_t measurementBytes() const {
         return cacheBytes_;
     }
+    // The lines of a header or footer being edited (`draft`, see bandDraft), at its place on
+    // page `page` of `shown`: a layout of the draft, whose carets and hits are in the draft.
+    Layout layoutBand(const Document &draft, const Layout &shown, std::size_t page, bool header,
+                      const PageStyle &section);
+    // The height of a plain header's line (see bandDistance).
+    double plainBandHeight(const Document &);
     Layout compose(const Document &);
     // The same result as compose(document), recomposed from the earliest paragraph whose
     // pagination inputs changed and reusing `previous` (this engine's latest result) before
@@ -273,7 +289,7 @@ class LayoutEngine {
         std::vector<Line> lines;
         double height = 0;
     };
-    BandLines composeBand(const BandContent &, double width, const std::u16string &number,
+    BandLines composeBand(const std::vector<Paragraph> &, double width, const std::u16string &number,
                           const std::u16string &pages);
     // Heights of the bands in use, kept from one composition to the next.
     std::map<std::pair<std::shared_ptr<const BandContent>, double>, double> bandHeights_;

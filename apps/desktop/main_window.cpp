@@ -542,8 +542,8 @@ void MainWindow::updateStatus() {
     setWindowTitle((path_.isEmpty() ? QString("Untitled") : QFileInfo(path_).fileName()) +
                    (dirty_ ? " *" : "") + (protection.isEmpty() ? "" : " (" + protection + ")") + " — Wordforge");
     const auto total = documentWords();
-    const auto caret = view_->layout().caret(view_->selection().focus);
-    const auto selection = view_->selection();
+    const auto caret = view_->caret();
+    const auto selection = view_->activeSelection();
     const auto selected = selection.anchor == selection.focus
                               ? std::optional<std::size_t>{}
                               : countText(view_->selectedText().toStdU16String()).words;
@@ -601,7 +601,7 @@ MainWindow::~MainWindow() {
     finishCheckpoint();
 }
 void MainWindow::showWordCount() {
-    const auto selection = view_->selection();
+    const auto selection = view_->activeSelection();
     const bool selected = selection.anchor != selection.focus;
     // The dialog shows an exact count, so it waits for one in progress and counts the rest
     // here.
@@ -787,7 +787,8 @@ void MainWindow::buildUi() {
                   "removeSectionBreak", "", "picture", "table", "equation", "editEquation", "date", "", "tableOfContents",
                   "updateTableOfContents", "", "link", "removeLink", "",
                   "footnote", "endnote", "editFootnote", "comment", "editComment", "deleteComment", "",
-                  "headerFooter"});
+                  "editHeader", "editFooter", "insertPageNumber", "insertPageCount",
+                  "closeHeaderFooter", "headerFooter"});
     auto *controls = insert->addMenu("Content control");
     for (const auto *id : {"controlRichText", "controlPlainText", "controlCheckBox", "controlDropDown",
                            "controlComboBox", "controlDate"})

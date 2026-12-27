@@ -208,7 +208,8 @@ struct Shaper::Impl {
             for (int32_t pos = static_cast<int32_t>(begin); pos < static_cast<int32_t>(end);) {
                 UChar32 cp;
                 U16_NEXT(text.data(), pos, static_cast<int32_t>(end), cp);
-                if (cp != 0x200d && !(cp >= 0xfe00 && cp <= 0xfe0f) &&
+                // A tab is a gap in the text's own font, which need not have a glyph for it.
+                if (cp != u'\t' && cp != 0x200d && !(cp >= 0xfe00 && cp <= 0xfe0f) &&
                     !FT_Get_Char_Index(faces[i].face, cp))
                     score += 10000;
             }

@@ -98,9 +98,10 @@ void picturePlacementDialog(PageView *view, QWidget *parent) {
 // The style Rename/Delete act on: the character style of the text at the caret if it
 // has one, otherwise the caret paragraph's style.
 std::string caretStyle(PageView *view) {
-    const auto &document = view->document();
-    const auto &characterStyle = document.runAt(view->selection().focus).characterStyle;
-    return characterStyle.empty() ? document.paragraphs[view->selection().focus.paragraph].style
+    const auto &document = view->activeDocument();
+    const auto focus = view->activeSelection().focus;
+    const auto &characterStyle = document.runAt(focus).characterStyle;
+    return characterStyle.empty() ? document.paragraphs[focus.paragraph].style
                                   : characterStyle;
 }
 QString styleName(PageView *view, const std::string &id) {
@@ -131,9 +132,9 @@ QString askStyleName(QWidget *window, PageView *view, const QString &title, cons
     }
 }
 bool selectedList(PageView *view, ListKind kind) {
-    const auto [first, last] = selectedParagraphs(view->selection());
+    const auto [first, last] = selectedParagraphs(view->activeSelection());
     for (auto i = first; i <= last; ++i)
-        if (view->document().paragraphs[i].list != kind)
+        if (view->activeDocument().paragraphs[i].list != kind)
             return false;
     return true;
 }
@@ -164,7 +165,8 @@ void insertTableDialog(PageView *view, QWidget *parent) {
 // Line spacing as in Word's Paragraph dialog: a multiple of the font's own line height, or a
 // height in points, exact or a minimum.
 void lineSpacingDialog(PageView *view, QWidget *parent) {
-    const auto &current = view->document().paragraphs[selectedParagraphs(view->selection()).first];
+    const auto &current =
+        view->activeDocument().paragraphs[selectedParagraphs(view->activeSelection()).first];
     const auto fixed = current.lineHeight;
     QDialog dialog(parent);
     dialog.setWindowTitle("Line spacing");
@@ -1306,6 +1308,16 @@ Commands::Commands(PageView *view, QWidget *window) : QObject(window), view_(vie
     create("headerFooter", "Header and footer…", "Insert",
            [this, view] { headerFooterDialog(view, window_); })
         ->setIconText("Header & footer");
+    for (const bool header : {true, false})
+        create(header ? "editHeader" : "editFooter", header ? "Edit header" : "Edit footer", "Insert",
+               [view, header] { view->editBand(view->caret().page, header); },
+               header ? "Or double-click the top of a page" : "Or double-click the bottom of a page");
+    create("insertPageNumber", "Insert page number", "Insert", [view] { view->insertText("{PAGE}"); },
+           "In a header or footer");
+    create("insertPageCount", "Insert page count", "Insert",
+           [view] { view->insertText("{NUMPAGES}"); }, "In a header or footer");
+    create("closeHeaderFooter", "Close header and footer", "Insert", [view] { view->closeBand(); },
+           "Esc");
 
     // Page setup.
     auto page = [view](const std::function<void(PageStyle &)> &change) {
@@ -1385,8 +1397,12 @@ void Commands::refreshIcons() {
     get("picture")->setIcon(pictureIcon(ink));
 }
 void Commands::sync() {
+    const bool band = view_->editedBand() != nullptr;
+    for (const auto *id : {"insertPageNumber", "insertPageCount", "closeHeaderFooter"})
+        get(id)->setEnabled(band);
     const auto &s = view_->typingStyle();
-    const auto &p = view_->document().paragraphs[selectedParagraphs(view_->selection()).first];
+    const auto &p =
+        view_->activeDocument().paragraphs[selectedParagraphs(view_->activeSelection()).first];
     get("bold")->setChecked(s.bold);
     get("italic")->setChecked(s.italic);
     get("underline")->setChecked(s.underline);
@@ -1419,10 +1435,10 @@ void Commands::sync() {
                                        : QString("Rename style…"));
     get("deleteStyle")->setText(custom ? "Delete style “" + styleName(view_, target) + "”"
                                        : QString("Delete style"));
-    const auto selection = view_->selection();
+    const auto selection = view_->activeSelection();
     get("newCharacterStyle")->setEnabled(selection.anchor != selection.focus);
     get("removeCharacterStyle")->setEnabled(
-        !view_->document().runAt(selection.focus).characterStyle.empty() ||
+        !view_->activeDocument().runAt(selection.focus).characterStyle.empty() ||
         selection.anchor != selection.focus);
     for (double value : {1.0, 1.15, 1.5, 2.0})
         get("lineSpacing" + QString::number(value).remove('.'))

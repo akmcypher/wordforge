@@ -26,11 +26,29 @@ class PageView : public QAbstractScrollArea {
     const Document &document() const {
         return editor_.document;
     }
+    // Editing a header or footer in place: the caret, typing and formatting go to it until it
+    // is closed. `page` counts from 0. False where the document's protection forbids it.
+    bool editBand(std::size_t page, bool header);
+    void closeBand();
+    const BandPlace *editedBand() const {
+        return band_ ? &band_->place : nullptr;
+    }
+    // What the caret is in: the document, or a draft of the header or footer being edited.
+    const Document &activeDocument() const {
+        return active().document;
+    }
+    Selection activeSelection() const {
+        return active().selection;
+    }
+    // The caret's place on its page.
+    Layout::Caret caret() const {
+        return activeLayout().caret(displayCaret_);
+    }
     Selection selection() const {
         return editor_.selection;
     }
     const CharacterStyle &typingStyle() const {
-        return editor_.typingStyle;
+        return active().typingStyle;
     }
     const Layout &layout() const {
         return layout_;
@@ -93,11 +111,11 @@ class PageView : public QAbstractScrollArea {
     bool resizePicture(double width, double height);
     bool setPicturePlacement(std::optional<FloatingImage>);
     std::optional<std::uint64_t> selectedFootnote() const {
-        return editor_.selectedFootnote();
+        return active().selectedFootnote();
     }
     bool insertFootnote(const std::u16string &text, bool endnote = false);
     std::optional<Equation> selectedEquation() const {
-        return editor_.selectedEquation();
+        return active().selectedEquation();
     }
     bool insertEquation(const Equation &);
     bool setEquation(const Equation &);
@@ -105,7 +123,7 @@ class PageView : public QAbstractScrollArea {
     // Content controls and editing restrictions. Filling in a control (its check box, item or
     // date) follows the document's protection; each refused change returns false.
     const ContentControl *contentControlAtCaret() const {
-        return editor_.contentControlAt();
+        return active().contentControlAt();
     }
     bool insertContentControl(ContentControlKind);
     bool setContentControlProperties(const ContentControl &);
@@ -130,10 +148,10 @@ class PageView : public QAbstractScrollArea {
     // Links: `target` on the selection (or `text` inserted at the caret); empty removes.
     bool setLink(const std::string &target, const std::u16string &text = {});
     std::string linkAtCaret() const {
-        return editor_.linkAt();
+        return active().linkAt();
     }
     std::optional<Selection> linkRange() const {
-        return editor_.linkRange();
+        return active().linkRange();
     }
     // The link under a document position, or empty.
     // The tracked change at a position, for its tooltip: what, who and when; empty for none.
@@ -150,7 +168,7 @@ class PageView : public QAbstractScrollArea {
     bool rejectAllChanges();
     bool nextChange();
     bool selectionHasChanges() const {
-        return editor_.selectionHasChanges();
+        return active().selectionHasChanges();
     }
     bool setCommentText(std::uint64_t id, const std::u16string &text);
     bool deleteComment(std::uint64_t id);
@@ -159,7 +177,7 @@ class PageView : public QAbstractScrollArea {
     void selectRange(Selection);
     bool setFootnoteText(std::uint64_t id, const std::u16string &text);
     std::optional<InlineImage> selectedImage() const {
-        return editor_.selectedImage();
+        return active().selectedImage();
     }
     // Spell checking marks misspelled words with a red wavy underline; right-click
     // offers suggestions. The word being typed is not marked until the caret leaves it.
@@ -184,7 +202,7 @@ class PageView : public QAbstractScrollArea {
     // Replaces [start, end) in a paragraph as one undoable edit (spelling suggestions).
     bool replaceRange(std::size_t paragraph, std::size_t start, std::size_t end, const QString &);
     std::optional<TableCell> selectedCell() const {
-        return editor_.selectedCell();
+        return active().selectedCell();
     }
     bool insertTable(std::size_t rows, std::size_t columns);
     bool tableRow(bool insert, bool before = false);
@@ -223,6 +241,7 @@ class PageView : public QAbstractScrollArea {
     void keyPressEvent(QKeyEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
+    void mouseDoubleClickEvent(QMouseEvent *) override;
     void inputMethodEvent(QInputMethodEvent *) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery) const override;
     void focusInEvent(QFocusEvent *) override;
@@ -234,7 +253,43 @@ class PageView : public QAbstractScrollArea {
     }
 
   private:
+    // What an edit touches, for the document's protection: text in a range, comments, the
+    // undo history, accepting or rejecting changes, or anything else (formatting, tables,
+    // styles). Document: settings of the whole document, which do not depend on the caret.
+    enum class Edit { Structure, Text, Comment, History, Review, Fill, Protection, Document };
     Editor editor_;
+    // The header or footer being edited: an editor of a draft of it, which every change is
+    // copied from into the document, and the draft's lines on page `page`. The document's
+    // undo history covers it; the draft's own is not used.
+    struct BandEdit {
+        BandPlace place;
+        std::size_t page = 0;
+        Editor editor;
+        Layout layout;
+    };
+    std::optional<BandEdit> band_;
+    bool committingBand_ = false;
+    const Editor &active() const {
+        return band_ ? band_->editor : editor_;
+    }
+    const Layout &activeLayout() const {
+        return band_ ? band_->layout : layout_;
+    }
+    void layOutBand();
+    // Reads the draft from the document again, after an undo; closes it if its page is gone.
+    void reloadBand();
+    // Finds a page showing the band being edited; false if there is none.
+    bool placeBand();
+    bool changeBand(const std::function<void(Editor &)> &);
+    // Changes the header or footer being edited, or the document.
+    bool edit(const std::function<void(Editor &)> &, Edit = Edit::Structure,
+              std::optional<Selection> range = std::nullopt);
+    // Where the header ends and the text begins on a page (or the text ends and the footer
+    // begins), from the page's top.
+    double bandEdge(std::size_t page, bool header) const;
+    // The header (true) or footer (false) area at a point; nullopt for the text.
+    std::optional<bool> bandAt(QPointF, std::size_t &page) const;
+    void paintBandFrame(QPainter &);
     // While background pagination runs, its thread alone uses the shaper and the engine.
     // Everything else reaches them through shaper() and engine(), which stop it first.
     Shaper shaper_;
@@ -292,10 +347,6 @@ class PageView : public QAbstractScrollArea {
     bool sceneDirty_ = true, selectionDirty_ = true;
     QRect caretRectangle() const;
     void invalidateScene();
-    // What an edit touches, for the document's protection: text in a range, comments, the
-    // undo history, accepting or rejecting changes, or anything else (formatting, tables,
-    // styles, document settings).
-    enum class Edit { Structure, Text, Comment, History, Review, Fill, Protection };
     bool change(const std::function<void(Editor &)> &, Edit = Edit::Structure,
                 std::optional<Selection> range = std::nullopt);
     bool allowed(Edit, std::optional<Selection> range) const;

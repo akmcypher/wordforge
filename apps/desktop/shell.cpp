@@ -125,7 +125,8 @@ CompactToolbar::CompactToolbar(PageView *view, Commands &commands, QMenu *insert
 
     auto sync = [=] {
         const auto &s = view->typingStyle();
-        const auto &p = view->document().paragraphs[selectedParagraphs(view->selection()).first];
+        const auto &p =
+            view->activeDocument().paragraphs[selectedParagraphs(view->activeSelection()).first];
         QSignalBlocker f(family), z(size), st(styles);
         const auto name = QString::fromStdString(s.family);
         const auto index = family->findText(name, Qt::MatchFixedString);
@@ -366,7 +367,8 @@ FormatPanel::FormatPanel(PageView *view, Commands &commands, QWidget *parent)
     column->addStretch(1);
 
     auto sync = [=] {
-        const auto &p = view->document().paragraphs[selectedParagraphs(view->selection()).first];
+        const auto &p =
+            view->activeDocument().paragraphs[selectedParagraphs(view->activeSelection()).first];
         const auto page = view->sectionPage();
         QSignalBlocker s(spacing), i(indent), fl(firstLine), ri(rightIndent), b(before),
             a(after), m(margins), o(orientation), pa(paper), c(columns),

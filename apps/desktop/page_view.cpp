@@ -126,7 +126,7 @@ void PageView::updateScrollbars() {
         0, std::max(0, static_cast<int>(widestPage() * scale() + 48) - viewport()->width()));
 }
 void PageView::revealCaret() {
-    const auto caret = layout_.caret(displayCaret_);
+    const auto caret = this->caret();
     const auto top = pageTop(caret.page) + caret.y * scale(), bottom = top + caret.height * scale();
     if (top < 12)
         verticalScrollBar()->setValue(verticalScrollBar()->value() + static_cast<int>(top - 12));
@@ -141,8 +141,25 @@ void PageView::revealCaret() {
                                         static_cast<int>(x - viewport()->width() + 12));
 }
 void PageView::refresh(bool content) {
-    displayCaret_ = editor_.selection.focus;
-    if (preedit_.isEmpty())
+    displayCaret_ = active().selection.focus;
+    if (band_ && !preedit_.isEmpty()) {
+        // The document with the header as it would be with the text being composed.
+        Editor preview;
+        preview.reset(band_->editor.document);
+        preview.selection = band_->editor.selection;
+        preview.typingStyle = band_->editor.typingStyle;
+        preview.typingStyle.underline = true;
+        preview.replace(preedit_.toStdU16String());
+        Editor shown;
+        shown.reset(editor_.document);
+        shown.setBand(band_->place, preview.document, engine().plainBandHeight(editor_.document));
+        LayoutEngine previewEngine(shaper());
+        layout_ = previewEngine.compose(shown.document);
+        displayCaret_ = preview.selection.focus;
+        band_->layout =
+            previewEngine.layoutBand(preview.document, layout_, band_->page, band_->place.header,
+                                     sectionPageAt(shown.document, band_->place.section));
+    } else if (preedit_.isEmpty())
         layout_ = engine().compose(
             editor_.document,
             ComposeLimit{std::numeric_limits<std::size_t>::max(), {}, 0, keepInView(editor_)});
@@ -158,9 +175,210 @@ void PageView::refresh(bool content) {
         displayCaret_ = preview.selection.focus;
     }
     renderer_.synchronize(layout_);
+    if (preedit_.isEmpty())
+        layOutBand();
     invalidateScene();
     emit layoutChanged();
     present(content);
+}
+void PageView::layOutBand() {
+    if (band_)
+        band_->layout =
+            engine().layoutBand(band_->editor.document, layout_, band_->page, band_->place.header,
+                                sectionPageAt(editor_.document, band_->place.section));
+}
+bool PageView::placeBand() {
+    const auto &place = band_->place;
+    const auto shows = [&](std::size_t page) {
+        const auto &shown = layout_.pageBands[page];
+        return shown.section == place.section &&
+               layout_.bandPlace(editor_.document, page, place.header) == place;
+    };
+    if (band_->page < layout_.pageBands.size() && shows(band_->page))
+        return true;
+    for (std::size_t page = 0; page < layout_.pageBands.size(); ++page)
+        if (shows(page)) {
+            band_->page = page;
+            return true;
+        }
+    return false;
+}
+void PageView::reloadBand() {
+    if (!band_)
+        return;
+    if (!placeBand()) {
+        band_.reset();
+        return;
+    }
+    auto &editor = band_->editor;
+    auto selection = editor.selection;
+    editor.reset(bandDraft(editor_.document, band_->place));
+    const auto &paragraphs = std::as_const(editor.document.paragraphs);
+    for (auto *position : {&selection.anchor, &selection.focus}) {
+        position->paragraph = std::min(position->paragraph, paragraphs.size() - 1);
+        const auto &paragraph = paragraphs[position->paragraph];
+        const auto text = paragraph.text();
+        auto offset = std::min(position->offset, text.size());
+        const auto stops = paragraph.boundaries();
+        offset = *std::prev(std::upper_bound(stops.begin(), stops.end(), offset));
+        position->offset = outsideBandField(text, offset, 0);
+    }
+    editor.selection = selection;
+    editor.typingStyle = editor.document.styleAt(selection.focus);
+}
+bool PageView::editBand(std::size_t page, bool header) {
+    if (page >= layout_.pageCount || !allowed(Edit::Structure, std::nullopt)) {
+        if (page < layout_.pageCount)
+            emit editRefused("This part of the document is protected (" + protectionSummary() + ")");
+        return false;
+    }
+    if (auto *input = QApplication::inputMethod())
+        input->commit();
+    restorePages(page, page);
+    BandEdit next;
+    next.page = page;
+    next.place = layout_.bandPlace(editor_.document, page, header);
+    next.editor.reset(bandDraft(editor_.document, next.place));
+    // The document's own caret waits in the same section, whose page settings are then the
+    // ones shown and changed.
+    const auto start = sectionStart(editor_.document, next.place.section);
+    const auto caret = editor_.selection.focus.paragraph;
+    bool inside = caret >= start;
+    for (auto i = start; inside && i < caret; ++i)
+        inside = !std::as_const(editor_.document.paragraphs)[i].sectionBreak;
+    if (!inside)
+        editor_.selection = {{start, 0}, {start, 0}};
+    band_ = std::move(next);
+    layOutBand();
+    displayCaret_ = {};
+    invalidateScene();
+    present(false);
+    return true;
+}
+void PageView::closeBand() {
+    if (!band_)
+        return;
+    if (auto *input = QApplication::inputMethod())
+        input->commit();
+    const bool composing = !preedit_.isEmpty();
+    preedit_.clear();
+    band_.reset();
+    displayCaret_ = editor_.selection.focus;
+    // Stay on the page the header was on; the document's caret may be elsewhere.
+    const auto x = horizontalScrollBar()->value(), y = verticalScrollBar()->value();
+    invalidateScene();
+    if (composing)
+        refresh(false);
+    else
+        present(false);
+    horizontalScrollBar()->setValue(x);
+    verticalScrollBar()->setValue(y);
+}
+bool PageView::edit(const std::function<void(Editor &)> &command, Edit kind,
+                    std::optional<Selection> range) {
+    return band_ ? changeBand(command) : change(command, kind, range);
+}
+bool PageView::changeBand(const std::function<void(Editor &)> &command) {
+    const auto before = band_->editor;
+    try {
+        auto &editor = band_->editor;
+        const auto revision = editor.document.revision;
+        command(editor);
+        const auto text = [&](Position p) {
+            return std::as_const(editor.document.paragraphs)[p.paragraph].text();
+        };
+        for (auto *position : {&editor.selection.anchor, &editor.selection.focus})
+            position->offset = outsideBandField(text(*position), position->offset, 1);
+        if (editor.document.revision == revision && preedit_.isEmpty()) {
+            displayCaret_ = editor.selection.focus;
+            present(false);
+            return true;
+        }
+        try {
+            bandContent(editor.document);
+        } catch (const std::invalid_argument &unsupported) {
+            band_->editor = before;
+            emit editRefused(unsupported.what());
+            return false;
+        }
+        const auto height = engine().plainBandHeight(editor_.document);
+        committingBand_ = true;
+        const bool done = change(
+            [&](Editor &candidate) { candidate.setBand(band_->place, editor.document, height); });
+        committingBand_ = false;
+        if (done)
+            return true;
+    } catch (const std::exception &error) {
+        committingBand_ = false;
+        emit errorOccurred(QString::fromUtf8(error.what()));
+    }
+    if (band_) {
+        band_->editor = before;
+        refresh(false);
+    }
+    return false;
+}
+double PageView::bandEdge(std::size_t page, bool header) const {
+    const auto &sheet = layout_.pageStyle(page);
+    double edge = header ? sheet.marginTop : sheet.height - sheet.marginBottom;
+    const auto widen = [&](const Line &line) {
+        const auto &runs = line.shaped.runs;
+        if (line.page != page || (!runs.empty() && runs.front().image && runs.front().image->floating))
+            return;
+        const auto top = line.baseline - line.shaped.ascent;
+        if ((top + line.height / 2 < sheet.height / 2) != header)
+            return;
+        edge = header ? std::max(edge, top + line.height) : std::min(edge, top);
+    };
+    for (auto line = std::lower_bound(layout_.bands.begin(), layout_.bands.end(), page,
+                                      [](const Line &l, std::size_t p) { return l.page < p; });
+         line != layout_.bands.end() && line->page == page; ++line)
+        widen(*line);
+    if (band_ && band_->page == page && band_->place.header == header)
+        for (const auto &line : band_->layout.lines)
+            widen(line);
+    return edge;
+}
+std::optional<bool> PageView::bandAt(QPointF point, std::size_t &page) const {
+    page = pageAtY(point.y());
+    const double y = (point.y() - pageTop(page)) / scale();
+    if (y >= 0 && y < bandEdge(page, true))
+        return true;
+    if (y > bandEdge(page, false) && y <= layout_.pageStyle(page).height)
+        return false;
+    return std::nullopt;
+}
+void PageView::paintBandFrame(QPainter &painter) {
+    if (!band_)
+        return;
+    // The rest is dimmed, and a dashed line and a label show what is edited, as in Word.
+    for (auto page = pageAtY(0); page < layout_.pageCount && pageTop(page) < viewport()->height();
+         ++page) {
+        const auto &sheet = layout_.pageStyle(page);
+        const double left = pageLeft(page), width = sheet.width * scale();
+        const auto y = [&](double points) { return pageTop(page) + points * scale(); };
+        const double header = bandEdge(page, true), footer = bandEdge(page, false);
+        painter.fillRect(QRectF(left, y(header), width, (footer - header) * scale()),
+                         QColor(255, 255, 255, 140));
+        for (const bool top : {true, false}) {
+            const auto place = layout_.bandPlace(editor_.document, page, top);
+            const double edge = y(top ? header : footer);
+            const QColor ink(0x5b, 0x6b, 0x8c);
+            painter.setPen(QPen(ink, 1, Qt::DashLine));
+            painter.drawLine(QPointF(left, edge), QPointF(left + width, edge));
+            auto label = place.kind == BandKind::First  ? QString(top ? "First-page header" : "First-page footer")
+                         : place.kind == BandKind::Even ? QString(top ? "Even-page header" : "Even-page footer")
+                                                        : QString(top ? "Header" : "Footer");
+            if (sectionBands(editor_.document))
+                label += QString(" · section %1").arg(place.section + 1);
+            const auto size = painter.fontMetrics().size(0, label) + QSize(12, 4);
+            const QRectF tag(left, top ? edge : edge - size.height(), size.width(), size.height());
+            painter.fillRect(tag, page == band_->page && top == band_->place.header
+                                      ? QColor(0xc9, 0xd6, 0xf0) : QColor(0xe4, 0xe8, 0xf0));
+            painter.setPen(ink);
+            painter.drawText(tag, Qt::AlignCenter, label);
+        }
+    }
 }
 ComposeLimit PageView::viewLimit(const Editor &editor, std::size_t pages) const {
     if (!pages)
@@ -327,6 +545,8 @@ void PageView::takeBackgroundSlice(std::uint64_t run) {
         showContinued(std::move(*slice));
     if (!background_ && !layout_.complete)
         pagination_.start();
+    if (!background_ && layout_.complete)
+        layOutBand(); // it may show the page count, now known
 }
 void PageView::stopBackground() {
     if (!background_)
@@ -444,6 +664,8 @@ Selection PageView::eraseRange(bool backward) const {
     return range;
 }
 bool PageView::allowed(Edit kind, std::optional<Selection> range) const {
+    if (band_)
+        range = editor_.selection;
     const auto &protection = editor_.document.protection;
     switch (kind) {
     case Edit::History:
@@ -465,12 +687,17 @@ bool PageView::allowed(Edit kind, std::optional<Selection> range) const {
     case Edit::Review:
         return protection.mode == ProtectionMode::None && editor_.structureEditable();
     case Edit::Structure:
+    case Edit::Document:
         return editor_.structureEditable();
     }
     return false;
 }
 bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
                       std::optional<Selection> range) {
+    if (band_ && !committingBand_ && kind != Edit::History && kind != Edit::Document) {
+        emit editRefused("This is not available in headers and footers. Press Esc to return to the text.");
+        return false;
+    }
     if (!allowed(kind, range)) {
         const auto summary = protectionSummary();
         emit editRefused(summary.isEmpty() ? QString("This content control cannot be edited here")
@@ -488,7 +715,7 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
         command(candidate);
         if (candidate.document.revision == revision && preedit_.isEmpty()) {
             editor_ = std::move(candidate);
-            displayCaret_ = editor_.selection.focus;
+            displayCaret_ = active().selection.focus;
             present(false);
             return true;
         }
@@ -501,7 +728,12 @@ bool PageView::change(const std::function<void(Editor &)> &command, Edit kind,
         editor_ = std::move(candidate);
         layout_ = std::move(nextLayout);
         preedit_.clear();
-        displayCaret_ = editor_.selection.focus;
+        if (committingBand_ ? !placeBand() : false)
+            band_.reset();
+        if (!committingBand_)
+            reloadBand();
+        layOutBand();
+        displayCaret_ = active().selection.focus;
         emit layoutChanged();
         present(revision != editor_.document.revision);
         return true;
@@ -518,6 +750,7 @@ void PageView::setDocument(Document d) {
 void PageView::setDocument(ValidatedDocument d, LayoutEngine::Prepared prepared) {
     Editor candidate = editor_;
     candidate.reset(std::move(d));
+    band_.reset();
     try {
         // The first screen of pages; the rest is composed between events.
         const auto screen = static_cast<std::size_t>(
@@ -554,6 +787,7 @@ bool PageView::findNext(const QString &query) {
     const auto needle = query.toStdU16String();
     if (needle.empty() || needle.find(u'\n') != std::u16string::npos)
         return false;
+    closeBand();
     if (auto *input = QApplication::inputMethod())
         input->commit();
     const auto from = std::max(editor_.selection.anchor, editor_.selection.focus);
@@ -592,13 +826,13 @@ bool PageView::replaceCurrent(const QString &query, const QString &replacement) 
     return editor_.document.revision != revision;
 }
 void PageView::insertText(const QString &text) {
-    change([&](Editor &candidate) { candidate.replace(text.toStdU16String()); }, Edit::Text);
+    edit([&](Editor &candidate) { candidate.replace(text.toStdU16String()); }, Edit::Text);
 }
 bool PageView::insertPicture(const QString &path) {
     try {
         auto resource = std::make_shared<const ImageResource>(loadPicture(path));
         const auto page = sectionPage();
-        const auto &paragraph = document().paragraphs[selection().focus.paragraph];
+        const auto &paragraph = activeDocument().paragraphs[activeSelection().focus.paragraph];
         const auto maxWidth = writingWidth();
         const auto maxHeight =
             page.contentHeight() / paragraph.lineSpacing - typingStyle().size;
@@ -606,7 +840,7 @@ bool PageView::insertPicture(const QString &path) {
         const auto fit = std::min({1.0, 360.0 / width, maxWidth / width, maxHeight / height});
         width *= fit;
         height *= fit;
-        return change([&](Editor &candidate) {
+        return edit([&](Editor &candidate) {
             candidate.insertImage(resource, width, height,
                                   QFileInfo(path).fileName().toStdString());
         });
@@ -618,7 +852,7 @@ bool PageView::insertPicture(const QString &path) {
 bool PageView::replacePicture(const QString &path) {
     try {
         auto image = loadPicture(path);
-        return change([&](Editor &candidate) { candidate.replaceImage(std::move(image)); });
+        return edit([&](Editor &candidate) { candidate.replaceImage(std::move(image)); });
     } catch (const std::exception &error) {
         emit errorOccurred(QString::fromUtf8(error.what()));
         return false;
@@ -634,11 +868,11 @@ bool PageView::compressPicture(int dpi) {
         const auto pixels = [dpi](double points) {
             return std::max(1, static_cast<int>(std::round(points * dpi / 72)));
         };
-        auto image = downsamplePicture(*document().images.at(picture->resourceId),
+        auto image = downsamplePicture(*activeDocument().images.at(picture->resourceId),
                                        pixels(picture->width), pixels(picture->height));
         if (!image)
             return false;
-        return change([&](Editor &candidate) { candidate.replaceImage(std::move(*image)); });
+        return edit([&](Editor &candidate) { candidate.replaceImage(std::move(*image)); });
     } catch (const std::exception &error) {
         emit errorOccurred(QString::fromUtf8(error.what()));
         return false;
@@ -668,7 +902,7 @@ bool PageView::setTrackChanges(bool on) {
         emit editRefused("This document is protected: changes are tracked");
         return false;
     }
-    return change([on](Editor &candidate) { candidate.setTrackChanges(on); });
+    return change([on](Editor &candidate) { candidate.setTrackChanges(on); }, Edit::Document);
 }
 bool PageView::acceptChanges() {
     bool found = false;
@@ -687,6 +921,7 @@ bool PageView::rejectAllChanges() {
     return change([](Editor &candidate) { candidate.rejectAllChanges(); }, Edit::Review);
 }
 bool PageView::nextChange() {
+    closeBand();
     if (!editor_.nextChange())
         return false;
     selectRange(editor_.selection);
@@ -708,6 +943,7 @@ std::optional<std::uint64_t> PageView::commentAtCaret() const {
     return found;
 }
 void PageView::selectRange(Selection range) {
+    closeBand();
     moveCaret(range.anchor, false);
     moveCaret(range.focus, true);
     setFocus();
@@ -963,7 +1199,7 @@ bool PageView::shadeCells(std::uint32_t color) {
 }
 double PageView::writingWidth() const {
     const auto page = sectionPage();
-    const auto &paragraph = document().paragraphs[selection().focus.paragraph];
+    const auto &paragraph = activeDocument().paragraphs[activeSelection().focus.paragraph];
     double width = (page.contentWidth() -
                     static_cast<double>(page.columns - 1) * page.columnGap) /
                    static_cast<double>(page.columns);
@@ -986,11 +1222,11 @@ double PageView::writingWidth() const {
            paragraph.indentRight - (paragraph.list == ListKind::None ? 0 : 36);
 }
 bool PageView::setPicturePlacement(std::optional<FloatingImage> placement) {
-    return change([&](Editor &candidate) { candidate.setImagePlacement(placement); });
+    return edit([&](Editor &candidate) { candidate.setImagePlacement(placement); });
 }
 
 bool PageView::resizePicture(double width, double height) {
-    return change([&](Editor &candidate) { candidate.resizeImage(width, height); });
+    return edit([&](Editor &candidate) { candidate.resizeImage(width, height); });
 }
 std::uint64_t PageView::addBookmark(const QString &name) {
     std::uint64_t id = 0;
@@ -1002,6 +1238,7 @@ void PageView::removeBookmark(std::uint64_t id) {
     change([id](Editor &candidate) { candidate.removeBookmark(id); });
 }
 bool PageView::goToBookmark(std::uint64_t id) {
+    closeBand();
     if (auto *input = QApplication::inputMethod())
         input->commit();
     if (!editor_.goToBookmark(id))
@@ -1039,22 +1276,22 @@ QImage PageView::pageThumbnail(std::size_t page, QSize bounds) {
     return {};
 }
 void PageView::format(const std::function<void(CharacterStyle &)> &command) {
-    change([&](Editor &candidate) { candidate.format(command); });
+    edit([&](Editor &candidate) { candidate.format(command); });
 }
 void PageView::align(Alignment alignment) {
-    change([&](Editor &candidate) { candidate.align(alignment); });
+    edit([&](Editor &candidate) { candidate.align(alignment); });
 }
 void PageView::formatParagraph(const std::function<void(ParagraphFormat &)> &command) {
-    change([&](Editor &candidate) { candidate.formatParagraph(command); });
+    edit([&](Editor &candidate) { candidate.formatParagraph(command); });
 }
 void PageView::applyPreset(ParagraphPreset preset) {
-    change([&](Editor &candidate) { candidate.applyPreset(preset); });
+    edit([&](Editor &candidate) { candidate.applyPreset(preset); });
 }
 void PageView::updateStyleFromSelection() {
     change([](Editor &candidate) { candidate.updateStyleFromSelection(); });
 }
 void PageView::applyStyle(const std::string &id) {
-    change([&](Editor &candidate) { candidate.applyStyle(id); });
+    edit([&](Editor &candidate) { candidate.applyStyle(id); });
 }
 bool PageView::createStyleFromSelection(const QString &name) {
     return change([&](Editor &candidate) { candidate.createStyleFromSelection(name.toStdString()); });
@@ -1064,7 +1301,7 @@ bool PageView::createCharacterStyleFromSelection(const QString &name) {
         [&](Editor &candidate) { candidate.createCharacterStyleFromSelection(name.toStdString()); });
 }
 void PageView::applyCharacterStyle(const std::string &id) {
-    change([&](Editor &candidate) { candidate.applyCharacterStyle(id); });
+    edit([&](Editor &candidate) { candidate.applyCharacterStyle(id); });
 }
 bool PageView::renameStyle(const std::string &id, const QString &name) {
     return change([&](Editor &candidate) { candidate.renameStyle(id, name.toStdString()); });
@@ -1073,13 +1310,13 @@ bool PageView::deleteStyle(const std::string &id) {
     return change([&](Editor &candidate) { candidate.deleteStyle(id); });
 }
 void PageView::clearCharacterFormatting() {
-    change([](Editor &candidate) { candidate.clearCharacterFormatting(); });
+    edit([](Editor &candidate) { candidate.clearCharacterFormatting(); });
 }
 void PageView::insertPageBreak() {
     change([](Editor &candidate) { candidate.insertPageBreak(); });
 }
 void PageView::setPage(PageStyle page) {
-    change([&](Editor &candidate) { candidate.setPage(page); });
+    change([&](Editor &candidate) { candidate.setPage(page); }, Edit::Document);
 }
 void PageView::setHeaders(PageStyle page, bool perSection) {
     change([&](Editor &candidate) {
@@ -1087,7 +1324,7 @@ void PageView::setHeaders(PageStyle page, bool perSection) {
             e.setBandsPerSection(perSection);
             e.setPage(page);
         });
-    });
+    }, Edit::Document);
 }
 void PageView::undo() {
     change([&](Editor &candidate) { candidate.undo(); }, Edit::History);
@@ -1096,13 +1333,13 @@ void PageView::redo() {
     change([&](Editor &candidate) { candidate.redo(); }, Edit::History);
 }
 QString PageView::selectedText() const {
-    const auto start = std::min(editor_.selection.anchor, editor_.selection.focus),
-               end = std::max(editor_.selection.anchor, editor_.selection.focus);
+    const auto start = std::min(active().selection.anchor, active().selection.focus),
+               end = std::max(active().selection.anchor, active().selection.focus);
     std::u16string result;
     for (auto i = start.paragraph; i <= end.paragraph; ++i) {
         if (i > start.paragraph)
             result += u'\n';
-        auto text = editor_.document.paragraphs[i].text();
+        auto text = active().document.paragraphs[i].text();
         const auto a = i == start.paragraph ? start.offset : 0,
                    b = i == end.paragraph ? end.offset : text.size();
         result += text.substr(a, b - a);
@@ -1110,12 +1347,12 @@ QString PageView::selectedText() const {
     return QString::fromStdU16String(result);
 }
 void PageView::copy() {
-    if (editor_.selection.anchor == editor_.selection.focus)
+    if (active().selection.anchor == active().selection.focus)
         return;
     // Plain text for any application, HTML so formatting survives a paste.
     auto *data = new QMimeData;
     data->setText(selectedText());
-    data->setHtml(fragmentToHtml(editor_.copySelection()));
+    data->setHtml(fragmentToHtml(active().copySelection()));
     QApplication::clipboard()->setMimeData(data);
 }
 void PageView::cut() {
@@ -1128,9 +1365,16 @@ void PageView::paste() {
         return;
     if (data->hasHtml()) {
         try {
-            const auto fragment = fragmentFromHtml(data->html(), editor_.typingStyle);
+            auto fragment = fragmentFromHtml(data->html(), typingStyle());
+            if (band_) // headers hold neither lists nor links
+                for (auto &paragraph : fragment) {
+                    paragraph.list = ListKind::None;
+                    paragraph.listId = paragraph.listLevel = 0;
+                    for (auto &run : paragraph.runs)
+                        run.link.clear();
+                }
             if (!fragment.empty() &&
-                change([&](Editor &candidate) { candidate.insertFragment(fragment); }, Edit::Text))
+                edit([&](Editor &candidate) { candidate.insertFragment(fragment); }, Edit::Text))
                 return;
         } catch (const std::exception &error) {
             emit errorOccurred(QString::fromUtf8(error.what()));
@@ -1140,12 +1384,12 @@ void PageView::paste() {
     insertText(data->text());
 }
 void PageView::selectAll() {
-    editor_.selection = {
-        {0, 0},
-        {editor_.document.paragraphs.size() - 1, editor_.document.paragraphs.back().text().size()}};
+    auto &editor = band_ ? band_->editor : editor_;
+    const auto &paragraphs = std::as_const(editor.document.paragraphs);
+    editor.selection = {{0, 0}, {paragraphs.size() - 1, paragraphs.back().text().size()}};
     const bool composing = !preedit_.isEmpty();
     preedit_.clear();
-    displayCaret_ = editor_.selection.focus;
+    displayCaret_ = active().selection.focus;
     if (composing)
         refresh(false);
     else
@@ -1165,7 +1409,7 @@ void PageView::invalidateScene() {
     viewport()->update();
 }
 QRect PageView::caretRectangle() const {
-    const auto caret = layout_.caret(displayCaret_);
+    const auto caret = this->caret();
     return QRectF(pageLeft(caret.page) + caret.x * scale(), pageTop(caret.page) + caret.y * scale(), 1.5,
                   caret.height * scale())
         .toAlignedRect()
@@ -1188,7 +1432,8 @@ void PageView::paintEvent(QPaintEvent *) {
             ++last;
         restorePages(pageAtY(0), last);
     }
-    const bool selected = editor_.selection.anchor != editor_.selection.focus && preedit_.isEmpty();
+    const auto selection = activeSelection();
+    const bool selected = selection.anchor != selection.focus && preedit_.isEmpty();
     const bool paintScene = sceneDirty_, paintSelection = selected && selectionDirty_;
     if (paintScene || paintSelection) {
         if (paintSelection && selectionBuffer_.size() != dimensions)
@@ -1247,7 +1492,7 @@ void PageView::paintEvent(QPaintEvent *) {
                 for (const auto &comment : editor_.document.comments)
                     if (const auto range = editor_.commentRange(comment.id))
                         renderer_.drawSelection(*canvas, layout_, *range, page, 0x55f2c230);
-                renderer_.drawSelection(*canvas, layout_, editor_.selection, page);
+                renderer_.drawSelection(*canvas, activeLayout(), selection, page);
                 canvas->restore();
             }
         }
@@ -1263,8 +1508,9 @@ void PageView::paintEvent(QPaintEvent *) {
     if (selected)
         painter.drawImage(QPoint(0, 0), selectionBuffer_);
     paintSpelling(painter);
+    paintBandFrame(painter);
     if (hasFocus() && caretVisible_ && !selected) {
-        const auto caret = layout_.caret(displayCaret_);
+        const auto caret = this->caret();
         painter.fillRect(QRectF(pageLeft(caret.page) + caret.x * scale(),
                                 pageTop(caret.page) + caret.y * scale(), 1.2,
                                 caret.height * scale()),
@@ -1375,6 +1621,19 @@ bool PageView::replaceRange(std::size_t paragraph, std::size_t start, std::size_
 void PageView::contextMenuEvent(QContextMenuEvent *event) {
     QMenu menu(this);
     menu.setObjectName("documentContextMenu");
+    if (band_) {
+        const bool selected = activeSelection().anchor != activeSelection().focus;
+        menu.addAction("Cut", this, &PageView::cut)->setEnabled(selected);
+        menu.addAction("Copy", this, &PageView::copy)->setEnabled(selected);
+        menu.addAction("Paste", this, &PageView::paste);
+        menu.addSeparator();
+        menu.addAction("Insert page number", this, [this] { insertText("{PAGE}"); });
+        menu.addAction("Insert page count", this, [this] { insertText("{NUMPAGES}"); });
+        menu.addSeparator();
+        menu.addAction("Close header and footer", this, &PageView::closeBand);
+        menu.exec(event->globalPos());
+        return;
+    }
     const auto position = positionAt(event->pos());
     const auto &ranges = misspellings(position.paragraph);
     const auto hit = std::find_if(ranges.begin(), ranges.end(), [&](const auto &range) {
@@ -1438,18 +1697,36 @@ void PageView::resizeEvent(QResizeEvent *event) {
 void PageView::moveCaret(Position position, bool extend) {
     if (auto *input = QApplication::inputMethod())
         input->commit();
-    editor_.selection.focus = position;
+    auto &editor = band_ ? band_->editor : editor_;
+    if (band_) // never inside a page number
+        position.offset = outsideBandField(
+            std::as_const(editor.document.paragraphs)[position.paragraph].text(), position.offset,
+            position < editor.selection.focus ? -1 : 1);
+    editor.selection.focus = position;
     if (!extend)
-        editor_.selection.anchor = position;
-    editor_.typingStyle = editor_.document.styleAt(position);
+        editor.selection.anchor = position;
+    editor.typingStyle = editor.document.styleAt(position);
     const bool composing = !preedit_.isEmpty();
     preedit_.clear();
-    displayCaret_ = editor_.selection.focus;
+    displayCaret_ = active().selection.focus;
     if (composing)
         refresh(false);
     else
         present(false);
 }
+namespace {
+// With the caret next to a page number, selects it, so that it is deleted as one.
+void takeField(Editor &editor, bool backward) {
+    auto &[anchor, focus] = editor.selection;
+    if (anchor != focus)
+        return;
+    const auto text = std::as_const(editor.document.paragraphs)[focus.paragraph].text();
+    if (backward)
+        anchor.offset -= bandFieldBefore(text, focus.offset);
+    else
+        focus.offset += bandFieldAfter(text, focus.offset);
+}
+} // namespace
 void PageView::keyPressEvent(QKeyEvent *event) {
     if (event->matches(QKeySequence::Undo)) {
         undo();
@@ -1476,17 +1753,17 @@ void PageView::keyPressEvent(QKeyEvent *event) {
         return;
     }
     if (event->matches(QKeySequence::Bold)) {
-        const bool value = !editor_.typingStyle.bold;
+        const bool value = !active().typingStyle.bold;
         format([value](auto &s) { s.bold = value; });
         return;
     }
     if (event->matches(QKeySequence::Italic)) {
-        const bool value = !editor_.typingStyle.italic;
+        const bool value = !active().typingStyle.italic;
         format([value](auto &s) { s.italic = value; });
         return;
     }
     if (event->matches(QKeySequence::Underline)) {
-        const bool value = !editor_.typingStyle.underline;
+        const bool value = !active().typingStyle.underline;
         format([value](auto &s) {
             s.underline = value;
             s.underlineStyle = UnderlineStyle::Single;
@@ -1498,53 +1775,61 @@ void PageView::keyPressEvent(QKeyEvent *event) {
         (event->key() == Qt::Key_Equal || event->key() == Qt::Key_Plus)) {
         const auto target = event->modifiers().testFlag(Qt::ShiftModifier) ?
             TextBaseline::Superscript : TextBaseline::Subscript;
-        const auto value = editor_.typingStyle.baseline == target ? TextBaseline::Normal : target;
+        const auto value = active().typingStyle.baseline == target ? TextBaseline::Normal : target;
         format([value](auto &s) { s.baseline = value; });
         return;
     }
+    if (band_ && event->key() == Qt::Key_Escape) {
+        closeBand();
+        return;
+    }
     const bool extend = event->modifiers().testFlag(Qt::ShiftModifier);
-    auto position = editor_.selection.focus;
-    const auto text = editor_.document.paragraphs[position.paragraph].text();
+    auto position = active().selection.focus;
+    const auto text = active().document.paragraphs[position.paragraph].text();
     switch (event->key()) {
     case Qt::Key_Backspace:
-        change([&](Editor &candidate) { candidate.eraseBackward(); }, Edit::Text, eraseRange(true));
+        edit([&](Editor &candidate) { if (band_)
+                    takeField(candidate, true);
+                candidate.eraseBackward(); }, Edit::Text, eraseRange(true));
         return;
     case Qt::Key_Delete:
-        change([&](Editor &candidate) { candidate.eraseForward(); }, Edit::Text, eraseRange(false));
+        edit([&](Editor &candidate) { if (band_)
+                    takeField(candidate, false);
+                candidate.eraseForward(); }, Edit::Text, eraseRange(false));
         return;
     case Qt::Key_Return:
     case Qt::Key_Enter:
         if (event->modifiers().testFlag(Qt::ControlModifier))
             insertPageBreak();
         else
-            change([](Editor &candidate) { candidate.insertParagraphBreak(); }, Edit::Text);
+            edit([](Editor &candidate) { candidate.insertParagraphBreak(); }, Edit::Text);
         return;
     case Qt::Key_Tab:
         // In a table, Tab moves to the next cell (adding a row after the last one).
-        if (editor_.selectedCell())
+        if (active().selectedCell())
             change([](Editor &candidate) { candidate.nextCell(); });
         else
             insertText("\t");
         return;
     case Qt::Key_Backtab:
-        if (editor_.selectedCell())
+        if (active().selectedCell())
             change([](Editor &candidate) { candidate.nextCell(true); });
         return;
     case Qt::Key_Left:
         if (position.offset)
             position.offset =
-                previousGrapheme(editor_.document.paragraphs[position.paragraph], position.offset);
+                previousGrapheme(active().document.paragraphs[position.paragraph], position.offset);
         else if (position.paragraph) {
             --position.paragraph;
-            position.offset = editor_.document.paragraphs[position.paragraph].text().size();
+            position.offset = active().document.paragraphs[position.paragraph].text().size();
         }
         moveCaret(position, extend);
         return;
     case Qt::Key_Right:
         if (position.offset < text.size())
             position.offset =
-                nextGrapheme(editor_.document.paragraphs[position.paragraph], position.offset);
-        else if (position.paragraph + 1 < editor_.document.paragraphs.size()) {
+                nextGrapheme(active().document.paragraphs[position.paragraph], position.offset);
+        else if (position.paragraph + 1 < active().document.paragraphs.size()) {
             ++position.paragraph;
             position.offset = 0;
         }
@@ -1555,10 +1840,10 @@ void PageView::keyPressEvent(QKeyEvent *event) {
         if (event->modifiers().testFlag(Qt::ControlModifier))
             position = event->key() == Qt::Key_Home
                            ? Position{}
-                           : Position{editor_.document.paragraphs.size() - 1,
-                                      editor_.document.paragraphs.back().text().size()};
+                           : Position{active().document.paragraphs.size() - 1,
+                                      active().document.paragraphs.back().text().size()};
         else
-            for (const auto &line : layout_.lines)
+            for (const auto &line : activeLayout().lines)
                 if (line.paragraph == position.paragraph && position.offset >= line.start &&
                     position.offset <= line.end) {
                     position.offset = event->key() == Qt::Key_Home ? line.start : line.end;
@@ -1568,8 +1853,14 @@ void PageView::keyPressEvent(QKeyEvent *event) {
         return;
     case Qt::Key_Up:
     case Qt::Key_Down: {
-        const auto caret = layout_.caret(position);
+        const auto caret = activeLayout().caret(position);
         const int direction = event->key() == Qt::Key_Up ? -1 : 1;
+        if (band_) {
+            moveCaret(band_->layout.hitTest(
+                          caret.x, caret.y + direction * caret.height + caret.height / 2, caret.page),
+                      extend);
+            return;
+        }
         auto page = caret.page;
         double y = caret.y + direction * caret.height + caret.height / 2;
         const auto &sheet = layout_.pageStyle(page);
@@ -1595,6 +1886,11 @@ void PageView::keyPressEvent(QKeyEvent *event) {
     QAbstractScrollArea::keyPressEvent(event);
 }
 Position PageView::positionAt(QPointF point) const {
+    if (band_) {
+        const auto page = band_->page;
+        return band_->layout.hitTest((point.x() - pageLeft(page)) / scale(),
+                                     (point.y() - pageTop(page)) / scale(), page);
+    }
     const auto page = pageAtY(point.y());
     const double x = (point.x() - pageLeft(page)) / scale();
     const double y = (point.y() - pageTop(page)) / scale();
@@ -1613,6 +1909,19 @@ Position PageView::positionAt(QPointF point) const {
 void PageView::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
         setFocus();
+        if (band_) {
+            // The header or footer clicked, also on another page; the text needs a double
+            // click, as in Word.
+            std::size_t page = 0;
+            const auto header = bandAt(event->position(), page);
+            const bool extend = event->modifiers().testFlag(Qt::ShiftModifier);
+            if (!header)
+                return;
+            if (!extend && (page != band_->page || *header != band_->place.header))
+                editBand(page, *header);
+            moveCaret(positionAt(event->position()), extend);
+            return;
+        }
         const auto position = positionAt(event->position());
         // Ctrl+click follows a link, as in Word.
         if (event->modifiers().testFlag(Qt::ControlModifier))
@@ -1635,10 +1944,25 @@ void PageView::mousePressEvent(QMouseEvent *event) {
     } else
         QAbstractScrollArea::mousePressEvent(event);
 }
+void PageView::mouseDoubleClickEvent(QMouseEvent *event) {
+    std::size_t page = 0;
+    const auto header = event->button() == Qt::LeftButton ? bandAt(event->position(), page)
+                                                          : std::nullopt;
+    if (header && !band_) {
+        if (editBand(page, *header))
+            moveCaret(positionAt(event->position()), false);
+        return;
+    }
+    if (!header && band_ && event->button() == Qt::LeftButton)
+        closeBand();
+    mousePressEvent(event);
+}
 void PageView::mouseMoveEvent(QMouseEvent *event) {
-    if (event->buttons().testFlag(Qt::LeftButton))
-        moveCaret(positionAt(event->position()), true);
-    else {
+    if (event->buttons().testFlag(Qt::LeftButton)) {
+        std::size_t page = 0;
+        if (!band_ || bandAt(event->position(), page)) // not a drag that began in the text
+            moveCaret(positionAt(event->position()), true);
+    } else if (!band_) {
         const auto position = positionAt(event->position());
         QStringList hints;
         if (const auto link = linkAt(position); !link.empty())
@@ -1669,18 +1993,18 @@ void PageView::inputMethodEvent(QInputMethodEvent *event) {
     event->accept();
 }
 QVariant PageView::inputMethodQuery(Qt::InputMethodQuery query) const {
-    const auto caret = layout_.caret(displayCaret_);
+    const auto caret = this->caret();
     switch (query) {
     case Qt::ImCursorRectangle:
         return QRectF(pageLeft(caret.page) + caret.x * scale(), pageTop(caret.page) + caret.y * scale(), 1,
                       caret.height * scale());
     case Qt::ImSurroundingText:
         return QString::fromStdU16String(
-            editor_.document.paragraphs[editor_.selection.focus.paragraph].text());
+            activeDocument().paragraphs[activeSelection().focus.paragraph].text());
     case Qt::ImCursorPosition:
-        return static_cast<int>(editor_.selection.focus.offset);
+        return static_cast<int>(activeSelection().focus.offset);
     case Qt::ImAnchorPosition:
-        return static_cast<int>(editor_.selection.anchor.offset);
+        return static_cast<int>(activeSelection().anchor.offset);
     case Qt::ImCurrentSelection:
         return selectedText();
     default:

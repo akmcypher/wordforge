@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <set>
+#include <tuple>
 #include <gtest/gtest.h>
 #include <map>
 #include <random>
@@ -1722,6 +1724,143 @@ TEST(FormattedHeaders, IncrementalLayoutAgreesWithFullLayout) {
     page.evenHeader = tallBand(3, u"changed");
     e.setPage(page);
     check();
+}
+namespace {
+// What a page's header lines show, with their places.
+std::vector<std::tuple<std::u16string, double, double>> bandGlyphs(const Layout &layout, std::size_t page) {
+    std::vector<std::tuple<std::u16string, double, double>> result;
+    for (const auto &line : layout.bands)
+        if (line.page == page) {
+            double x = line.x;
+            for (const auto &run : line.shaped.runs) {
+                if (run.text.find_first_not_of(u"\t") != std::u16string::npos)
+                    result.emplace_back(run.text, x, line.baseline);
+                x += run.width;
+            }
+        }
+    return result;
+}
+}
+TEST(BandEditing, APlainHeaderStaysWhereItWasWhenEdited) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    for (const double distance : {-1.0, 20.0}) {
+        auto e = sections({2});
+        e.document.page.header.left = u"Acme";
+        e.document.page.header.center = u"Report";
+        e.document.page.header.right = u"Page {PAGE} of {NUMPAGES}";
+        e.document.page.footer.center = u"{PAGE}";
+        e.document.page.headerDistance = e.document.page.footerDistance = distance;
+        const auto before = bandGlyphs(engine.compose(e.document), 1);
+        ASSERT_EQ(before.size(), 4u);
+        const auto height = engine.plainBandHeight(e.document);
+        for (const bool header : {true, false}) {
+            const BandPlace place{0, header, BandKind::Default};
+            e.setBand(place, bandDraft(e.document, place), height);
+        }
+        EXPECT_TRUE(e.document.page.header.content && e.document.page.footer.content);
+        EXPECT_EQ(e.document.page.header.left, u"Acme");
+        EXPECT_EQ(e.document.page.header.center, u"Report");
+        EXPECT_EQ(e.document.page.header.right, u"Page {PAGE} of {NUMPAGES}");
+        const auto after = bandGlyphs(engine.compose(e.document), 1);
+        ASSERT_EQ(after.size(), before.size());
+        for (std::size_t n = 0; n < before.size(); ++n) {
+            EXPECT_EQ(std::get<0>(after[n]), std::get<0>(before[n]));
+            EXPECT_NEAR(std::get<1>(after[n]), std::get<1>(before[n]), 0.01) << n;
+            EXPECT_NEAR(std::get<2>(after[n]), std::get<2>(before[n]), 0.01) << n;
+        }
+    }
+}
+TEST(BandEditing, CaretsAreInTheDraftAroundNumbersAndPictures) {
+    Shaper shaper(systemFontFiles());
+    LayoutEngine engine(shaper);
+    auto e = sections({12});
+    e.document.page.header.left = u"ab {PAGE} cd";
+    const auto layout = engine.compose(e.document);
+    ASSERT_GE(layout.pageCount, 11u);
+    const auto place = layout.bandPlace(e.document, 10, true);
+    const auto draft = bandDraft(e.document, place);
+    const auto band = engine.layoutBand(draft, layout, 10, true, sectionPageAt(e.document, 0));
+    ASSERT_EQ(band.lines.size(), 1u);
+    EXPECT_EQ(band.lines[0].start, 0u);
+    EXPECT_EQ(band.lines[0].end, 12u);
+    // "11" on page 11 is one step wide, from before the field to after it.
+    std::set<std::size_t> offsets;
+    double last = -1;
+    for (const auto &stop : band.lines[0].caretStops) {
+        offsets.insert(stop.offset);
+        EXPECT_GE(stop.x, last);
+        last = stop.x;
+    }
+    EXPECT_EQ(offsets, (std::set<std::size_t>{0, 1, 2, 3, 9, 10, 11, 12}));
+    const auto shown = bandGlyphs(layout, 10);
+    ASSERT_FALSE(shown.empty());
+    for (const std::size_t offset : offsets) {
+        const auto caret = band.caret({0, offset});
+        EXPECT_EQ(caret.page, 10u);
+        EXPECT_EQ(band.hitTest(caret.x, caret.y + 2, 10), (Position{0, offset}));
+    }
+    EXPECT_NEAR(band.caret({0, 0}).x, std::get<1>(shown[0]), 0.01);
+    EXPECT_NEAR(band.lines[0].baseline, std::get<2>(shown[0]), 0.01);
+    EXPECT_EQ(outsideBandField(u"ab {PAGE} cd", 5, -1), 3u);
+    EXPECT_EQ(outsideBandField(u"ab {PAGE} cd", 5, 1), 9u);
+    EXPECT_EQ(outsideBandField(u"ab {PAGE} cd", 9, -1), 9u);
+    EXPECT_EQ(bandFieldBefore(u"ab {PAGE} cd", 9), 6u);
+    EXPECT_EQ(bandFieldAfter(u"ab {PAGE} cd", 3), 6u);
+}
+TEST(BandEditing, ChangesTheBandItsSectionShowsAndUndoes) {
+    auto e = sections({3, 3, 2});
+    const auto change = [&](BandPlace place, const std::u16string &text) {
+        Editor draft;
+        draft.reset(bandDraft(e.document, place));
+        draft.selection = {{0, draft.document.paragraphs[0].text().size()},
+                           {0, draft.document.paragraphs[0].text().size()}};
+        draft.replace(text);
+        e.setBand(place, draft.document, 12);
+    };
+    change({0, true, BandKind::Default}, u"one");
+    change({2, false, BandKind::First}, u"three");
+    const auto &first = *std::as_const(e.document.paragraphs)[2].sectionBreak;
+    EXPECT_EQ(first.page.header.left, u"one");
+    EXPECT_TRUE(std::as_const(e.document.paragraphs)[5].sectionBreak->page.header.empty());
+    EXPECT_TRUE(e.document.page.header.empty());
+    EXPECT_EQ(e.document.page.firstFooter.left, u"three");
+    EXPECT_THROW(sectionPageAt(e.document, 3), std::out_of_range);
+    EXPECT_EQ(sectionStart(e.document, 1), 3u);
+    e.undo();
+    e.undo();
+    EXPECT_TRUE(std::as_const(e.document.paragraphs)[2].sectionBreak->page.header.empty());
+    EXPECT_TRUE(e.document.page.firstFooter.empty());
+    // Shared by every section, each keeping its own distance.
+    e.setBandsPerSection(false);
+    change({1, true, BandKind::Default}, u"all");
+    EXPECT_EQ(e.document.page.header.left, u"all");
+    EXPECT_GE(std::as_const(e.document.paragraphs)[2].sectionBreak->page.headerDistance, 0);
+    // Emptied, it is no header; lists are refused and change nothing.
+    Editor draft;
+    draft.reset(bandDraft(e.document, {0, true, BandKind::Default}));
+    draft.formatParagraph([](auto &p) { p.list = ListKind::Bullet; });
+    EXPECT_THROW(e.setBand({0, true, BandKind::Default}, draft.document, 12), std::invalid_argument);
+    EXPECT_EQ(e.document.page.header.left, u"all");
+    draft.undo();
+    draft.selection = {{0, 0}, {0, 3}};
+    draft.replace(u"");
+    e.setBand({0, true, BandKind::Default}, draft.document, 12);
+    EXPECT_TRUE(e.document.page.header.empty());
+}
+TEST(LineBreaking, ATabDoesNotChangeTheLineHeight) {
+    // Few fonts have a glyph for it; Word uses the text's font, not a fallback's height.
+    Shaper shaper(systemFontFiles());
+    for (const std::string family : {"Arial", "Liberation Sans", "Times New Roman"}) {
+        CharacterStyle style;
+        style.family = family;
+        Paragraph plain, tabbed;
+        plain.runs = {wf::Run(u"ab", style)};
+        tabbed.runs = {wf::Run(u"a\tb", style)};
+        const auto a = shaper.shape(plain, 0, 2), b = shaper.shape(tabbed, 0, 3);
+        EXPECT_DOUBLE_EQ(a.ascent, b.ascent) << family;
+        EXPECT_DOUBLE_EQ(a.descent, b.descent) << family;
+    }
 }
 TEST(LineBreaking, ARightTabAtTheMarginStaysOnItsLine) {
     // Word's Header style: 9026 twips on A4 with 1 in margins, exactly the text's width.

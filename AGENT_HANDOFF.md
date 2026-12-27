@@ -6,6 +6,12 @@ Condensed on 2026-11-23. The full earlier notes are kept verbatim in
 
 ## Current state
 
+- In development for 0.6.32: headers and footers edited in place
+  (`docs/evidence/2026-12-28-header-editing.md`). `PageView::editor_` is always the document;
+  while a header is edited, `active()` is the header's draft and `edit()` commits it through
+  `Editor::setBand`. New commands that use the caret must go through `edit()` and say whether
+  they work in a header. No new native format.
+
 - 0.6.31 is released (2026-12-28, tag v0.6.31, commit d422ceb): GitHub release with
   Windows x64/ARM64 installers (run 52153764713), and Snap stable amd64 205 / arm64 206
   (promotion run 52155850763). It adds WFG30 (tracked formatting changes), which is now

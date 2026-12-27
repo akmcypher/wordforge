@@ -238,12 +238,12 @@ void LayoutEngine::forget(std::uint64_t id) {
         cache_.erase(found);
     }
 }
-LayoutEngine::BandLines LayoutEngine::composeBand(const BandContent &content, double width,
+LayoutEngine::BandLines LayoutEngine::composeBand(const std::vector<Paragraph> &content, double width,
                                                   const std::u16string &number,
                                                   const std::u16string &pages) {
     BandLines result;
     double after = 0;
-    for (const auto &source : content.paragraphs) {
+    for (const auto &source : content) {
         // An id no document paragraph has, forgotten again below.
         constexpr auto id = std::numeric_limits<std::uint64_t>::max();
         auto paragraph = source;
@@ -275,6 +275,7 @@ LayoutEngine::BandLines LayoutEngine::composeBand(const BandContent &content, do
         for (auto line : measure(paragraph, width, {}, 1, 1, 0, measured)) {
             line.baseline = result.height + line.shaped.ascent;
             result.height += line.height;
+            line.paragraph = static_cast<std::size_t>(&source - content.data());
             line.listLabel.reset();
             result.lines.push_back(std::move(line));
         }
@@ -283,6 +284,86 @@ LayoutEngine::BandLines LayoutEngine::composeBand(const BandContent &content, do
         result.height += after;
     }
     return result;
+}
+double LayoutEngine::plainBandHeight(const Document &document) {
+    Paragraph line;
+    line.runs = {Run(u"0", plainBandStyle(document))};
+    const auto shaped = shaper_.shape(line, 0, 1);
+    return shaped.ascent + shaped.descent;
+}
+Layout LayoutEngine::layoutBand(const Document &draft, const Layout &shown, std::size_t page,
+                                bool header, const PageStyle &section) {
+    const std::vector<Paragraph> paragraphs(draft.paragraphs.begin(), draft.paragraphs.end());
+    const auto &sheet = shown.pageStyle(page);
+    const auto number = page < shown.pageBands.size() ? shown.pageBands[page].number : page + 1;
+    const auto numberText =
+        formatListNumber(static_cast<std::uint32_t>(number), section.pageNumberFormat);
+    const auto pages = shown.complete ? utf16(std::to_string(shown.pageCount)) : std::u16string();
+    auto band = composeBand(paragraphs, sheet.contentWidth(), numberText, pages);
+    const double distance = bandDistance(section, header, plainBandHeight(draft));
+    const double top = header ? distance : sheet.height - distance - band.height;
+    Layout result;
+    result.page = shown.page;
+    result.pageStyles = shown.pageStyles;
+    result.pageCount = result.completePages = shown.pageCount;
+    // Offsets in what is shown and the draft's own at the same places: they differ after a
+    // page number, and at a placed picture, which takes no room in the line.
+    std::vector<std::vector<std::pair<std::size_t, std::size_t>>> places(paragraphs.size());
+    for (std::size_t p = 0; p < paragraphs.size(); ++p) {
+        std::size_t from = 0, to = 0; // shown, draft
+        auto &map = places[p];
+        map.emplace_back(0, 0);
+        for (const auto &run : paragraphs[p].runs) {
+            if (run.atom()) {
+                const bool placed = run.image() && run.image()->floating;
+                map.emplace_back(from += placed ? 0 : 1, ++to);
+                continue;
+            }
+            const auto text = run.text();
+            for (std::size_t i = 0; i < text.size();) {
+                if (const auto field = bandFieldAfter(text, i)) {
+                    from += bandText(text.substr(i, field), numberText, pages).size();
+                    i += field;
+                    to += field;
+                } else
+                    ++i, ++from, ++to;
+                map.emplace_back(from, to);
+            }
+        }
+    }
+    for (auto &line : band.lines) {
+        const auto &map = places[line.paragraph];
+        const auto at = [&](std::size_t offset) {
+            return std::lower_bound(map.begin(), map.end(), std::pair{offset, std::size_t{0}});
+        };
+        std::vector<CaretStop> stops;
+        for (const auto &[offset, x] : line.caretStops)
+            for (auto place = at(offset); place != map.end() && place->first == offset; ++place)
+                stops.push_back({static_cast<std::uint32_t>(place->second), x});
+        const auto start = at(line.start);
+        line.start = line.start && start != map.begin() && start != map.end() &&
+                             start->first != line.start
+                         ? std::prev(start)->second
+                         : start == map.end() ? map.back().second : start->second;
+        auto end = std::upper_bound(map.begin(), map.end(),
+                                    std::pair{line.end, std::numeric_limits<std::size_t>::max()});
+        line.end = end == map.begin() ? 0 : std::prev(end)->second;
+        line.caretStops = std::move(stops);
+        line.page = page;
+        line.x += sheet.marginLeft;
+        line.markerX += sheet.marginLeft;
+        line.baseline += top;
+        result.lines.push_back(std::move(line));
+    }
+    return result;
+}
+BandPlace Layout::bandPlace(const Document &document, std::size_t index, bool header) const {
+    const auto &shown = pageBands.at(index);
+    const auto sheet = sectionPageAt(document, shown.section);
+    return {shown.section, header,
+            shown.title && sheet.differentFirstPage              ? BandKind::First
+            : sheet.differentOddEven && shown.number % 2 == 0 ? BandKind::Even
+                                                              : BandKind::Default};
 }
 void LayoutEngine::trimCache(std::size_t target) {
     if (cacheBytes_ <= target)
@@ -1092,7 +1173,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             return known->second;
         if (bandHeights_.size() >= 256)
             bandHeights_.clear();
-        return bandHeights_[key] = composeBand(*band.content, key.second, u"1", u"1").height;
+        return bandHeights_[key] = composeBand(band.content->paragraphs, key.second, u"1", u"1").height;
     };
     const auto fitPage = [&] {
         page = sheet;
@@ -2818,22 +2899,14 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     // number (for {PAGE}) and the page count (for {NUMPAGES}); a page whose band key is
     // unchanged keeps its band lines, so adding pages does not redraw the others. An
     // incomplete composition leaves out band text showing the page count.
-    auto bandStyle = resolveStyle(document.styles, "Normal").character;
-    bandStyle.size = 10;
-    bandStyle.bold = bandStyle.italic = bandStyle.underline = bandStyle.strike = false;
-    bandStyle.highlight = 0;
-    bandStyle.color = 0xff5f6673;
+    const auto bandStyle = plainBandStyle(document);
     // A page shows the headers of the section its first content is in. Its number counts from
     // the page that section starts on, even one it shares with the section before. A section
     // with its own headers has a title page if it starts one.
     const bool perSection = sectionBands(document);
     const bool sectioned = sectionPages.size() > 1;
-    struct PageBands {
-        std::uint32_t section = 0;
-        std::size_t number = 1;
-        bool title = false;
-    };
-    std::vector<PageBands> shown(result.pageCount);
+    result.pageBands.resize(result.pageCount);
+    auto &shown = result.pageBands;
     // Sections in document order; sectionPages holds them from the last to the first.
     const auto sectionBand = [&](std::size_t section) -> const PageStyle & {
         return sectioned ? sectionPages[sectionPages.size() - 1 - section] : document.page;
@@ -2843,7 +2916,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     };
     const auto firstNumber = sectionBand(0).firstPageNumber.value_or(1);
     for (std::size_t number = 0; number < result.pageCount; ++number)
-        shown[number] = {0, firstNumber + number, number == 0};
+        shown[number] = {0, number == 0, firstNumber + number};
     if (sectioned) {
         // Each section's first page, and the number it has there.
         std::vector<std::pair<std::size_t, std::size_t>> starts(sectionPages.size(),
@@ -2867,8 +2940,8 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             if (placed.begin() != placed.end() && placed.begin()->paragraph < sectionOf.size())
                 section = std::max(section, sectionNumber(placed.begin()->paragraph));
             shown[number] = {static_cast<std::uint32_t>(section),
-                             starts[section].second + number - starts[section].first,
-                             perSection ? starts[section].first == number : number == 0};
+                             perSection ? starts[section].first == number : number == 0,
+                             starts[section].second + number - starts[section].first};
         }
     }
     std::vector<std::uint64_t> bandBases;
@@ -2905,7 +2978,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
     std::vector<std::uint64_t> pageBands(result.pageCount);
     if (banded)
         for (std::size_t number = 0; number < result.pageCount; ++number) {
-            const auto &[section, label, title] = shown[number];
+            const auto &[section, title, label] = shown[number];
             Key key;
             key.add(bandBases[section]).geometry(result.pageStyles[number]).add(title)
                 .add(label % 2 == 0);
@@ -2946,7 +3019,7 @@ Layout LayoutEngine::paginate(const Document &document, Layout *previous,
             const auto &band = *bands.band(top, shown[number].title, shown[number].number);
             if (band.content) {
                 auto content = composeBand(
-                    *band.content, width,
+                    band.content->paragraphs, width,
                     formatListNumber(static_cast<std::uint32_t>(shown[number].number),
                                      bands.pageNumberFormat),
                     stoppedAt ? std::u16string() : utf16(std::to_string(result.pageCount)));

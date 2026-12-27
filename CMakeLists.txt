@@ -57,7 +57,7 @@ if(NOT WORDFORGE_BUILD_ID)
     set(WORDFORGE_BUILD_ID "local")
   endif()
 endif()
-add_library(wordforge_core core/document/document.cpp core/document/paragraph_list.cpp core/document/anchors.cpp core/document/fields.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp core/document/math.cpp core/document/controls.cpp)
+add_library(wordforge_core core/document/document.cpp core/document/paragraph_list.cpp core/document/anchors.cpp core/document/fields.cpp core/document/images.cpp core/document/tables.cpp core/document/statistics.cpp core/document/styles.cpp core/document/lists.cpp core/document/math.cpp core/document/controls.cpp core/document/bands.cpp)
 target_include_directories(wordforge_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(wordforge_core PUBLIC PkgConfig::ICU)
 add_library(wordforge_formats core/formats/native.cpp core/formats/docx.cpp core/formats/content_controls.cpp core/formats/zip_package.cpp core/formats/plain_text.cpp core/formats/document_file.cpp

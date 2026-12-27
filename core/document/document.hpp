@@ -879,6 +879,37 @@ PageStyle sectionPage(const Document &, std::size_t index);
 // Whether sections have headers and footers of their own. If so each one's first page is its
 // title page; if not, only the document's is.
 bool sectionBands(const Document &);
+// Which header or footer: of section `section` (counted from 0), for its first page, its
+// even pages or the others.
+enum class BandKind : std::uint8_t { Default, Even, First };
+struct BandPlace {
+    std::size_t section = 0;
+    bool header = true;
+    BandKind kind = BandKind::Default;
+    bool operator==(const BandPlace &) const = default;
+};
+// How a plain header's text looks.
+CharacterStyle plainBandStyle(const Document &);
+// The page's header (or footer) distance; where it is not set, the one that centres a line of
+// `lineHeight` in the margin, which is where a plain header is shown.
+double bandDistance(const PageStyle &, bool header, double lineHeight);
+// The page settings of a section, with the headers and footers it shows, and its first
+// paragraph. They throw if there is no such section.
+PageStyle sectionPageAt(const Document &, std::size_t section);
+std::size_t sectionStart(const Document &, std::size_t section);
+// A document holding one header's or footer's paragraphs (a blank line if it is empty), to be
+// edited like any other; Editor::setBand puts it back. Page numbers stand in it as "{PAGE}"
+// and "{NUMPAGES}".
+Document bandDraft(const Document &, const BandPlace &);
+// The draft as a header's content; null when it is blank. Throws if it holds what headers
+// cannot (lists, tables).
+std::shared_ptr<const BandContent> bandContent(const Document &draft);
+// `offset`, moved out of a page-number field it falls inside: to the field's end
+// (direction > 0), its start (< 0) or the nearer one (0).
+std::size_t outsideBandField(const std::u16string &text, std::size_t offset, int direction);
+// The length of the page-number field that ends (or starts) at `offset`; 0 for none.
+std::size_t bandFieldBefore(const std::u16string &text, std::size_t offset);
+std::size_t bandFieldAfter(const std::u16string &text, std::size_t offset);
 // Calls `use` with each header and footer of the document and its sections.
 void forEachBand(const Document &, const std::function<void(const PageBand &)> &use);
 // Opaque immutable provenance, constructed by validated DOCX import.
@@ -1072,6 +1103,10 @@ class Editor {
     PageStyle sectionPage() const;
     // Gives the section holding the cursor its own headers and footers, or all sections its.
     void setBandsPerSection(bool own);
+    // Replaces a header or footer with the edited `draft` (see bandDraft), for every section
+    // sharing it. `lineHeight` is a plain header line's, which keeps a header that was plain
+    // where it was (see bandDistance). Undoable.
+    void setBand(const BandPlace &, const Document &draft, double lineHeight);
     // Ends the caret's section at the caret: the paragraph splits there and the next section
     // starts with the second part. Both sections keep the current page settings.
     void insertSectionBreak(bool continuous);
